@@ -1,4 +1,5 @@
 import json
+import sys
 import tempfile
 import threading
 import time
@@ -6,6 +7,11 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parent.parent
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
 
 from cowork import cli, dispatch, mcp_server, quota, reviews
 from tests._helpers import patch_unpaused_team
@@ -376,9 +382,12 @@ class QuotaCooldownTests(unittest.TestCase):
             with self.subTest(bad_dur=bad_dur), self.assertRaises(ValueError):
                 quota.parse_duration(bad_dur)  # type: ignore[arg-type]
 
-        # 2. Only agy_worker (and its aliases/variants) and valid modes are accepted
-        with self.assertRaisesRegex(ValueError, "仅支持 agy_worker"):
-            quota.set_member_mode("codex", "high_quality", duration="1h", path=self.path, now=self.now)
+        # 2. Fixed-model members (grok/codebuddy/antigravity) and invalid modes are rejected cleanly
+        for fixed_member in ("grok", "grok_ro", "codebuddy", "codebuddy_rw", "antigravity"):
+            with self.subTest(fixed_member=fixed_member), self.assertRaisesRegex(
+                ValueError, "固定模型或不支持品质模式切换"
+            ):
+                quota.set_member_mode(fixed_member, "high_quality", duration="1h", path=self.path, now=self.now)
         with self.assertRaisesRegex(ValueError, "不支持的成员模式"):
             quota.set_member_mode("agy_worker", "ultra", duration="1h", path=self.path, now=self.now)
         with self.assertRaisesRegex(ValueError, "不能同时指定"):
@@ -511,6 +520,498 @@ class QuotaCooldownTests(unittest.TestCase):
             self.assertEqual(rc3, 0)
             self.assertEqual(json.loads(buf3.getvalue())["mode"], "cost_effective")
             self.assertIsNone(quota.active_member_mode("agy_worker", path=self.path, now=self.now))
+
+    def test_pm_direct_author_mode_duration_expiry_and_pruning(self):
+        from datetime import timedelta
+
+        team = {
+            "pm_by_main_cli": {"antigravity": "antigravity"},
+            "policies": {
+                "pm_by_main_cli": {"antigravity": "antigravity"},
+                "pm_direct_author_by_main_cli": {},
+            },
+            "members": {
+                "antigravity": {"name": "Antigravity", "family": "gemini"},
+                "agy_worker": {"name": "Agy Worker", "family": "gemini"},
+                "deepseek": {"name": "DeepSeek", "family": "deepseek"},
+            },
+        }
+        res = quota.set_member_mode(
+            "antigravity", "direct_author", duration="2d18h",
+            path=self.path, now=self.now, team=team,
+        )
+        expected_reset = (self.now + timedelta(days=2, hours=18)).isoformat()
+        self.assertEqual(res["member"], "antigravity")
+        self.assertEqual(res["mode"], "direct_author")
+        self.assertEqual(res["fallback_mode"], "pm_only")
+        self.assertEqual(res["reset_at"], expected_reset)
+        self.assertIsNotNone(
+            quota.is_pm_direct_author_active(
+                "antigravity", path=self.path, now=self.now, team=team
+            )
+        )
+
+        after_expiry = self.now + timedelta(days=2, hours=18, seconds=1)
+        self.assertIsNone(
+            quota.is_pm_direct_author_active(
+                "antigravity", path=self.path, now=after_expiry, team=team
+            )
+        )
+        pruned = quota.list_member_modes(path=self.path, now=after_expiry, prune=True)
+        self.assertEqual(pruned["expired_pruned"], ["antigravity"])
+        self.assertEqual(pruned["active"], {})
+
+    def test_pm_direct_author_gate_dynamic_allow_and_same_family_guard(self):
+        from cowork import gate as gate_mod
+
+        team = {
+            "pm_by_main_cli": {"antigravity": "antigravity"},
+            "policies": {
+                "pm_by_main_cli": {"antigravity": "antigravity"},
+                "pm_direct_author_by_main_cli": {},
+            },
+            "members": {
+                "antigravity": {"name": "Antigravity", "family": "gemini"},
+                "agy_worker": {"name": "Agy Worker", "family": "gemini"},
+                "deepseek": {"name": "DeepSeek", "family": "deepseek"},
+            },
+        }
+        quota.set_member_mode(
+            "antigravity", "direct_author", duration="2d18h",
+            path=self.path, now=self.now, team=team,
+        )
+        with patch.object(quota, "COOLDOWN_FILE", self.path), \
+             patch.object(quota, "_now", side_effect=lambda value: value or self.now):
+            result = gate_mod.check_role(
+                author="antigravity", reviewer="deepseek",
+                main_cli="antigravity", main_session_id="test-main-session",
+                team=team,
+            )
+            self.assertTrue(result["ok"])
+            with self.assertRaisesRegex(ValueError, "same-family review forbidden"):
+                gate_mod.check_role(
+                    author="antigravity", reviewer="agy_worker",
+                    main_cli="antigravity", main_session_id="test-main-session",
+                    team=team,
+                )
+
+    def test_pm_direct_author_cleared_or_expired_requires_fallback(self):
+        from datetime import timedelta
+        from cowork import gate as gate_mod
+
+        team = {
+            "pm_by_main_cli": {"antigravity": "antigravity"},
+            "policies": {
+                "pm_by_main_cli": {"antigravity": "antigravity"},
+                "pm_direct_author_by_main_cli": {},
+            },
+            "members": {
+                "antigravity": {"name": "Antigravity", "family": "gemini"},
+                "agy_worker": {"name": "Agy Worker", "family": "gemini"},
+                "deepseek": {"name": "DeepSeek", "family": "deepseek"},
+            },
+        }
+        evidence_file = Path(self.temp.name) / "fallback-evidence.txt"
+        evidence_file.write_text("fallback evidence", encoding="utf-8")
+
+        quota.set_member_mode(
+            "antigravity", "direct_author", duration="2d18h",
+            path=self.path, now=self.now, team=team,
+        )
+        cleared = quota.clear_member_mode(
+            "antigravity", path=self.path, now=self.now, team=team
+        )
+        self.assertEqual(cleared["mode"], "pm_only")
+        with patch.object(quota, "COOLDOWN_FILE", self.path), \
+             patch.object(quota, "_now", side_effect=lambda value: value or self.now):
+            with self.assertRaisesRegex(ValueError, "PM author requires"):
+                gate_mod.check_role(
+                    author="antigravity", reviewer="deepseek",
+                    main_cli="antigravity", main_session_id="test-main-session",
+                    team=team,
+                )
+            ok = gate_mod.check_role(
+                author="antigravity",
+                reviewer="deepseek",
+                main_cli="antigravity",
+                main_session_id="test-main-session",
+                fallback_reason="quota_exhausted",
+                fallback_evidence=evidence_file,
+                team=team,
+            )
+            self.assertTrue(ok["ok"])
+
+        quota.set_member_mode(
+            "antigravity", "direct_author", duration="1h",
+            path=self.path, now=self.now, team=team,
+        )
+        after_expiry = self.now + timedelta(hours=1, seconds=1)
+        with patch.object(quota, "COOLDOWN_FILE", self.path), \
+             patch.object(
+                 quota, "_now",
+                 side_effect=lambda value: after_expiry if value is None else value,
+             ):
+            with self.assertRaisesRegex(ValueError, "PM author requires"):
+                gate_mod.check_role(
+                    author="antigravity", reviewer="deepseek",
+                    main_cli="antigravity", main_session_id="test-main-session",
+                    team=team,
+                )
+            ok = gate_mod.check_role(
+                author="antigravity",
+                reviewer="deepseek",
+                main_cli="antigravity",
+                main_session_id="test-main-session",
+                fallback_reason="quota_exhausted",
+                fallback_evidence=evidence_file,
+                team=team,
+            )
+            self.assertTrue(ok["ok"])
+
+    def test_status_reflects_pm_direct_author_enabled_and_reset_at(self):
+        team = {
+            "pm_by_main_cli": {"antigravity": "antigravity"},
+            "policies": {
+                "pm_by_main_cli": {"antigravity": "antigravity"},
+                "pm_direct_author_by_main_cli": {},
+            },
+            "members": {
+                "antigravity": {"name": "Antigravity", "family": "gemini"},
+                "agy_worker": {"name": "Agy Worker", "family": "gemini"},
+                "deepseek": {"name": "DeepSeek", "family": "deepseek"},
+            },
+        }
+        with patch.object(quota, "COOLDOWN_FILE", self.path), \
+             patch.object(cli, "load_team", return_value=team), \
+             patch.object(quota, "_now", side_effect=lambda value: value or self.now):
+            res = quota.set_member_mode(
+                "antigravity", "direct_author", duration="2d18h",
+                path=self.path, now=self.now, team=team,
+            )
+            st = cli.status(main_cli="antigravity", main_session_id="test-main-session")
+            self.assertTrue(st["pm_direct_author_enabled"])
+            self.assertEqual(st["pm_direct_author_reset_at"], res["reset_at"])
+            self.assertEqual(st["members"]["antigravity"]["active_mode"]["mode"], "direct_author")
+            self.assertEqual(
+                st["members"]["antigravity"]["active_mode"]["fallback_mode"], "pm_only"
+            )
+
+            quota.clear_member_mode(
+                "antigravity", path=self.path, now=self.now, team=team
+            )
+            cleared_status = cli.status(
+                main_cli="antigravity", main_session_id="test-main-session"
+            )
+            self.assertFalse(cleared_status["pm_direct_author_enabled"])
+            self.assertIsNone(cleared_status["pm_direct_author_reset_at"])
+
+    def test_all_nine_tunable_members_dynamic_dual_mode_and_bulk_reset_coexistence(self):
+        from datetime import timedelta
+        from cowork import config
+
+        expected_tunable = {
+            "agy_worker", "claude", "codex", "deepseek", "gemini_pi",
+            "aws_quick", "doubao", "chatgpt_web", "google_flow",
+        }
+        self.assertEqual(set(quota.MEMBER_MODE_PRESETS), expected_tunable)
+        self.assertIs(quota.AGY_MODE_PRESETS, quota.MEMBER_MODE_PRESETS["agy_worker"])
+
+        # Fixed-model CLI members cannot set high_quality; non-PM members cannot set direct_author.
+        for fixed_id in ("grok", "codebuddy", "antigravity"):
+            with self.assertRaisesRegex(ValueError, "固定模型或不支持品质模式切换"):
+                quota.set_member_mode(fixed_id, "high_quality", duration="1h", path=self.path, now=self.now)
+        for non_pm_id in ("aws_quick", "chatgpt_web", "google_flow"):
+            with self.assertRaisesRegex(ValueError, "非主会话 PM 成员"):
+                quota.set_member_mode(non_pm_id, "direct_author", duration="1h", path=self.path, now=self.now)
+        with self.assertRaisesRegex(ValueError, "仅支持回退至 'cost_effective'"):
+            quota.set_member_mode("all", "high_quality", duration="1h", path=self.path, now=self.now)
+
+        base_team = config.load_team()
+
+        # Baseline cost_effective checks across CLI & Web members
+        with patch.dict("os.environ", {"COWORK_QUOTA_FILE": str(self.path)}), \
+             patch.object(quota, "_now", side_effect=lambda value: value or self.now):
+            _, codex_ce = dispatch.build_cli_command("codex_rw", "PROMPT", "/fake/codex", task_profile="development")
+            self.assertEqual((codex_ce["model"], codex_ce["effective_effort"]), ("gpt-5", "medium"))
+            self.assertNotIn("member_mode", codex_ce)
+
+            _, claude_ce = dispatch.build_cli_command("claude", "PROMPT", "/fake/claude", task_profile="architecture")
+            self.assertEqual((claude_ce["model"], claude_ce["effective_effort"]), ("gpt-5-pro", "medium"))
+
+            _, aq_ce = dispatch.build_cli_command("aws_quick", "PROMPT", "/fake/aq", task_kind="planning", task_profile="architecture")
+            self.assertEqual((aq_ce["model"], aq_ce["effective_effort"]), ("quick-smart", "medium"))
+
+            _, doubao_ce = dispatch.build_cli_command("doubao_ro", "PROMPT", "/fake/doubao", task_profile="code_review")
+            self.assertEqual((doubao_ce["model"], doubao_ce["effective_effort"]), ("deepseek-v3", "medium"))
+
+            _, ds_ce = dispatch.build_deepseek_command("/fake/ds", task_profile="visual_acceptance")
+            self.assertEqual((ds_ce["model"], ds_ce["effective_effort"]), ("deepseek-reasoner", "low"))
+
+            _, gpi_ce = dispatch.build_cli_command("gemini_pi", "PROMPT", "/fake/gpi", task_profile="research")
+            self.assertEqual((gpi_ce["model"], gpi_ce["effective_effort"]), ("gemini-pro", "low"))
+
+            cweb_ce = config.resolve_web_config("chatgpt_web", task_profile="image_complex")
+            self.assertEqual((cweb_ce["model"], cweb_ce["effort"]), ("gpt-5-pro", "medium"))
+            self.assertNotIn("member_mode", cweb_ce)
+            cweb_def_ce = config.resolve_web_config("chatgpt_web", task_kind="image")
+            self.assertEqual((cweb_def_ce["model"], cweb_def_ce["effort"]), ("gpt-5", "medium"))
+
+            gflow_ce = config.resolve_web_config("google_flow", task_profile="image_default")
+            self.assertEqual((gflow_ce["model"], gflow_ce["effort"], gflow_ce["resolution"]), ("imagen-4", "medium", "2K"))
+            self.assertNotIn("member_mode", gflow_ce)
+
+            # Activate high_quality on all 8 newly generalized members + direct_author on antigravity PM
+            for member_alias in (
+                "codex_rw", "claude", "quick", "doubao_ro",
+                "deepseek_ro", "gemini_pi", "chatgpt_web", "google_flow",
+            ):
+                res = quota.set_member_mode(
+                    member_alias, "high_quality", duration="2h", reason="精品冲刺",
+                    path=self.path, now=self.now,
+                )
+                self.assertEqual(res["mode"], "high_quality")
+                self.assertEqual(res["fallback_mode"], "cost_effective")
+            quota.set_member_mode(
+                "antigravity", "direct_author", duration="4h", reason="PM 直写授权",
+                path=self.path, now=self.now,
+            )
+
+            # Validate full high_quality team capabilities across every CLI & Web member
+            hq_team = quota.apply_member_modes(base_team, path=self.path, now=self.now)
+            for ident in ("claude", "codex", "deepseek", "gemini_pi", "aws_quick", "doubao"):
+                config._validate_model_capabilities(ident, hq_team["members"][ident]["cli"])
+            known_kinds = config._validate_task_kinds(hq_team["task_kinds"])
+            for web_ident in ("chatgpt_web", "google_flow"):
+                config._validate_web_config(web_ident, hq_team["members"][web_ident]["web"], known_kinds)
+
+            # Live dispatch/web routing assertions under high_quality
+            _, codex_hq = dispatch.build_cli_command("codex_rw", "PROMPT", "/fake/codex", task_profile="technical_plan")
+            self.assertEqual((codex_hq["model"], codex_hq["effective_effort"], codex_hq["member_mode"]), ("gpt-5-pro", "high", "high_quality"))
+
+            _, claude_hq = dispatch.build_cli_command("claude", "PROMPT", "/fake/claude", task_profile="architecture")
+            self.assertEqual((claude_hq["model"], claude_hq["effective_effort"], claude_hq["member_mode"]), ("gpt-5-pro", "high", "high_quality"))
+
+            aq_fast_cmd, aq_fast_hq = dispatch.build_cli_command("aws_quick", "PROMPT", "/fake/aq", task_kind="research", task_profile="copy")
+            self.assertEqual(aq_fast_hq["model"], "quick-fast")
+            self.assertIsNone(aq_fast_hq["effective_effort"])
+            self.assertNotIn("--thinking", aq_fast_cmd)
+            _, aq_hq = dispatch.build_cli_command("aws_quick", "PROMPT", "/fake/aq", task_kind="planning", task_profile="architecture")
+            self.assertEqual((aq_hq["model"], aq_hq["effective_effort"], aq_hq["member_mode"]), ("quick-smart", "high", "high_quality"))
+
+            _, doubao_hq = dispatch.build_cli_command("doubao_rw", "PROMPT", "/fake/doubao", task_profile="development")
+            self.assertEqual((doubao_hq["model"], doubao_hq["effective_effort"], doubao_hq["member_mode"]), ("glm-4-plus", "high", "high_quality"))
+            _, doubao_res_hq = dispatch.build_cli_command("doubao_ro", "PROMPT", "/fake/doubao", task_profile="research")
+            self.assertEqual((doubao_res_hq["model"], doubao_res_hq["effective_effort"]), ("qwen-max", "high"))
+
+            _, ds_hq = dispatch.build_deepseek_command("/fake/ds", task_profile="visual_acceptance")
+            self.assertEqual((ds_hq["model"], ds_hq["effective_effort"], ds_hq["member_mode"]), ("deepseek-reasoner", "high", "high_quality"))
+
+            gpi_auto_cmd, gpi_auto_hq = dispatch.build_cli_command("gemini_pi", "PROMPT", "/fake/gpi", task_profile="copy")
+            self.assertEqual(gpi_auto_hq["model"], "gemini-flash")
+            self.assertIsNone(gpi_auto_hq["effective_effort"])
+            self.assertNotIn("--thinking", gpi_auto_cmd)
+            _, gpi_hq = dispatch.build_cli_command("gemini_pi", "PROMPT", "/fake/gpi", task_profile="research")
+            self.assertEqual((gpi_hq["model"], gpi_hq["effective_effort"], gpi_hq["member_mode"]), ("gemini-pro", "medium", "high_quality"))
+
+            cweb_hq = config.resolve_web_config("chatgpt_web", task_profile="image_complex")
+            self.assertEqual((cweb_hq["model"], cweb_hq["effort"], cweb_hq["member_mode"]), ("gpt-5-pro", "high", "high_quality"))
+            cweb_def_hq = config.resolve_web_config("chatgpt_web", task_kind="image")
+            self.assertEqual((cweb_def_hq["model"], cweb_def_hq["effort"]), ("gpt-5-pro", "medium"))
+
+            gflow_hq = config.resolve_web_config("google_flow", task_profile="image_default")
+            self.assertEqual(
+                (gflow_hq["model"], gflow_hq["effort"], gflow_hq["resolution"], gflow_hq["output_count"], gflow_hq["member_mode"]),
+                ("imagen-4", "high", "2K", 1, "high_quality"),
+            )
+
+            # Expiry after 2h1s automatically drops all 8 high_quality modes while keeping 4h direct_author intact
+            after_2h = self.now + timedelta(hours=2, seconds=1)
+            with patch.object(quota, "_now", side_effect=lambda value: value or after_2h):
+                self.assertEqual(config.resolve_web_config("chatgpt_web", task_kind="image")["model"], "gpt-5")
+                self.assertEqual(config.resolve_web_config("google_flow", task_profile="image_default")["effort"], "medium")
+                _, ds_after = dispatch.build_deepseek_command("/fake/ds", task_profile="visual_acceptance")
+                self.assertEqual(ds_after["effective_effort"], "low")
+                self.assertIsNotNone(quota.is_pm_direct_author_active("antigravity", path=self.path, now=after_2h))
+
+            # Single-member cost_effective clears surviving high_quality without clobbering direct_author on codex
+            quota.set_member_mode("codex", "direct_author", duration="3h", path=self.path, now=self.now)
+            first_clear = quota.set_member_mode("codex", "cost_effective", path=self.path, now=self.now)
+            self.assertTrue(first_clear["removed"])
+            self.assertIsNotNone(quota.is_pm_direct_author_active("codex", path=self.path, now=self.now))
+            noop_clear = quota.set_member_mode("codex", "cost_effective", path=self.path, now=self.now)
+            self.assertFalse(noop_clear["removed"])
+            self.assertIsNotNone(quota.is_pm_direct_author_active("codex", path=self.path, now=self.now))
+            pm_cleared = quota.set_member_mode("codex", "pm_only", path=self.path, now=self.now)
+            self.assertTrue(pm_cleared["removed"])
+            self.assertIsNone(quota.is_pm_direct_author_active("codex", path=self.path, now=self.now))
+
+            # CLI `quota mode --member all --mode cost_effective` clears all high_quality and preserves direct_author
+            quota.set_member_mode("codex", "high_quality", duration="2h", path=self.path, now=self.now)
+            quota.set_member_mode("chatgpt_web", "high_quality", duration="2h", path=self.path, now=self.now)
+            quota.set_member_mode("google_flow", "high_quality", duration="2h", path=self.path, now=self.now)
+            buf = __import__("io").StringIO()
+            with patch.object(quota, "COOLDOWN_FILE", self.path), patch("sys.stdout", buf):
+                rc = cli.main(["quota", "mode", "--member", "all", "--mode", "cost_effective"])
+            self.assertEqual(rc, 0)
+            bulk_res = json.loads(buf.getvalue())
+            self.assertTrue(bulk_res["ok"])
+            self.assertEqual(bulk_res["member"], "all")
+            self.assertEqual(bulk_res["mode"], "cost_effective")
+            self.assertTrue(bulk_res["removed"])
+            self.assertTrue({"codex", "chatgpt_web", "google_flow"}.issubset(set(bulk_res["cleared_members"])))
+            remaining_modes = quota.list_member_modes(path=self.path, now=self.now, prune=False)["active"]
+            self.assertEqual(set(remaining_modes), {"antigravity"})
+            self.assertEqual(remaining_modes["antigravity"]["mode"], "direct_author")
+
+    def test_orthogonal_dual_slots_coexistence_independent_expiry_and_clearing(self):
+        from datetime import timedelta
+        from cowork import budget, dashboard, gate as gate_mod
+
+        expected_hq_reset = (self.now + timedelta(hours=2)).isoformat()
+        expected_da_reset = (self.now + timedelta(hours=4)).isoformat()
+
+        with patch.dict("os.environ", {"COWORK_QUOTA_FILE": str(self.path)}), \
+             patch.object(quota, "COOLDOWN_FILE", self.path), \
+             patch.object(quota, "_now", side_effect=lambda value: value or self.now):
+            # 1. Forward order: deepseek sets direct_author (4h) FIRST, then high_quality (2h)
+            quota.set_member_mode("deepseek", "direct_author", duration="4h", reason="deepseek pm直写", path=self.path, now=self.now)
+            quota.set_member_mode("deepseek_ro", "high_quality", duration="2h", reason="deepseek 精品推理", path=self.path, now=self.now)
+
+            ds_da = quota.is_pm_direct_author_active("deepseek", path=self.path, now=self.now)
+            self.assertIsNotNone(ds_da)
+            self.assertEqual(ds_da["mode"], "direct_author")
+            self.assertEqual(ds_da["reset_at"], expected_da_reset)
+            self.assertTrue(
+                gate_mod.check_role(
+                    author="deepseek", reviewer="codex",
+                    main_cli="deepseek", main_session_id="deepseek-main",
+                )["ok"]
+            )
+            _, ds_meta = dispatch.build_deepseek_command("/fake/ds", task_profile="visual_acceptance")
+            self.assertEqual((ds_meta["effective_effort"], ds_meta.get("member_mode")), ("high", "high_quality"))
+            st_ds = cli.status(main_cli="deepseek", main_session_id="deepseek-main")
+            self.assertTrue(st_ds["pm_direct_author_enabled"])
+            self.assertEqual(st_ds["pm_direct_author_reset_at"], expected_da_reset)
+            self.assertEqual(st_ds["members"]["deepseek"]["active_mode"]["mode"], "high_quality")
+            self.assertEqual(st_ds["members"]["deepseek"]["active_mode"]["pm_mode"]["mode"], "direct_author")
+
+            # 2. Reverse order: codex sets high_quality (2h) FIRST, then direct_author (4h)
+            quota.set_member_mode("codex_rw", "high_quality", duration="2h", reason="codex 精品冲刺", path=self.path, now=self.now)
+            quota.set_member_mode("codex", "direct_author", duration="4h", reason="codex pm直写", path=self.path, now=self.now)
+
+            _, codex_meta = dispatch.build_cli_command("codex_rw", "PROMPT", "/fake/codex", task_profile="technical_plan")
+            self.assertEqual((codex_meta["model"], codex_meta["effective_effort"], codex_meta.get("member_mode")), ("gpt-5-pro", "high", "high_quality"))
+            codex_da = quota.is_pm_direct_author_active("codex", path=self.path, now=self.now)
+            self.assertIsNotNone(codex_da)
+            self.assertEqual(codex_da["mode"], "direct_author")
+            self.assertEqual(codex_da["reset_at"], expected_da_reset)
+            self.assertTrue(
+                gate_mod.check_role(
+                    author="codex", reviewer="deepseek",
+                    main_cli="codex", main_session_id="codex-main",
+                )["ok"]
+            )
+            st_codex = cli.status(main_cli="codex", main_session_id="codex-main")
+            self.assertTrue(st_codex["pm_direct_author_enabled"])
+            self.assertEqual(st_codex["pm_direct_author_reset_at"], expected_da_reset)
+            self.assertEqual(st_codex["members"]["codex"]["active_mode"]["reset_at"], expected_hq_reset)
+            self.assertEqual(st_codex["members"]["codex"]["active_mode"]["pm_mode"]["reset_at"], expected_da_reset)
+
+            # Dashboard overview & signature handle dual-slot records cleanly
+            with patch.dict("os.environ", {
+                "COWORK_QUOTA_FILE": str(self.path),
+                "COWORK_USAGE_FILE": str(Path(self.temp.name) / "dash-ledger.jsonl"),
+                "COWORK_MONITOR_DIR": str(Path(self.temp.name) / "dash-monitor"),
+                "COWORK_ANTIGRAVITY_BRAIN_DIR": str(Path(self.temp.name) / "empty-brain"),
+            }), patch.object(dashboard.provider_quota, "get_cached_quotas", return_value={}):
+                ov = dashboard.build_overview_payload(day=budget.today(), live_lines=0)
+                codex_ov = next(m for m in ov["members"] if m["id"] == "codex")
+                self.assertEqual(codex_ov["active_mode"]["mode"], "high_quality")
+                self.assertEqual(codex_ov["active_mode"]["pm_mode"]["mode"], "direct_author")
+                sig_dual = dashboard._signature()
+
+            # 3. Independent expiry: at 2h+1s high_quality expires & reverts to cost_effective, direct_author (4h) survives!
+            t_after_2h = self.now + timedelta(hours=2, seconds=1)
+            with patch.object(quota, "_now", side_effect=lambda value: value or t_after_2h):
+                _, ds_2h = dispatch.build_deepseek_command("/fake/ds", task_profile="visual_acceptance")
+                self.assertEqual(ds_2h["effective_effort"], "low")
+                self.assertNotIn("member_mode", ds_2h)
+                _, codex_2h = dispatch.build_cli_command("codex_rw", "PROMPT", "/fake/codex", task_profile="technical_plan")
+                self.assertEqual((codex_2h["model"], codex_2h["effective_effort"]), ("gpt-5", "medium"))
+                self.assertNotIn("member_mode", codex_2h)
+
+                self.assertIsNotNone(quota.is_pm_direct_author_active("deepseek", path=self.path, now=t_after_2h))
+                self.assertIsNotNone(quota.is_pm_direct_author_active("codex", path=self.path, now=t_after_2h))
+                st_codex_2h = cli.status(main_cli="codex", main_session_id="codex-main")
+                self.assertTrue(st_codex_2h["pm_direct_author_enabled"])
+                self.assertEqual(st_codex_2h["pm_direct_author_reset_at"], expected_da_reset)
+
+                with patch.dict("os.environ", {
+                    "COWORK_QUOTA_FILE": str(self.path),
+                    "COWORK_USAGE_FILE": str(Path(self.temp.name) / "dash-ledger.jsonl"),
+                    "COWORK_MONITOR_DIR": str(Path(self.temp.name) / "dash-monitor"),
+                    "COWORK_ANTIGRAVITY_BRAIN_DIR": str(Path(self.temp.name) / "empty-brain"),
+                }), patch.object(dashboard.provider_quota, "get_cached_quotas", return_value={}):
+                    self.assertNotEqual(sig_dual, dashboard._signature())
+
+                pruned_2h = quota.list_member_modes(path=self.path, now=t_after_2h, prune=True)
+                self.assertCountEqual(pruned_2h["expired_pruned"], ["deepseek", "codex"])
+                # Normalized back to flat single-slot direct_author records
+                for mid in ("deepseek", "codex"):
+                    self.assertEqual(pruned_2h["active"][mid]["mode"], "direct_author")
+                    self.assertNotIn("modes", pruned_2h["active"][mid])
+                    self.assertNotIn("pm_mode", pruned_2h["active"][mid])
+
+            # At 4h+1s both slots have expired and are completely pruned
+            t_after_4h = self.now + timedelta(hours=4, seconds=1)
+            with patch.object(quota, "_now", side_effect=lambda value: value or t_after_4h):
+                self.assertIsNone(quota.is_pm_direct_author_active("deepseek", path=self.path, now=t_after_4h))
+                self.assertIsNone(quota.is_pm_direct_author_active("codex", path=self.path, now=t_after_4h))
+                pruned_4h = quota.list_member_modes(path=self.path, now=t_after_4h, prune=True)
+                self.assertEqual(pruned_4h["active"], {})
+
+            # 4. Independent clearing on dual-slot records
+            quota.set_member_mode("codex", "high_quality", duration="2h", path=self.path, now=self.now)
+            quota.set_member_mode("codex", "direct_author", duration="4h", path=self.path, now=self.now)
+            quota.set_member_mode("deepseek", "direct_author", duration="4h", path=self.path, now=self.now)
+            quota.set_member_mode("deepseek", "high_quality", duration="2h", path=self.path, now=self.now)
+
+            # 4a. Single-member cost_effective clears ONLY high_quality, keeping direct_author alive
+            ce_single = quota.set_member_mode("codex", "cost_effective", path=self.path, now=self.now)
+            self.assertTrue(ce_single["removed"])
+            _, codex_after_ce = dispatch.build_cli_command("codex_rw", "PROMPT", "/fake/codex", task_profile="technical_plan")
+            self.assertEqual((codex_after_ce["model"], codex_after_ce["effective_effort"]), ("gpt-5", "medium"))
+            self.assertIsNotNone(quota.is_pm_direct_author_active("codex", path=self.path, now=self.now))
+
+            # Re-enable codex high_quality (dual-active again), then bulk `all` -> cost_effective
+            quota.set_member_mode("codex", "high_quality", duration="2h", path=self.path, now=self.now)
+            bulk_ce = quota.set_member_mode("all", "cost_effective", path=self.path, now=self.now)
+            self.assertTrue(bulk_ce["removed"])
+            self.assertCountEqual(bulk_ce["cleared_members"], ["codex", "deepseek"])
+            # Both codex and deepseek revert to cost_effective AND both retain direct_author!
+            _, codex_after_all = dispatch.build_cli_command("codex_rw", "PROMPT", "/fake/codex", task_profile="technical_plan")
+            self.assertEqual(codex_after_all["model"], "gpt-5")
+            _, ds_after_all = dispatch.build_deepseek_command("/fake/ds", task_profile="visual_acceptance")
+            self.assertEqual(ds_after_all["effective_effort"], "low")
+            self.assertIsNotNone(quota.is_pm_direct_author_active("codex", path=self.path, now=self.now))
+            self.assertIsNotNone(quota.is_pm_direct_author_active("deepseek", path=self.path, now=self.now))
+
+            # Clear codex direct_author via pm_only
+            pm_only_codex = quota.set_member_mode("codex", "pm_only", path=self.path, now=self.now)
+            self.assertTrue(pm_only_codex["removed"])
+            self.assertIsNone(quota.is_pm_direct_author_active("codex", path=self.path, now=self.now))
+
+            # 4b. Reverse clearing: deepseek dual-active -> pm_only clears ONLY direct_author, high_quality stays alive!
+            quota.set_member_mode("deepseek", "high_quality", duration="2h", path=self.path, now=self.now)
+            self.assertIsNotNone(quota.is_pm_direct_author_active("deepseek", path=self.path, now=self.now))
+            pm_only_ds = quota.set_member_mode("deepseek", "pm_only", path=self.path, now=self.now)
+            self.assertTrue(pm_only_ds["removed"])
+            self.assertIsNone(quota.is_pm_direct_author_active("deepseek", path=self.path, now=self.now))
+            _, ds_still_hq = dispatch.build_deepseek_command("/fake/ds", task_profile="visual_acceptance")
+            self.assertEqual((ds_still_hq["effective_effort"], ds_still_hq.get("member_mode")), ("high", "high_quality"))
+            active_ds_flat = quota.list_member_modes(path=self.path, now=self.now, prune=False)["active"]["deepseek"]
+            self.assertEqual(active_ds_flat["mode"], "high_quality")
+            self.assertNotIn("modes", active_ds_flat)
 
 
 if __name__ == "__main__":

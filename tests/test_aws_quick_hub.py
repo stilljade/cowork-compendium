@@ -70,16 +70,16 @@ class AWSQuickConfigAndGateTests(unittest.TestCase):
             self.assertIsNone(cli["task_profiles"][key]["effort"])
         for key in ("architecture", "breakthrough", "core_review", "decision"):
             self.assertEqual(cli["task_profiles"][key]["model"], "quick-smart")
-            self.assertEqual(cli["task_profiles"][key]["effort"], "high")
+            self.assertEqual(cli["task_profiles"][key]["effort"], "medium")
         self.assertEqual(
             cli["model_by_task_kind"],
             {
                 "research": "quick-balanced",
-                "planning": "quick-smart",
+                "planning": "quick-balanced",
                 "writing": "quick-balanced",
-                "novel_writing": "quick-smart",
-                "doc_review": "quick-smart",
-                "second_opinion": "quick-smart",
+                "novel_writing": "quick-balanced",
+                "doc_review": "quick-balanced",
+                "second_opinion": "quick-balanced",
             },
         )
         self.assertEqual(
@@ -186,7 +186,7 @@ class AWSQuickAdapterTests(unittest.TestCase):
         cases = (
             ("copy", "research", "fast", None),
             ("research", "research", "balanced", "medium"),
-            ("architecture", "planning", "smart", "high"),
+            ("architecture", "planning", "smart", "medium"),
         )
         for profile, task_kind, mode, thinking in cases:
             with self.subTest(profile=profile, task_kind=task_kind):

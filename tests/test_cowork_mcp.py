@@ -228,7 +228,7 @@ class DispatchTests(unittest.TestCase):
         standard = dict(script='low', research='medium', writing='medium', doc_review='medium',
                         code='medium', planning='medium', second_opinion='medium')
         expected_matrix = dict(claude=standard, codex_ro=standard, codex_rw=standard,
-                               deepseek={k: 'high' if k == 'planning' else 'low' for k in standard})
+                               deepseek={k: 'low' for k in standard})
         for member, routes in expected_matrix.items():
             for kind, level in routes.items():
                 with self.subTest(member=member, kind=kind):
@@ -311,7 +311,7 @@ class DispatchTests(unittest.TestCase):
         )
         self.assertEqual(
             command[-10:],
-            ['--model', 'gpt-5', '--effort', 'low', '--add-dir', '/tmp', '--allowedTools', 'Read', '--', 'prompt'],
+            ['--model', 'gpt-5-mini', '--effort', 'low', '--add-dir', '/tmp', '--allowedTools', 'Read', '--', 'prompt'],
         )
 
     def test_dispatch_reuses_loaded_config_specs_and_command(self):

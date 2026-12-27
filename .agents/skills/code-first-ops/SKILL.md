@@ -35,7 +35,7 @@ description: >-
 - **主会话 PM 可直接接手（仍须跨家族复核）**：无
 - **不调度硬边界（`fix_on_error` / `gate check-skip`）**：仅允许在成员 `paused`（已停用） 或 `cooldown`（额度耗尽冷却中） 时不调度；遇工具/超时/脚本异常一律先定位修复，禁止绕开成员
 - **审阅候选（`review_candidates`）**：`codex`、`agy_worker`、`aws_quick`、`doubao`、`grok`、`deepseek`、`codebuddy`、`claude`
-- **网页渠道模型与思考深度**：`google_flow`（默认 `imagen-4` / `high`，自动封顶 `high`，`Fast` 关；分档：`image_draft`→`imagen-3`/`medium`、`video_default`→`veo-3-flash`/`medium`）；`chatgpt_web`（默认 `gpt-5-pro` / `medium`，自动封顶 `high`，`Fast` 关；分档：`image_complex`→`gpt-5-pro`/`high`、`image_draft`→`gpt-5`/`low`、`video_fallback`→`gpt-5-pro`/`medium`）
+- **网页渠道模型与思考深度**：`google_flow`（默认 `imagen-4` / `medium`，自动封顶 `high`，`Fast` 关；分档：`image_draft`→`imagen-3`/`medium`、`video_default`→`veo-3-flash`/`medium`）；`chatgpt_web`（默认 `gpt-5` / `medium`，自动封顶 `high`，`Fast` 关；分档：`image_complex`→`gpt-5-pro`/`medium`、`image_draft`→`gpt-5`/`low`、`video_fallback`→`gpt-5`/`medium`）
 
 | `task_kind` | 路由通道（`channel_routing`） |
 | --- | --- |

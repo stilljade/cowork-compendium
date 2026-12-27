@@ -412,15 +412,29 @@ def build_overview_payload(*, day: str | None = None, runs_limit: int = 30, live
         cooldown = cooldowns.get(key)
         low_info = low_map.get(key)
         mode_raw = member_modes.get(key)
-        active_mode = (
-            {
-                "mode": mode_raw.get("mode"),
-                "reset_at": mode_raw.get("reset_at"),
-                "fallback_mode": mode_raw.get("fallback_mode", "cost_effective"),
-            }
+        q_slot, pm_slot = (
+            quota.extract_member_mode_slots(key, mode_raw)
             if isinstance(mode_raw, Mapping)
-            else None
+            else (None, None)
         )
+        primary_slot = q_slot or pm_slot
+        if primary_slot is not None:
+            active_mode: dict[str, object] | None = {
+                "mode": primary_slot.get("mode"),
+                "reset_at": primary_slot.get("reset_at"),
+                "fallback_mode": primary_slot.get(
+                    "fallback_mode",
+                    "pm_only" if primary_slot.get("mode") == "direct_author" else "cost_effective",
+                ),
+            }
+            if q_slot is not None and pm_slot is not None:
+                active_mode["pm_mode"] = {
+                    "mode": pm_slot.get("mode"),
+                    "reset_at": pm_slot.get("reset_at"),
+                    "fallback_mode": pm_slot.get("fallback_mode", "pm_only"),
+                }
+        else:
+            active_mode = None
         official_info = official_quotas.get(key) or (
             official_quotas.get("antigravity") if key == "agy_worker" else None
         )
@@ -943,14 +957,31 @@ def _signature() -> tuple:
         )
         for key, value in (active_low.items() if isinstance(active_low, dict) else ())
     ))
-    mode_entries = tuple(sorted(
-        (
-            key,
-            value.get("mode") if isinstance(value, dict) else None,
-            value.get("reset_at") if isinstance(value, dict) else None,
-        )
-        for key, value in (active_modes.items() if isinstance(active_modes, dict) else ())
-    ))
+    mode_entries_list: list[tuple[object, ...]] = []
+    if isinstance(active_modes, dict):
+        for key, value in active_modes.items():
+            q_slot, pm_slot = quota.extract_member_mode_slots(key, value)
+            if q_slot is not None and pm_slot is not None:
+                mode_entries_list.append((
+                    key,
+                    q_slot.get("mode"),
+                    q_slot.get("reset_at"),
+                    pm_slot.get("mode"),
+                    pm_slot.get("reset_at"),
+                ))
+            elif (single := (q_slot or pm_slot)) is not None:
+                mode_entries_list.append((
+                    key,
+                    single.get("mode"),
+                    single.get("reset_at"),
+                ))
+            else:
+                mode_entries_list.append((
+                    key,
+                    value.get("mode") if isinstance(value, dict) else None,
+                    value.get("reset_at") if isinstance(value, dict) else None,
+                ))
+    mode_entries = tuple(sorted(mode_entries_list))
     low_snapshot = (*low_entries, *mode_entries) if mode_entries else low_entries
     result.append(cooldown_snapshot)
     result.append(low_snapshot)

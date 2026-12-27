@@ -819,7 +819,7 @@ def build_deepseek_command(
     reasoning_insufficient: bool = False,
     same_hypothesis_failures: int = 0,
 ) -> tuple[list[str], dict[str, str]]:
-    data_team = team if team is not None else load_team()
+    data_team = team if team is not None else quota.apply_member_modes(load_team())
     return deepseek_adapter.build_deepseek_command(
         executable, effort, task_kind=task_kind, patch_dir=patch_dir, team=data_team,
         permission_mode=permission_mode, main_cli=main_cli,
@@ -2469,7 +2469,7 @@ def validate_deepseek_dispatch(
     reasoning_insufficient: bool = False,
     same_hypothesis_failures: int = 0,
 ) -> tuple[str, dict[str, Any]]:
-    data = load_team()
+    data = quota.apply_member_modes(load_team())
     _check_terminal_policy(data, "deepseek", terminal)
     _validate_context_files(context_files)
     instruction = task.strip() if isinstance(task, str) else ""

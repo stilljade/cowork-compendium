@@ -89,7 +89,7 @@ class SessionIdentityTests(unittest.TestCase):
             session={"protocol": "pi", "new_session_id": cid},
         )
         self.assertEqual(cmd[0], "/fake/gemini_pi")
-        self.assertEqual(cmd[cmd.index("--thinking") + 1], "medium")
+        self.assertEqual(cmd[cmd.index("--thinking") + 1], "low")
         self.assertIn("--mode", cmd)
         self.assertIn("json", cmd)
         self.assertIn("--print", cmd)
@@ -293,9 +293,9 @@ class BoundDispatchTests(unittest.TestCase):
         self.assertIn(f"[session_id: {session_id}]", first)
         self.assertIn("gemini_pi says hi", second)
         self.assertIn(f"[session_id: {session_id}]", second)
-        self.assertEqual(first_cmd[first_cmd.index("--thinking") + 1], "medium")
+        self.assertEqual(first_cmd[first_cmd.index("--thinking") + 1], "low")
         self.assertIn("禁止手动指定 model / effort", mismatch)
-        self.assertEqual(second_cmd[second_cmd.index("--thinking") + 1], "medium")
+        self.assertEqual(second_cmd[second_cmd.index("--thinking") + 1], "low")
         self.assertEqual(self._pi_fixture_session_id(second_cmd), session_id)
         binding = sessions.list_bindings()[0]
         self.assertEqual(binding["session_id"], session_id)

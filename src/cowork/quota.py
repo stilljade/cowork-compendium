@@ -10,6 +10,7 @@ import re
 import stat
 import sys
 import tempfile
+from collections.abc import Mapping
 from contextlib import contextmanager
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
@@ -23,59 +24,386 @@ COOLDOWN_FILE = _DEFAULT_COOLDOWN_FILE
 _TEST_SUITE_ACTIVE = False
 _KEEP = object()
 
-AGY_MODE_PRESETS: dict[str, dict[str, Any]] = {
-    "cost_effective": {},
-    "high_quality": {
-        "default_model": "gemini-2.5-pro-high",
-        "default_effort": "high",
-        "model_by_task_kind": {
-            "script": "gemini-2.5-flash-medium",
-            "code": "gemini-2.5-pro-high",
-            "research": "gemini-2.5-pro-high",
-            "planning": "gemini-2.5-ultra-high",
-            "writing": "gemini-2.5-pro-high",
-            "novel_writing": "gemini-2.5-pro-high",
-            "doc_review": "gemini-2.5-ultra-high",
-            "second_opinion": "gemini-2.5-ultra-high",
+_ALL_CLI_PROFILE_KEYS: tuple[str, ...] = (
+    "local",
+    "copy",
+    "extract",
+    "classify",
+    "organize",
+    "document",
+    "script",
+    "simple_fix",
+    "research",
+    "development",
+    "screenshot",
+    "reconstruction",
+    "design",
+    "visual_acceptance",
+    "requirements",
+    "technical_plan",
+    "code_review",
+    "debug",
+    "cross_module",
+    "architecture",
+    "core_review",
+    "decision",
+    "breakthrough",
+    "doc_review",
+)
+
+
+def _cli_preset_profiles(
+    default_model: str,
+    default_effort: str | None,
+    overrides: dict[str, tuple[str, str | None]],
+) -> dict[str, dict[str, Any]]:
+    profiles: dict[str, dict[str, Any]] = {}
+    for key in _ALL_CLI_PROFILE_KEYS:
+        if key == "local":
+            profiles[key] = {"model": None, "effort": None}
+        elif key in overrides:
+            m_val, e_val = overrides[key]
+            profiles[key] = {"model": m_val, "effort": e_val}
+        else:
+            profiles[key] = {"model": default_model, "effort": default_effort}
+    return profiles
+
+
+_GPT_HIGH_QUALITY_PRESET: dict[str, Any] = {
+    "default_model": "gpt-5-pro",
+    "default_effort": "high",
+    "model_by_task_kind": {
+        "script": "gpt-5",
+        "code": "gpt-5-pro",
+        "research": "gpt-5",
+        "planning": "gpt-5-pro",
+        "writing": "gpt-5",
+        "novel_writing": "gpt-5-pro",
+        "doc_review": "gpt-5-pro",
+        "second_opinion": "gpt-5-pro",
+    },
+    "effort_by_task_kind": {
+        "script": "low",
+        "code": "high",
+        "research": "medium",
+        "planning": "high",
+        "writing": "medium",
+        "novel_writing": "high",
+        "doc_review": "high",
+        "second_opinion": "high",
+    },
+    "task_profiles": _cli_preset_profiles(
+        "gpt-5-pro",
+        "high",
+        {
+            "copy": ("gpt-5-mini", "low"),
+            "extract": ("gpt-5-mini", "low"),
+            "classify": ("gpt-5-mini", "low"),
+            "organize": ("gpt-5-mini", "low"),
+            "script": ("gpt-5", "low"),
+            "document": ("gpt-5", "medium"),
+            "simple_fix": ("gpt-5", "medium"),
+            "research": ("gpt-5", "medium"),
+            "development": ("gpt-5", "medium"),
+            "screenshot": ("gpt-5-vision", "low"),
+            "reconstruction": ("gpt-5-vision", "medium"),
+            "design": ("gpt-5-vision", "medium"),
+            "visual_acceptance": ("gpt-5-vision", "high"),
+            "requirements": ("gpt-5-pro", "medium"),
+            "code_review": ("gpt-5-pro", "medium"),
+            "doc_review": ("gpt-5-pro", "medium"),
         },
-        "effort_by_task_kind": {
-            "script": "medium",
-            "code": "high",
-            "research": "high",
-            "planning": "high",
-            "writing": "high",
-            "novel_writing": "high",
-            "doc_review": "high",
-            "second_opinion": "high",
+    ),
+}
+
+MEMBER_MODE_PRESETS: dict[str, dict[str, dict[str, Any]]] = {
+    "agy_worker": {
+        "cost_effective": {},
+        "high_quality": {
+            "default_model": "gemini-2.5-pro-high",
+            "default_effort": "high",
+            "model_by_task_kind": {
+                "script": "gemini-2.5-flash-medium",
+                "code": "gemini-2.5-pro-high",
+                "research": "gemini-2.5-pro-high",
+                "planning": "gemini-2.5-ultra-high",
+                "writing": "gemini-2.5-pro-high",
+                "novel_writing": "gemini-2.5-pro-high",
+                "doc_review": "gemini-2.5-ultra-high",
+                "second_opinion": "gemini-2.5-ultra-high",
+            },
+            "effort_by_task_kind": {
+                "script": "medium",
+                "code": "high",
+                "research": "high",
+                "planning": "high",
+                "writing": "high",
+                "novel_writing": "high",
+                "doc_review": "high",
+                "second_opinion": "high",
+            },
+            "task_profiles": _cli_preset_profiles(
+                "gemini-2.5-pro-high",
+                "high",
+                {
+                    "copy": ("gemini-2.5-flash-medium", "medium"),
+                    "extract": ("gemini-2.5-flash-medium", "medium"),
+                    "classify": ("gemini-2.5-flash-medium", "medium"),
+                    "organize": ("gemini-2.5-flash-medium", "medium"),
+                    "script": ("gemini-2.5-flash-medium", "medium"),
+                    "screenshot": ("gemini-2.5-flash-medium", "medium"),
+                    "visual_acceptance": ("gemini-2.5-ultra-high", "high"),
+                    "technical_plan": ("gemini-2.5-ultra-high", "high"),
+                    "cross_module": ("gemini-2.5-ultra-high", "high"),
+                    "debug": ("gemini-2.5-ultra-high", "high"),
+                    "architecture": ("gemini-2.5-ultra-high", "high"),
+                    "core_review": ("gemini-2.5-ultra-high", "high"),
+                    "decision": ("gemini-2.5-ultra-high", "high"),
+                    "breakthrough": ("gemini-2.5-ultra-high", "high"),
+                },
+            ),
         },
-        "task_profiles": {
-            "local": {"model": None, "effort": None},
-            "copy": {"model": "gemini-2.5-flash-medium", "effort": "medium"},
-            "extract": {"model": "gemini-2.5-flash-medium", "effort": "medium"},
-            "classify": {"model": "gemini-2.5-flash-medium", "effort": "medium"},
-            "organize": {"model": "gemini-2.5-flash-medium", "effort": "medium"},
-            "script": {"model": "gemini-2.5-flash-medium", "effort": "medium"},
-            "screenshot": {"model": "gemini-2.5-flash-medium", "effort": "medium"},
-            "document": {"model": "gemini-2.5-pro-high", "effort": "high"},
-            "simple_fix": {"model": "gemini-2.5-pro-high", "effort": "high"},
-            "research": {"model": "gemini-2.5-pro-high", "effort": "high"},
-            "development": {"model": "gemini-2.5-pro-high", "effort": "high"},
-            "reconstruction": {"model": "gemini-2.5-pro-high", "effort": "high"},
-            "design": {"model": "gemini-2.5-pro-high", "effort": "high"},
-            "requirements": {"model": "gemini-2.5-pro-high", "effort": "high"},
-            "code_review": {"model": "gemini-2.5-pro-high", "effort": "high"},
-            "doc_review": {"model": "gemini-2.5-pro-high", "effort": "high"},
-            "visual_acceptance": {"model": "gemini-2.5-ultra-high", "effort": "high"},
-            "technical_plan": {"model": "gemini-2.5-ultra-high", "effort": "high"},
-            "cross_module": {"model": "gemini-2.5-ultra-high", "effort": "high"},
-            "debug": {"model": "gemini-2.5-ultra-high", "effort": "high"},
-            "architecture": {"model": "gemini-2.5-ultra-high", "effort": "high"},
-            "core_review": {"model": "gemini-2.5-ultra-high", "effort": "high"},
-            "decision": {"model": "gemini-2.5-ultra-high", "effort": "high"},
-            "breakthrough": {"model": "gemini-2.5-ultra-high", "effort": "high"},
+    },
+    "claude": {
+        "cost_effective": {},
+        "high_quality": copy.deepcopy(_GPT_HIGH_QUALITY_PRESET),
+    },
+    "codex": {
+        "cost_effective": {},
+        "high_quality": copy.deepcopy(_GPT_HIGH_QUALITY_PRESET),
+    },
+    "deepseek": {
+        "cost_effective": {},
+        "high_quality": {
+            "default_effort": "high",
+            "effort_by_task_kind": {
+                "script": "low",
+                "code": "high",
+                "research": "high",
+                "planning": "high",
+                "writing": "low",
+                "novel_writing": "high",
+                "doc_review": "high",
+                "second_opinion": "high",
+            },
+            "task_profiles": _cli_preset_profiles(
+                "deepseek-reasoner",
+                "low",
+                {
+                    "research": ("deepseek-reasoner", "high"),
+                    "development": ("deepseek-reasoner", "high"),
+                    "visual_acceptance": ("deepseek-reasoner", "high"),
+                    "requirements": ("deepseek-reasoner", "high"),
+                    "technical_plan": ("deepseek-reasoner", "high"),
+                    "code_review": ("deepseek-reasoner", "high"),
+                    "doc_review": ("deepseek-reasoner", "high"),
+                    "debug": ("deepseek-reasoner", "high"),
+                    "cross_module": ("deepseek-reasoner", "high"),
+                    "architecture": ("deepseek-reasoner", "high"),
+                    "core_review": ("deepseek-reasoner", "high"),
+                    "decision": ("deepseek-reasoner", "high"),
+                    "breakthrough": ("deepseek-reasoner", "high"),
+                },
+            ),
+        },
+    },
+    "gemini_pi": {
+        "cost_effective": {},
+        "high_quality": {
+            "default_model": "gemini-pro",
+            "default_effort": "medium",
+            "model_by_task_kind": {
+                "script": "gemini-flash",
+                "code": "gemini-pro",
+                "research": "gemini-pro",
+                "planning": "gemini-pro",
+                "writing": "gemini-pro",
+                "novel_writing": "gemini-pro",
+                "doc_review": "gemini-pro",
+                "second_opinion": "gemini-pro",
+            },
+            "effort_by_task_kind": {
+                "code": "medium",
+                "research": "medium",
+                "planning": "medium",
+                "writing": "medium",
+                "novel_writing": "medium",
+                "doc_review": "medium",
+                "second_opinion": "medium",
+            },
+            "task_profiles": _cli_preset_profiles(
+                "gemini-pro",
+                "medium",
+                {
+                    "copy": ("gemini-flash", None),
+                    "extract": ("gemini-flash", None),
+                    "classify": ("gemini-flash", None),
+                    "organize": ("gemini-flash", None),
+                    "script": ("gemini-flash", None),
+                    "screenshot": ("gemini-flash", None),
+                },
+            ),
+        },
+    },
+    "aws_quick": {
+        "cost_effective": {},
+        "high_quality": {
+            "default_model": "quick-smart",
+            "default_effort": "high",
+            "model_by_task_kind": {
+                "research": "quick-balanced",
+                "planning": "quick-smart",
+                "writing": "quick-balanced",
+                "novel_writing": "quick-smart",
+                "doc_review": "quick-smart",
+                "second_opinion": "quick-smart",
+            },
+            "effort_by_task_kind": {
+                "research": "medium",
+                "planning": "high",
+                "writing": "medium",
+                "novel_writing": "high",
+                "doc_review": "high",
+                "second_opinion": "high",
+            },
+            "task_profiles": _cli_preset_profiles(
+                "quick-balanced",
+                "medium",
+                {
+                    "copy": ("quick-fast", None),
+                    "extract": ("quick-fast", None),
+                    "classify": ("quick-fast", None),
+                    "organize": ("quick-fast", None),
+                    "screenshot": ("quick-fast", None),
+                    "visual_acceptance": ("quick-smart", "medium"),
+                    "requirements": ("quick-smart", "medium"),
+                    "code_review": ("quick-smart", "medium"),
+                    "doc_review": ("quick-smart", "medium"),
+                    "technical_plan": ("quick-smart", "high"),
+                    "debug": ("quick-smart", "high"),
+                    "cross_module": ("quick-smart", "high"),
+                    "architecture": ("quick-smart", "high"),
+                    "core_review": ("quick-smart", "high"),
+                    "decision": ("quick-smart", "high"),
+                    "breakthrough": ("quick-smart", "high"),
+                },
+            ),
+        },
+    },
+    "doubao": {
+        "cost_effective": {},
+        "high_quality": {
+            "default_model": "doubao-1.5-pro",
+            "default_effort": "high",
+            "model_by_task_kind": {
+                "script": "doubao-1.5-pro",
+                "code": "glm-4-plus",
+                "research": "qwen-max",
+                "planning": "deepseek-v3",
+                "writing": "kimi-k2",
+                "novel_writing": "kimi-k2",
+                "doc_review": "deepseek-v3",
+                "second_opinion": "deepseek-v3",
+            },
+            "effort_by_task_kind": {
+                "script": "medium",
+                "code": "high",
+                "research": "high",
+                "planning": "high",
+                "writing": "high",
+                "novel_writing": "high",
+                "doc_review": "high",
+                "second_opinion": "high",
+            },
+            "task_profiles": _cli_preset_profiles(
+                "deepseek-v3",
+                "high",
+                {
+                    "copy": ("Auto", "medium"),
+                    "extract": ("Auto", "medium"),
+                    "classify": ("Auto", "medium"),
+                    "organize": ("Auto", "medium"),
+                    "screenshot": ("Auto", "medium"),
+                    "script": ("doubao-1.5-pro", "medium"),
+                    "simple_fix": ("doubao-1.5-pro", "medium"),
+                    "document": ("doubao-1.5-pro", "high"),
+                    "reconstruction": ("doubao-1.5-pro", "high"),
+                    "design": ("doubao-1.5-pro", "high"),
+                    "research": ("qwen-max", "high"),
+                    "visual_acceptance": ("qwen-max", "high"),
+                    "requirements": ("qwen-max", "high"),
+                    "development": ("glm-4-plus", "high"),
+                    "cross_module": ("glm-4-plus", "high"),
+                    "doc_review": ("kimi-k2", "high"),
+                },
+            ),
+        },
+    },
+    "chatgpt_web": {
+        "cost_effective": {},
+        "high_quality": {
+            "default_model": "gpt-5-pro",
+            "default_effort": "medium",
+            "model_by_task_kind": {
+                "image": "gpt-5-pro",
+                "video": "gpt-5-pro",
+            },
+            "effort_by_task_kind": {
+                "image": "medium",
+                "video": "medium",
+            },
+            "task_profiles": {
+                "image_default": {"label": "日常生图与系列锚图", "model": "gpt-5-pro", "effort": "medium"},
+                "image_complex": {"label": "复杂多图一致性与精修", "model": "gpt-5-pro", "effort": "high"},
+                "image_draft": {"label": "快速草图与风格试探", "model": "gpt-5", "effort": "low"},
+                "video_fallback": {"label": "视频备选", "model": "gpt-5-pro", "effort": "medium"},
+            },
+        },
+    },
+    "google_flow": {
+        "cost_effective": {},
+        "high_quality": {
+            "default_model": "imagen-4",
+            "default_effort": "high",
+            "model_by_task_kind": {
+                "image": "imagen-4",
+                "video": "veo-3-flash",
+            },
+            "effort_by_task_kind": {
+                "image": "high",
+                "video": "medium",
+            },
+            "task_profiles": {
+                "image_default": {
+                    "label": "默认高清生图（Imagen 4 / 2K / 高思考 / x1）",
+                    "model": "imagen-4",
+                    "effort": "high",
+                    "resolution": "2K",
+                    "output_count": 1,
+                },
+                "image_draft": {
+                    "label": "快速草图（Imagen 3 / 1K / 中思考 / x1）",
+                    "model": "imagen-3",
+                    "effort": "medium",
+                    "resolution": "1K",
+                    "output_count": 1,
+                },
+                "video_default": {
+                    "label": "默认视频生成（Veo 3 Flash / 16:9 / x1）",
+                    "model": "veo-3-flash",
+                    "effort": "medium",
+                    "aspect_ratio": "16:9",
+                    "output_count": 1,
+                },
+            },
         },
     },
 }
+
+AGY_MODE_PRESETS: dict[str, dict[str, Any]] = MEMBER_MODE_PRESETS["agy_worker"]
+
+QUALITY_MODES: tuple[str, ...] = ("cost_effective", "high_quality")
+PM_DIRECT_AUTHOR_MODES: tuple[str, ...] = ("pm_only", "direct_author")
 
 _DURATION_RE = re.compile(
     r"^\s*(?:(\d+)\s*d)?\s*(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?\s*$",
@@ -284,6 +612,17 @@ def _canonical(member: str, team: dict[str, Any] | None) -> str:
     return resolve_member_id(member, team)
 
 
+def _is_pm_member(canonical: str, team: dict[str, Any] | None) -> bool:
+    resolved_team = load_team() if team is None else team
+    policies = resolved_team.get("policies") or {}
+    mappings = policies.get("pm_by_main_cli") or {}
+    values = set(mappings.values()) if isinstance(mappings, dict) else set()
+    top_level = resolved_team.get("pm_by_main_cli")
+    if isinstance(top_level, dict):
+        values.update(top_level.values())
+    return canonical in values
+
+
 def _filter_low_quota(records: dict[str, Any], current: datetime) -> tuple[dict[str, Any], list[str]]:
     active: dict[str, Any] = {}
     discarded: list[str] = []
@@ -303,6 +642,93 @@ def _filter_low_quota(records: dict[str, Any], current: datetime) -> tuple[dict[
     return active, discarded
 
 
+_MODE_SLOT_KEYS: tuple[str, ...] = (
+    "mode",
+    "fallback_mode",
+    "reset_at",
+    "reason",
+    "recorded_at",
+)
+
+
+def _normalize_mode_slot(raw: Mapping[str, Any], *, mode: str, default_fallback: str) -> dict[str, Any]:
+    return {
+        "mode": mode,
+        "fallback_mode": str(raw.get("fallback_mode") or default_fallback),
+        "reset_at": raw.get("reset_at"),
+        "reason": str(raw.get("reason") or ""),
+        "recorded_at": raw.get("recorded_at"),
+    }
+
+
+def _extract_member_mode_slots(
+    member: str,
+    record: Any,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Extract orthogonal (quality_slot, pm_slot) from a flat or dual-slot member_modes entry."""
+    if not isinstance(record, Mapping):
+        return None, None
+    nested = record.get("modes")
+    nested_map = nested if isinstance(nested, Mapping) else {}
+
+    raw_quality = nested_map.get("quality")
+    if not isinstance(raw_quality, Mapping) and record.get("mode") == "high_quality":
+        raw_quality = record
+
+    raw_pm = nested_map.get("pm")
+    if not isinstance(raw_pm, Mapping):
+        pm_alt = record.get("pm_mode")
+        if isinstance(pm_alt, Mapping):
+            raw_pm = pm_alt
+        elif record.get("mode") == "direct_author":
+            raw_pm = record
+
+    quality_rec: dict[str, Any] | None = None
+    if (
+        isinstance(raw_quality, Mapping)
+        and member in MEMBER_MODE_PRESETS
+        and raw_quality.get("mode") == "high_quality"
+    ):
+        quality_rec = _normalize_mode_slot(
+            raw_quality, mode="high_quality", default_fallback="cost_effective",
+        )
+
+    pm_rec: dict[str, Any] | None = None
+    if isinstance(raw_pm, Mapping) and raw_pm.get("mode") == "direct_author":
+        pm_rec = _normalize_mode_slot(
+            raw_pm, mode="direct_author", default_fallback="pm_only",
+        )
+
+    return quality_rec, pm_rec
+
+
+extract_member_mode_slots = _extract_member_mode_slots
+
+
+def _compose_member_mode_record(
+    quality_rec: dict[str, Any] | None,
+    pm_rec: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Compose flat single-slot record when only 1 slot is active, or backward-compatible dual-slot dict."""
+    if quality_rec is None and pm_rec is None:
+        return None
+    if quality_rec is not None and pm_rec is None:
+        return {k: quality_rec.get(k) for k in _MODE_SLOT_KEYS}
+    if quality_rec is None and pm_rec is not None:
+        return {k: pm_rec.get(k) for k in _MODE_SLOT_KEYS}
+    assert quality_rec is not None and pm_rec is not None
+    q_clean = {k: quality_rec.get(k) for k in _MODE_SLOT_KEYS}
+    pm_clean = {k: pm_rec.get(k) for k in _MODE_SLOT_KEYS}
+    return {
+        **q_clean,
+        "pm_mode": dict(pm_clean),
+        "modes": {
+            "quality": dict(q_clean),
+            "pm": dict(pm_clean),
+        },
+    }
+
+
 def _filter_member_modes(records: dict[str, Any], current: datetime) -> tuple[dict[str, Any], list[str]]:
     active: dict[str, Any] = {}
     discarded: list[str] = []
@@ -310,15 +736,32 @@ def _filter_member_modes(records: dict[str, Any], current: datetime) -> tuple[di
         if not isinstance(record, dict):
             discarded.append(member)
             continue
-        mode = record.get("mode")
-        if not isinstance(mode, str) or mode not in AGY_MODE_PRESETS or mode == "cost_effective":
+        q_rec, pm_rec = _extract_member_mode_slots(member, record)
+        if q_rec is None and pm_rec is None:
             discarded.append(member)
             continue
-        reset = _reset(record, current)
-        if reset is None or reset <= current:
+        slot_pruned = False
+        if q_rec is not None:
+            q_reset = _reset(q_rec, current)
+            if q_reset is None or q_reset <= current:
+                q_rec = None
+                slot_pruned = True
+        if pm_rec is not None:
+            pm_reset = _reset(pm_rec, current)
+            if pm_reset is None or pm_reset <= current:
+                pm_rec = None
+                slot_pruned = True
+        composed = _compose_member_mode_record(q_rec, pm_rec)
+        if composed is None:
             discarded.append(member)
         else:
-            active[member] = record
+            active[member] = composed
+            if (
+                slot_pruned
+                or record.get("mode") != composed.get("mode")
+                or ("modes" in record) != ("modes" in composed)
+            ):
+                discarded.append(member)
     return active, discarded
 
 
@@ -426,33 +869,112 @@ def list_low_quota(*, path: Path | None = None, now: datetime | None = None, pru
             "expired_pruned": discarded if prune else []}
 
 
+def _clear_all_high_quality_modes(
+    *,
+    path: Path | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    current = _now(now)
+    target = _path(path)
+    with _locked(target):
+        cooldowns, low_records, raw_mode_records = _load_full_state(target)
+        active_modes, discarded_modes = _filter_member_modes(raw_mode_records, current)
+        cleared_members: list[str] = []
+        next_modes: dict[str, Any] = {}
+        for m, rec in active_modes.items():
+            q_slot, pm_slot = _extract_member_mode_slots(m, rec)
+            if q_slot is not None:
+                cleared_members.append(m)
+            kept = _compose_member_mode_record(None, pm_slot)
+            if kept is not None:
+                next_modes[m] = kept
+        had_raw_hq = any(
+            _extract_member_mode_slots(m, rec)[0] is not None
+            for m, rec in raw_mode_records.items()
+        )
+        if cleared_members or discarded_modes or had_raw_hq:
+            cooldowns = {
+                key: record for key, record in cooldowns.items()
+                if (r := _reset(record, current)) is not None and r > current
+            }
+            low_records, _ = _filter_low_quota(low_records, current)
+            _write_full_state(target, cooldowns, low_records, next_modes)
+    return {
+        "ok": True,
+        "member": "all",
+        "mode": "cost_effective",
+        "cleared_members": cleared_members,
+        "removed": bool(cleared_members),
+    }
+
+
 def set_member_mode(
     member: str,
     mode: str,
     *,
     reset_at: str | datetime | None = None,
     duration: str | None = None,
-    fallback_mode: str = "cost_effective",
+    fallback_mode: str | None = None,
     reason: str = "",
     path: Path | None = None,
     now: datetime | None = None,
     team: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     current = _now(now)
-    canonical = _canonical(member, team)
-    if canonical != "agy_worker":
-        raise ValueError(f"当前仅支持 agy_worker 动态模式切换，收到: {member!r} ({canonical!r})")
-    if not isinstance(mode, str) or (norm_mode := mode.strip()) not in AGY_MODE_PRESETS:
-        raise ValueError(f"不支持的成员模式: {mode!r}，允许值: {list(AGY_MODE_PRESETS)}")
-    if not isinstance(fallback_mode, str) or (norm_fallback := fallback_mode.strip()) not in AGY_MODE_PRESETS:
-        raise ValueError(f"不支持的回退模式: {fallback_mode!r}，允许值: {list(AGY_MODE_PRESETS)}")
-    if norm_mode == "cost_effective":
-        cleared = clear_member_mode(canonical, path=path, team=team)
+    all_supported_modes = (*QUALITY_MODES, *PM_DIRECT_AUTHOR_MODES)
+    if not isinstance(mode, str) or (norm_mode := mode.strip()) not in all_supported_modes:
+        raise ValueError(
+            f"不支持的成员模式: {mode!r}，允许值: {list(all_supported_modes)}"
+        )
+    if isinstance(member, str) and member.strip().lower() == "all":
+        if norm_mode != "cost_effective":
+            raise ValueError(
+                f"member='all' 仅支持回退至 'cost_effective'，不支持批量设置 {norm_mode!r}"
+            )
+        return _clear_all_high_quality_modes(path=path, now=current)
+
+    resolved_team = load_team() if team is None else team
+    canonical = _canonical(member, resolved_team)
+    if norm_mode in QUALITY_MODES:
+        if canonical not in MEMBER_MODE_PRESETS:
+            raise ValueError(
+                f"成员 {member!r} ({canonical!r}) 为固定模型或不支持品质模式切换"
+                f"（可切换成员: {sorted(MEMBER_MODE_PRESETS)}）"
+            )
+        allowed_modes: Sequence[str] = QUALITY_MODES
+        default_fallback = "cost_effective"
+        clear_mode = "cost_effective"
+        only_clear_target = "high_quality"
+    else:
+        if not _is_pm_member(canonical, resolved_team):
+            raise ValueError(
+                f"成员 {member!r} ({canonical!r}) 非主会话 PM 成员，不支持 {norm_mode!r} 模式"
+            )
+        allowed_modes = PM_DIRECT_AUTHOR_MODES
+        default_fallback = "pm_only"
+        clear_mode = "pm_only"
+        only_clear_target = "direct_author"
+
+    effective_fallback = default_fallback if fallback_mode is None else fallback_mode
+    if not isinstance(effective_fallback, str) or (
+        norm_fallback := effective_fallback.strip()
+    ) not in allowed_modes:
+        raise ValueError(
+            f"不支持的回退模式: {fallback_mode!r}，允许值: {list(allowed_modes)}"
+        )
+    if norm_mode == clear_mode:
+        cleared = clear_member_mode(
+            canonical,
+            path=path,
+            now=current,
+            team=resolved_team,
+            only_mode=only_clear_target,
+        )
         return {
             "ok": True,
             "member": canonical,
-            "mode": "cost_effective",
-            "fallback_mode": "cost_effective",
+            "mode": clear_mode,
+            "fallback_mode": clear_mode,
             "reset_at": None,
             "removed": cleared["removed"],
         }
@@ -492,10 +1014,17 @@ def set_member_mode(
             "reason": str(reason).strip(),
             "recorded_at": current.isoformat(),
         }
-        mode_records[canonical] = {
+        new_slot = {
             k: result[k]
-            for k in ("mode", "fallback_mode", "reset_at", "reason", "recorded_at")
+            for k in _MODE_SLOT_KEYS
         }
+        existing_q, existing_pm = _extract_member_mode_slots(canonical, mode_records.get(canonical))
+        if norm_mode == "high_quality":
+            composed = _compose_member_mode_record(new_slot, existing_pm)
+        else:
+            composed = _compose_member_mode_record(existing_q, new_slot)
+        assert composed is not None
+        mode_records[canonical] = composed
         _write_full_state(target, cooldowns, low_records, mode_records)
     return result
 
@@ -506,12 +1035,41 @@ def clear_member_mode(
     path: Path | None = None,
     now: datetime | None = None,
     team: dict[str, Any] | None = None,
+    only_mode: str | None = None,
 ) -> dict[str, Any]:
-    canonical = _canonical(member, team)
+    if isinstance(member, str) and member.strip().lower() == "all":
+        return _clear_all_high_quality_modes(path=path, now=now)
+    resolved_team = load_team() if team is None else team
+    canonical = _canonical(member, resolved_team)
     target = _path(path)
+    q_slot: dict[str, Any] | None = None
+    pm_slot: dict[str, Any] | None = None
     with _locked(target):
         cooldowns, low_records, mode_records = _load_full_state(target)
-        removed = mode_records.pop(canonical, None) is not None
+        existing = mode_records.get(canonical)
+        q_slot, pm_slot = _extract_member_mode_slots(canonical, existing)
+        if only_mode == "high_quality":
+            if q_slot is not None:
+                removed = True
+                kept = _compose_member_mode_record(None, pm_slot)
+                if kept is None:
+                    mode_records.pop(canonical, None)
+                else:
+                    mode_records[canonical] = kept
+            else:
+                removed = False
+        elif only_mode == "direct_author":
+            if pm_slot is not None:
+                removed = True
+                kept = _compose_member_mode_record(q_slot, None)
+                if kept is None:
+                    mode_records.pop(canonical, None)
+                else:
+                    mode_records[canonical] = kept
+            else:
+                removed = False
+        else:
+            removed = mode_records.pop(canonical, None) is not None
         if removed:
             current = _now(now)
             cooldowns = {
@@ -521,7 +1079,15 @@ def clear_member_mode(
             low_records, _ = _filter_low_quota(low_records, current)
             mode_records, _ = _filter_member_modes(mode_records, current)
             _write_full_state(target, cooldowns, low_records, mode_records)
-    return {"ok": True, "member": canonical, "removed": removed, "mode": "cost_effective"}
+    if only_mode == "direct_author" or (only_mode is None and pm_slot is not None and q_slot is None):
+        cleared_mode = "pm_only"
+    elif only_mode == "high_quality" or canonical in MEMBER_MODE_PRESETS:
+        cleared_mode = "cost_effective"
+    elif _is_pm_member(canonical, resolved_team):
+        cleared_mode = "pm_only"
+    else:
+        cleared_mode = "cost_effective"
+    return {"ok": True, "member": canonical, "removed": removed, "mode": cleared_mode}
 
 
 def list_member_modes(
@@ -562,8 +1128,53 @@ def active_member_mode(
         return None
     canonical = _canonical(member, team)
     modes = list_member_modes(path=path, now=now, prune=False)["active"]
-    record = modes.get(canonical)
-    return dict(record) if isinstance(record, dict) else None
+    q_slot, pm_slot = _extract_member_mode_slots(canonical, modes.get(canonical))
+    return _compose_member_mode_record(q_slot, pm_slot)
+
+
+def is_pm_direct_author_active(
+    member: str,
+    *,
+    path: Path | None = None,
+    now: datetime | None = None,
+    team: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    if _is_test_runner_unisolated(path):
+        return None
+    canonical = _canonical(member, team)
+    modes = list_member_modes(path=path, now=now, prune=False)["active"]
+    _, pm_slot = _extract_member_mode_slots(canonical, modes.get(canonical))
+    return dict(pm_slot) if isinstance(pm_slot, dict) else None
+
+
+def _resolve_preset_cli_profiles(
+    preset: dict[str, Any],
+    fixed_model: str | None = None,
+) -> dict[str, dict[str, Any]] | None:
+    raw_profiles = preset.get("task_profiles")
+    if isinstance(raw_profiles, dict):
+        return raw_profiles
+    default_cfg = preset.get("task_profile_default") or preset.get("default")
+    if not isinstance(default_cfg, dict):
+        return None
+    overrides = preset.get("task_profile_overrides") or preset.get("overrides") or {}
+    expanded: dict[str, dict[str, Any]] = {}
+    for key in _ALL_CLI_PROFILE_KEYS:
+        if key == "local":
+            expanded[key] = {"model": None, "effort": None}
+            continue
+        row = {
+            "model": default_cfg.get("model", fixed_model),
+            "effort": default_cfg.get("effort"),
+        }
+        ov = overrides.get(key) if isinstance(overrides, dict) else None
+        if isinstance(ov, dict):
+            if "model" in ov:
+                row["model"] = ov["model"]
+            if "effort" in ov:
+                row["effort"] = ov["effort"]
+        expanded[key] = row
+    return expanded
 
 
 def apply_member_modes(
@@ -575,48 +1186,110 @@ def apply_member_modes(
     if not isinstance(team, dict):
         return team
     members = team.get("members")
-    if not isinstance(members, dict) or "agy_worker" not in members:
+    if not isinstance(members, dict):
         return team
-    existing_agy = members.get("agy_worker")
-    if isinstance(existing_agy, dict) and existing_agy.get("_active_member_mode") == "high_quality":
+    if _is_test_runner_unisolated(path):
         return team
-    record = active_member_mode("agy_worker", path=path, now=now, team=team)
-    if not isinstance(record, dict) or record.get("mode") != "high_quality":
+    active_modes = list_member_modes(path=path, now=now, prune=False)["active"]
+    pending = [
+        member_id
+        for member_id, record in active_modes.items()
+        if _extract_member_mode_slots(member_id, record)[0] is not None
+        and member_id in MEMBER_MODE_PRESETS
+        and isinstance(members.get(member_id), dict)
+        and members[member_id].get("_active_member_mode") != "high_quality"
+    ]
+    if not pending:
         return team
-    preset = AGY_MODE_PRESETS["high_quality"]
+
     copied = copy.deepcopy(team)
-    agy_member = copied["members"]["agy_worker"]
-    agy_member["_active_member_mode"] = "high_quality"
-    cli_cfg = agy_member.get("cli")
-    if not isinstance(cli_cfg, dict):
-        return copied
-    allowed = set(cli_cfg.get("allowed_models") or ())
-    cli_cfg["default_model"] = preset["default_model"]
-    cli_cfg["default_effort"] = preset["default_effort"]
-    if "model_by_task_kind" in cli_cfg:
-        cli_cfg["model_by_task_kind"] = {
-            kind: model
-            for kind, model in preset["model_by_task_kind"].items()
-            if not allowed or model in allowed
-        }
-    if "effort_by_task_kind" in cli_cfg:
-        cli_cfg["effort_by_task_kind"] = dict(preset["effort_by_task_kind"])
-    profiles = cli_cfg.get("task_profiles")
-    if isinstance(profiles, dict):
-        labels = copied.get("task_profile_labels") if isinstance(copied.get("task_profile_labels"), dict) else {}
-        for prof_key, prof_ov in preset["task_profiles"].items():
-            model_val = prof_ov["model"]
-            if model_val is not None and allowed and model_val not in allowed:
-                continue
-            if isinstance(profiles.get(prof_key), dict):
-                profiles[prof_key]["model"] = model_val
-                profiles[prof_key]["effort"] = prof_ov["effort"]
-            else:
-                profiles[prof_key] = {
-                    "label": labels.get(prof_key, prof_key),
-                    "model": model_val,
-                    "effort": prof_ov["effort"],
+    labels = (
+        copied.get("task_profile_labels")
+        if isinstance(copied.get("task_profile_labels"), dict)
+        else {}
+    )
+    for member_id in pending:
+        preset = MEMBER_MODE_PRESETS[member_id].get("high_quality")
+        if not isinstance(preset, dict):
+            continue
+        member_entry = copied["members"][member_id]
+        member_entry["_active_member_mode"] = "high_quality"
+
+        cli_cfg = member_entry.get("cli")
+        if isinstance(cli_cfg, dict):
+            allowed = set(cli_cfg.get("allowed_models") or ())
+            if cli_cfg.get("dynamic_model") is not False and "default_model" in preset:
+                if not allowed or preset["default_model"] in allowed:
+                    cli_cfg["default_model"] = preset["default_model"]
+            if "default_effort" in preset:
+                cli_cfg["default_effort"] = preset["default_effort"]
+            if "model_by_task_kind" in cli_cfg and isinstance(preset.get("model_by_task_kind"), dict):
+                cli_cfg["model_by_task_kind"] = {
+                    kind: model
+                    for kind, model in preset["model_by_task_kind"].items()
+                    if not allowed or model in allowed
                 }
+            if "effort_by_task_kind" in cli_cfg and isinstance(preset.get("effort_by_task_kind"), dict):
+                cli_cfg["effort_by_task_kind"] = dict(preset["effort_by_task_kind"])
+            profiles = cli_cfg.get("task_profiles")
+            fixed_model = cli_cfg.get("fixed_model") if isinstance(cli_cfg.get("fixed_model"), str) else None
+            preset_profiles = _resolve_preset_cli_profiles(preset, fixed_model=fixed_model)
+            if isinstance(profiles, dict) and isinstance(preset_profiles, dict):
+                valid_models = allowed or ({fixed_model} if fixed_model else set())
+                for prof_key, prof_ov in preset_profiles.items():
+                    if not isinstance(prof_ov, dict):
+                        continue
+                    if prof_key == "local":
+                        existing_local = profiles.get("local")
+                        local_label = (
+                            existing_local.get("label")
+                            if isinstance(existing_local, dict) and isinstance(existing_local.get("label"), str)
+                            else labels.get("local", "local")
+                        )
+                        profiles["local"] = {"label": local_label, "model": None, "effort": None}
+                        continue
+                    model_val = prof_ov["model"] if "model" in prof_ov else fixed_model
+                    if model_val is not None and valid_models and model_val not in valid_models:
+                        continue
+                    if isinstance(profiles.get(prof_key), dict):
+                        profiles[prof_key]["model"] = model_val
+                        profiles[prof_key]["effort"] = prof_ov.get("effort")
+                    else:
+                        profiles[prof_key] = {
+                            "label": labels.get(prof_key, prof_key),
+                            "model": model_val,
+                            "effort": prof_ov.get("effort"),
+                        }
+
+        web_cfg = member_entry.get("web")
+        if isinstance(web_cfg, dict):
+            web_allowed = set(web_cfg.get("allowed_models") or ())
+            if "default_model" in preset and (not web_allowed or preset["default_model"] in web_allowed):
+                web_cfg["default_model"] = preset["default_model"]
+            if "default_effort" in preset:
+                web_cfg["default_effort"] = preset["default_effort"]
+            if isinstance(preset.get("model_by_task_kind"), dict):
+                web_cfg["model_by_task_kind"] = {
+                    kind: model
+                    for kind, model in preset["model_by_task_kind"].items()
+                    if not web_allowed or model in web_allowed
+                }
+            if isinstance(preset.get("effort_by_task_kind"), dict):
+                web_cfg["effort_by_task_kind"] = dict(preset["effort_by_task_kind"])
+            web_profiles = web_cfg.get("task_profiles")
+            if isinstance(web_profiles, dict) and isinstance(preset.get("task_profiles"), dict):
+                for prof_key, prof_ov in preset["task_profiles"].items():
+                    if not isinstance(prof_ov, dict):
+                        continue
+                    model_val = prof_ov.get("model")
+                    if model_val is not None and web_allowed and model_val not in web_allowed:
+                        continue
+                    if isinstance(web_profiles.get(prof_key), dict):
+                        merged_prof = dict(web_profiles[prof_key])
+                        merged_prof.update(prof_ov)
+                        web_profiles[prof_key] = merged_prof
+                    else:
+                        web_profiles[prof_key] = dict(prof_ov)
     return copied
 
 

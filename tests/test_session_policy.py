@@ -83,12 +83,12 @@ class SessionPolicyTests(unittest.TestCase):
                 stream.write(json.dumps({"type": "message", "message": row}) + "\n")
         return subprocess.CompletedProcess(command, native_exit, "\n".join(json.dumps(e) for e in events), "")
 
-    def _dispatch(self, task_kind="research", main_session_id="session-policy-main", **kwargs):
+    def _dispatch(self, task_kind="research", main_session_id="session-policy-main", task_profile="research", **kwargs):
         with patch.object(dispatch, "load_team", return_value=self.team), \
              patch.object(dispatch, "resolve_bin", return_value="/fake/pi"), \
              patch.object(dispatch, "_run_command", side_effect=self._fake_run):
             return dispatch.dispatch_cli(
-                "gemini_pi", "任务", task_kind=task_kind, task_profile="research",
+                "gemini_pi", "任务", task_kind=task_kind, task_profile=task_profile,
                 cwd=str(self.cwd), terminal=False,
                 main_cli="deepseek" if main_session_id else None, main_session_id=main_session_id,
                 **kwargs,
@@ -397,11 +397,11 @@ class SessionPolicyTests(unittest.TestCase):
 
     def test_novel_writing_resumes_large_context(self):
         self.usage = {"input": 150_000, "output": 20}
-        self._dispatch(task_kind="novel_writing", task_id="task-novel")
+        self._dispatch(task_kind="novel_writing", task_profile="document", task_id="task-novel")
         sid = self._binding()["session_id"]
         self.assertEqual(sessions.get_task_session("task-novel")["context_tokens"], 150_020)
 
-        result = self._dispatch(task_kind="novel_writing", task_id="task-novel")
+        result = self._dispatch(task_kind="novel_writing", task_profile="document", task_id="task-novel")
         self.assertIn(f"ok:{sid}", result)
         self.assertEqual(self._binding()["session_id"], sid)
         self.assertEqual(sessions.get_task_session("task-novel")["effort"], "medium")

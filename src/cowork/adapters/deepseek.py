@@ -175,6 +175,9 @@ def build_deepseek_command(
             non_reasoning=False,
         ),
     }
+    active_mode = ((data_team.get("members") or {}).get("deepseek") or {}).get("_active_member_mode")
+    if active_mode:
+        meta["member_mode"] = str(active_mode)
     if meta["route_reason"].startswith("adaptive:"):
         logger.info(
             "effort adaptive member=deepseek task_kind=%s model=%s effort=%s reason=%s",

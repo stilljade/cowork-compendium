@@ -134,6 +134,8 @@ def check_role(
 
 
 def _check_role(author, reviewer, pm, fallback_reason, fallback_evidence, team, entry):
+    from . import quota as _quota
+
     members = team["members"]
     active_pm = resolve_active_pm(team, main_cli=entry)
     if pm is not None and pm != active_pm:
@@ -148,7 +150,8 @@ def _check_role(author, reviewer, pm, fallback_reason, fallback_evidence, team, 
     if active_pm not in members:
         raise ValueError("author, reviewer and PM must be known members")
     direct = team["policies"].get("pm_direct_author_by_main_cli", {}).get(entry)
-    if author == active_pm and direct != active_pm and (
+    dynamic_direct = _quota.is_pm_direct_author_active(active_pm, team=team) is not None
+    if author == active_pm and direct != active_pm and not dynamic_direct and (
         not nonempty(fallback_reason) or not evidence(fallback_evidence)
     ):
         raise ValueError("PM author requires a nonempty fallback reason and evidence file")

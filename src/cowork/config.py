@@ -677,11 +677,17 @@ def resolve_web_config(
     team: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Resolve model, effort and UI control targets for a configured web channel."""
-    team = load_team() if team is None else team
-    members = team.get("members") or {}
+    if team is None:
+        from . import quota
+
+        resolved_team = quota.apply_member_modes(load_team())
+    else:
+        resolved_team = team
+    members = resolved_team.get("members") or {}
     if member_id not in members:
         raise ValueError(f"unknown web member: {member_id!r}")
-    web_cfg = members[member_id].get("web")
+    member_entry = members[member_id]
+    web_cfg = member_entry.get("web")
     if not isinstance(web_cfg, dict):
         raise ValueError(f"member {member_id!r} has no web model/effort configuration")
     parse_task_kind(task_kind)
@@ -746,6 +752,9 @@ def resolve_web_config(
         "fast_mode": resolved_fast,
         "worker_effort_cap": worker_levels[-1],
     }
+    active_mode = member_entry.get("_active_member_mode")
+    if active_mode:
+        result["member_mode"] = str(active_mode)
     allowed_res = web_cfg.get("allowed_resolutions")
     if allowed_res is not None:
         sel_res = (

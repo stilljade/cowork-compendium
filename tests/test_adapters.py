@@ -184,7 +184,7 @@ class HeadlessCommandTests(AdapterTestBase):
             add_dirs=["/tmp"], allowed_tools=["Read"],
         )
         self.assertEqual(command[-10:], [
-            "--model", "gpt-5", "--effort", "low",
+            "--model", "gpt-5-mini", "--effort", "low",
             "--add-dir", "/tmp", "--allowedTools", "Read", "--", "prompt",
         ])
         dispatched, _ = dispatch.build_cli_command(
@@ -269,7 +269,7 @@ class HeadlessCommandTests(AdapterTestBase):
         self.assertEqual(command, dispatched)
         self.assertEqual(meta, dispatched_meta)
         self.assertEqual(command[0], "/fake/bin")
-        self.assertEqual(command[command.index("--thinking") + 1], "medium")
+        self.assertEqual(command[command.index("--thinking") + 1], "low")
         self.assertIn("--mode", command)
         self.assertIn("json", command)
         self.assertIn("--print", command)

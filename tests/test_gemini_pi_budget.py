@@ -53,11 +53,11 @@ class PiDispatchBudgetTests(unittest.TestCase):
         )
         self.script.chmod(0o755)
 
-    def _dispatch(self, task_kind="research", **kwargs):
+    def _dispatch(self, task_kind="research", task_profile="research", **kwargs):
         with patch.object(dispatch, "load_team", return_value=self.team), \
              patch.object(dispatch, "resolve_bin", return_value=str(self.script)):
             return dispatch.dispatch_cli(
-                "gemini_pi", "任务", reviewer="deepseek", task_kind=task_kind, task_profile="research",
+                "gemini_pi", "任务", reviewer="deepseek", task_kind=task_kind, task_profile=task_profile,
                 cwd=str(self.root), terminal=False, **kwargs,
             )
 
@@ -102,7 +102,7 @@ class PiDispatchBudgetTests(unittest.TestCase):
 
     def test_novel_writing_keeps_its_route(self):
         self._write_worker(4, 40_000)
-        result = self._dispatch(task_kind="novel_writing", task_id="task-novel")
+        result = self._dispatch(task_kind="novel_writing", task_profile="document", task_id="task-novel")
         record = sessions.get_task_session("task-novel")
         self.assertIsNotNone(record, result)
         self.assertEqual(result, f"FINISHED\n\n[session_id: {record['session_id']}]")

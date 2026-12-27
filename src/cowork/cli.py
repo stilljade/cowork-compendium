@@ -150,18 +150,39 @@ def status(main_cli: str | None = None, main_session_id: str | None = None) -> d
     )
     for ident, mode_info in member_modes.items():
         if ident in members_availability and isinstance(mode_info, dict):
-            members_availability[ident]["active_mode"] = {
-                "mode": mode_info.get("mode"),
-                "reset_at": mode_info.get("reset_at"),
-                "fallback_mode": mode_info.get("fallback_mode", "cost_effective"),
-            }
+            q_slot, pm_slot = quota.extract_member_mode_slots(ident, mode_info)
+            primary = q_slot or pm_slot
+            if primary is not None:
+                active_entry: dict[str, Any] = {
+                    "mode": primary.get("mode"),
+                    "reset_at": primary.get("reset_at"),
+                    "fallback_mode": primary.get(
+                        "fallback_mode",
+                        "pm_only" if primary.get("mode") == "direct_author" else "cost_effective",
+                    ),
+                }
+                if q_slot is not None and pm_slot is not None:
+                    active_entry["pm_mode"] = {
+                        "mode": pm_slot.get("mode"),
+                        "reset_at": pm_slot.get("reset_at"),
+                        "fallback_mode": pm_slot.get("fallback_mode", "pm_only"),
+                    }
+                members_availability[ident]["active_mode"] = active_entry
     routing_live = quota.live_routing(team, availability=members_availability)
     review_live = quota.live_review_candidates(team, availability=members_availability)
     entry = resolve_main_cli(main_cli, main_session_id)
     active_pm = resolve_active_pm(team, main_cli=entry, required=False)
+    _, pm_direct_mode = (
+        quota.extract_member_mode_slots(active_pm, member_modes.get(active_pm))
+        if active_pm
+        else (None, None)
+    )
     pm_direct_author_enabled = (
         bool(active_pm)
-        and team.get("policies", {}).get("pm_direct_author_by_main_cli", {}).get(entry) == active_pm
+        and (
+            team.get("policies", {}).get("pm_direct_author_by_main_cli", {}).get(entry) == active_pm
+            or pm_direct_mode is not None
+        )
     )
     avoid_window_members = {
         ident: info["avoid_window"]
@@ -175,6 +196,7 @@ def status(main_cli: str | None = None, main_session_id: str | None = None) -> d
         "member_count": len(team["members"]),
         "pm": active_pm,
         "pm_direct_author_enabled": pm_direct_author_enabled,
+        "pm_direct_author_reset_at": pm_direct_mode.get("reset_at") if pm_direct_mode else None,
         "fix_on_error": bool(team.get("policies", {}).get("fix_on_error", True)),
         "skip_member_only_when": list(team.get("policies", {}).get("skip_member_only_when") or ["paused", "cooldown"]),
         "paused_members": paused_members,
@@ -1236,13 +1258,13 @@ def _build_quota_parser() -> Parser:
     clear_low_parser = sub.add_parser("clear-low")
     clear_low_parser.add_argument("--member", required=True)
     mode_parser = sub.add_parser("mode")
-    mode_parser.add_argument("--member", required=True)
-    mode_parser.add_argument("--mode", required=True)
+    mode_parser.add_argument("--member", required=True, help="成员 ID（或 all 一键回退全部 high_quality 至 cost_effective）")
+    mode_parser.add_argument("--mode", required=True, help="目标模式：cost_effective / high_quality / pm_only / direct_author")
     mode_parser.add_argument("--reset-at", default=None)
     mode_parser.add_argument("--duration", default=None)
     mode_parser.add_argument("--reason", default="")
     clear_mode_parser = sub.add_parser("clear-mode")
-    clear_mode_parser.add_argument("--member", required=True)
+    clear_mode_parser.add_argument("--member", required=True, help="成员 ID（或 all 一键清除全部 high_quality 模式）")
     return parser
 
 
