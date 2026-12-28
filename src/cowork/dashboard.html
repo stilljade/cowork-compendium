@@ -125,6 +125,7 @@ main.shell {padding-block:20px 40px;display:grid;gap:16px;grid-template-columns:
 .run time {font-size:12px;color:var(--sub)}
 .run-id {font-size:12px;margin-top:8px;overflow-wrap:anywhere}
 .progress {color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12px;margin:3px 0 11px}
+.run-alert {background:var(--red-bg);color:var(--red);padding:8px;border-radius:6px;margin-bottom:11px;overflow-wrap:anywhere}
 .run-foot {display:flex;align-items:center;gap:18px;flex-wrap:wrap}
 .usage {flex:1 1 155px;min-width:0}
 .usage small {font-size:11px;display:block;overflow-wrap:anywhere}
@@ -152,12 +153,17 @@ th:first-child,td:first-child {padding-left:18px}
 th:last-child,td:last-child {padding-right:18px;text-align:right}
 tbody tr:hover {background:var(--canvas)}
 .team td,.team th {padding-block:8px;padding-inline:5px}
-.team td:first-child,.team th:first-child {width:41%;padding-left:17px}
-.team td:nth-child(2),.team th:nth-child(2) {width:22%}
-.team td:last-child,.team th:last-child {width:16%;padding-right:17px}
-.team td:nth-last-child(-n+2),.team th:nth-last-child(-n+2) {text-align:right}
+.team td:first-child,.team th:first-child {width:35%;padding-left:17px}
+.team td:nth-child(2),.team th:nth-child(2) {width:20%}
+.team td:nth-child(3),.team th:nth-child(3) {width:15%}
+.team td:nth-child(4),.team th:nth-child(4) {width:13%}
+.team td:last-child,.team th:last-child {width:17%;padding-right:17px}
+.team td:nth-last-child(-n+3),.team th:nth-last-child(-n+3) {text-align:right}
 .team td:first-child {font-family:inherit}
 .team .row {gap:8px}
+.switch-btn {padding:3px 9px;font-size:11px;border-radius:6px;line-height:1.4}
+.switch-btn.resume {color:var(--green);border-color:color-mix(in srgb,var(--green) 35%,var(--line));background:var(--green-bg)}
+.switch-btn.resume:hover {background:var(--hover)}
 .avatar {font:600 11px var(--mono);width:27px;height:27px}
 .family {font:11px var(--mono);color:var(--muted)}
 #cost {padding:0 18px 16px}
@@ -316,7 +322,7 @@ dialog::backdrop {background:rgba(15,23,42,.34)}
     <div class="side">
       <section class="card">
         <div class="between section-head"><h2 data-icon="team">团队健康</h2><small id="teamScopeLabel">今日通过率与调用</small></div>
-        <table class="team"><thead><tr><th>成员 / 家族</th><th>状态</th><th>通过率</th><th>调用</th></tr></thead>
+        <table class="team"><thead><tr><th>成员 / 家族</th><th>状态</th><th>通过率</th><th>调用</th><th>开关</th></tr></thead>
           <tbody id="members"></tbody></table>
       </section>
       <section class="card">
@@ -570,7 +576,7 @@ function metric(title,value,caption,symbol,color) {
     div('metric',value),small(caption));
 }
 function runStatus(run) {
-  if (run.status==='running' && run.pid_alive!==false) return 'running';
+  if ((run.status==='running' || run.status==='queued_for_lock') && run.pid_alive!==false) return 'running';
   return run.status==='completed' && (!run.outcome || run.outcome==='ok') ? 'completed' : 'error';
 }
 function metrics() {
@@ -790,6 +796,7 @@ function duration(ms) {
 }
 setInterval(updateTimers,1000);
 const states = {
+  queued_for_lock:['等锁中','amber'],
   running:['运行中','blue'],completed:['已完成','green'],ok:['成功','green'],passed:['通过','green'],
   review_passed:['验收通过','green'],planned:['待派单',''],rework:['返修','amber'],
   needs_review:['待复核','amber'],pm_intervention:['PM 介入','red'],failed:['未通过','red'],
@@ -800,8 +807,9 @@ function stateBadge(status) {
 }
 function runCard(r) {
   const status=runStatus(r), active=status==='running', clock=el('time','',duration(r.duration_ms));
+  const queued=r.raw_status==='queued_for_lock' || r.status==='queued_for_lock';
   if (active && r.started_ts) clock.dataset.start=r.started_ts;
-  const meta=div('row wrap',stateBadge(status),el('strong','',nameOf(r.worker || r.member)),
+  const meta=div('row wrap',stateBadge(queued ? 'queued_for_lock' : status),el('strong','',nameOf(r.worker || r.member)),
     el('small','mono',r.role || '—'));
   if (r.mode==='read-only' || r.mode==='workspace-write') {
     meta.append(el('span','pill mono '+(r.mode==='read-only' ? 'green' : 'blue'),icon('shield'),r.mode));
@@ -827,7 +835,8 @@ function runCard(r) {
     },'copy'),resumeButton(params.task_id,params.member));
   }
   return div('card run'+(active?' active':''),div('between wrap',meta,clock),
-    div('mono run-id',r.task_id || '未绑定任务'),progress,div('run-foot',usage,actions));
+    div('mono run-id',r.task_id || '未绑定任务'),progress,
+    ...(r.stall_alert ? [div('run-alert',r.stall_alert)] : []),div('run-foot',usage,actions));
 }
 function renderRuns() {
   if (!data) return;
@@ -856,7 +865,7 @@ function renderTeam() {
   const title=scopeTitle(s);
   $('teamScopeLabel').textContent = title+'通过率与调用';
   $('costTitle').textContent = title+'消耗';
-  const rows=members.map(m=>{
+  const rows=members.filter(m=>!m.hidden).map(m=>{
     const calls=b.by_member?.[m.id]?.calls || 0, a=b.acceptance?.by_member?.[m.id];
     const rate=a && (a.passed+a.failed) ? a.passed/(a.passed+a.failed) : null;
     const qState=m.quota?.state;
@@ -870,7 +879,30 @@ function renderTeam() {
     status.title=m.paused_reason || m.cooldown?.reset_at || lowTip || m.availability?.reason || '';
     const label=div('row',div('avatar',m.id.slice(0,2).toUpperCase()),
       div('',el('strong','',m.name),div('family',m.family || '—')));
-    return el('tr','',el('td','',label),el('td','',status),el('td','',pct(rate)),el('td','',fmt(calls)));
+    const toggleBtn=el('button','switch-btn'+(m.paused?' resume':''),m.paused?'启用':'停用');
+    toggleBtn.type='button';
+    if (m.is_pm) {
+      toggleBtn.disabled=true;
+      toggleBtn.title='当前活跃 PM 不可直接停用';
+    } else {
+      toggleBtn.title=m.paused ? ('点击启用 '+m.name) : ('点击停用 '+m.name);
+      toggleBtn.onclick=async ()=>{
+        toggleBtn.disabled=true;
+        try {
+          const nextAction=m.paused ? 'resume' : 'pause';
+          const reason=m.paused ? '' : 'Dashboard 开关停用';
+          await api('member-pause',{member:m.id,action:nextAction,reason});
+          toast((nextAction==='pause' ? '已停用 · ' : '已启用 · ')+m.name);
+          const fresh=await api('overview');
+          render(fresh);
+        } catch (err) {
+          toast(err.message);
+        } finally {
+          if (toggleBtn.isConnected) toggleBtn.disabled=false;
+        }
+      };
+    }
+    return el('tr','',el('td','',label),el('td','',status),el('td','',pct(rate)),el('td','',fmt(calls)),el('td','',toggleBtn));
   });
   $('members').replaceChildren(...rows);
   const cost=Object.entries(b.by_member || {}).filter(([,v])=>v.calls).map(([id,v])=>

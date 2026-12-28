@@ -9,7 +9,7 @@ from pathlib import Path
 import threading
 from typing import Any
 
-from .taxonomy import TASK_GROUPS, TaskKind, get_model_capability, parse_task_kind
+from .taxonomy import TASK_GROUPS, TaskKind, get_model_capability, parse_task_kind, validate_model_capability
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG_DIR = ROOT / "config"
@@ -42,13 +42,15 @@ def resolve_active_pm(
     main_cli: str | None = None,
     required: bool = True,
 ) -> str | None:
+    from . import quota
+
     team = load_team() if team is None else team
     members = team["members"]
     env_pm = os.environ.get("COWORK_ACTIVE_PM")
     if env_pm is not None:
         if env_pm not in members:
             raise ValueError("active PM must be a known member")
-        if members[env_pm].get("paused") is True:
+        if quota.is_member_paused(env_pm, team)[0]:
             if required:
                 raise ValueError(f"active PM {env_pm} is paused")
             return None
@@ -59,7 +61,7 @@ def resolve_active_pm(
     if mapped is not None:
         if mapped not in members:
             raise ValueError("active PM must be a known member")
-        if members[mapped].get("paused") is True:
+        if quota.is_member_paused(mapped, team)[0]:
             if required:
                 raise ValueError(f"active PM {mapped} is paused")
             return None
@@ -240,6 +242,33 @@ def _validate_model_capabilities(ident: str, cli: dict[str, Any]) -> None:
             )
 
 
+def _validate_quota_sources(members: dict[str, Any]) -> None:
+    links: dict[str, str] = {}
+    for ident, member in members.items():
+        if not isinstance(member, dict) or "quota_source" not in member:
+            continue
+        source = member["quota_source"]
+        field = f"members.{ident}.quota_source"
+        if not isinstance(source, str) or not source.strip():
+            raise ValueError(f"{field} must be a nonempty string")
+        if source == ident:
+            raise ValueError(f"{field} cannot reference itself")
+        if source not in members:
+            raise ValueError(f"{field} must reference an existing member: {source!r}")
+        links[ident] = source
+
+    checked: set[str] = set()
+    for ident in links:
+        pending: set[str] = set()
+        current = ident
+        while current in links and current not in checked:
+            if current in pending:
+                raise ValueError(f"members.{current}.quota_source forms a cycle")
+            pending.add(current)
+            current = links[current]
+        checked.update(pending)
+
+
 def load_team(path: Path | str | None = None) -> dict[str, Any]:
     target = (Path(path) if path is not None else TEAM_FILE).resolve()
     stat = target.stat()
@@ -254,6 +283,7 @@ def load_team(path: Path | str | None = None) -> dict[str, Any]:
     if not isinstance(data, dict) or not isinstance(data.get("members"), dict) or not data["members"]:
         raise ValueError("team members must be a nonempty object")
     members = data["members"]
+    _validate_quota_sources(members)
     groups = data.get("task_kinds")
     known_kinds = _validate_task_kinds(groups)
     reserved_names = set(members)
@@ -331,6 +361,20 @@ def load_team(path: Path | str | None = None) -> dict[str, Any]:
                 raise ValueError(f"duplicate member ID or alias: {alias}")
             reserved_names.add(alias)
         cli = member.get("cli")
+        if "supports_ro_bash_probe" in member and not isinstance(member["supports_ro_bash_probe"], bool):
+            raise ValueError(f"members.{ident}.supports_ro_bash_probe must be bool")
+        if isinstance(cli, dict) and "escalation_ladder" in cli:
+            ladder = cli["escalation_ladder"]
+            field = f"members.{ident}.cli.escalation_ladder"
+            if not isinstance(ladder, list) or not ladder:
+                raise ValueError(f"{field} must be a nonempty list")
+            allowed = cli.get("allowed_models") or [cli.get("fixed_model")]
+            for step in ladder:
+                if (not isinstance(step, dict) or set(step) != {"model", "effort"}
+                        or not isinstance(step["model"], str) or step["model"] not in allowed
+                        or (step["effort"] is not None and not isinstance(step["effort"], str))):
+                    raise ValueError(f"invalid {field} step: {step!r}")
+                validate_model_capability(step["model"], effort=step["effort"])
         if isinstance(cli, dict):
             _expand_cli_task_profiles(ident, cli, task_profile_labels)
         if isinstance(cli, dict) and (cli.get("dynamic_effort") or any(
@@ -442,6 +486,8 @@ def load_team(path: Path | str | None = None) -> dict[str, Any]:
         raise ValueError("policies.block_pm_self_cli_dispatch must be a boolean")
     if "fix_on_error" in policies and not isinstance(policies["fix_on_error"], bool):
         raise ValueError("policies.fix_on_error must be a boolean")
+    if "forbid_caller_timeout_sec" in policies and not isinstance(policies["forbid_caller_timeout_sec"], bool):
+        raise ValueError("policies.forbid_caller_timeout_sec must be a boolean")
     if "skip_member_only_when" in policies:
         allowed_skip = policies["skip_member_only_when"]
         if (
@@ -755,6 +801,8 @@ def resolve_web_config(
     active_mode = member_entry.get("_active_member_mode")
     if active_mode:
         result["member_mode"] = str(active_mode)
+    if member_entry.get("_auto_economy_reason"):
+        result["auto_economy_reason"] = member_entry["_auto_economy_reason"]
     allowed_res = web_cfg.get("allowed_resolutions")
     if allowed_res is not None:
         sel_res = (
@@ -811,3 +859,9 @@ def resolve_member_id(dispatch_name: str, team: dict[str, Any] | None = None) ->
         if dispatch_name in variants or dispatch_name in cfg.get("aliases", ()):
             return ident
     raise ValueError(f"unknown member or variant: {dispatch_name}")
+
+
+def resolve_quota_source(member_id: str, team: dict[str, Any] | None = None) -> str | None:
+    """Return the member's directly configured shared quota source, if any."""
+    team = load_team() if team is None else team
+    return team["members"][member_id].get("quota_source")

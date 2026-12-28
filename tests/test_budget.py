@@ -27,6 +27,11 @@ class BudgetLedgerTests(unittest.TestCase):
     def setUp(self):
         patch_unpaused_team(self)
 
+    def test_invalid_acceptance_category_is_not_recorded(self):
+        with self.assertRaisesRegex(ValueError, "^acceptance category must be business or env$"):
+            budget.record_acceptance(member="codex", task_kind="code", outcome="failed", category="quota")
+        self.assertEqual(budget.ledger_snapshot()["acceptances"], [])
+
     def test_first_finish_wins_and_acceptance_is_unique(self):
         team = _team_with_budget(daily_calls=10)
         args = dict(member="claude", task_kind="code", team=team, task_id="one")

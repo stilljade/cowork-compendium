@@ -142,6 +142,18 @@ class TestCodeFirstSkillSync(unittest.TestCase):
         self.assertFalse(ok_pm)
         self.assertIn("antigravity", detail_pm)
 
+    def test_forbid_caller_timeout_policy_and_drift_detection(self) -> None:
+        self.assertIs(self.team["policies"]["forbid_caller_timeout_sec"], True)
+        rendered = render_team_routing_block(self.team)
+        self.assertIn("零超时硬边界（`forbid_caller_timeout_sec`）", rendered)
+        self.assertIn("已全局禁止调用方传入 `timeout_sec`", rendered)
+
+        mutated = copy.deepcopy(self.team)
+        mutated["policies"]["forbid_caller_timeout_sec"] = False
+        ok, detail = check_skill_sync(self.skill_text, mutated)
+        self.assertFalse(ok)
+        self.assertIn("forbid_caller_timeout_sec", detail)
+
 
 if __name__ == "__main__":
     unittest.main()

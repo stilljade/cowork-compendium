@@ -158,8 +158,8 @@ def _check_role(author, reviewer, pm, fallback_reason, fallback_evidence, team, 
     if author == reviewer:
         raise ValueError("author and reviewer must differ")
     for ident in (author, reviewer):
-        if members[ident].get("paused") is True:
-            reason = members[ident].get("paused_reason", "")
+        is_paused, reason = _quota.is_member_paused(ident, team)
+        if is_paused:
             suffix = f": {reason}" if reason else ""
             raise ValueError(f"member {ident} is paused{suffix}")
     if members[author]["family"] == members[reviewer]["family"]:

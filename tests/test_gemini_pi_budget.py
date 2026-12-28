@@ -91,6 +91,7 @@ class PiDispatchBudgetTests(unittest.TestCase):
         self.assertEqual(budget.summarize()["totals"]["input_tokens"], 160_100)
 
     def test_explicit_timeout_still_stops_worker_and_preserves_session_id(self):
+        self.team["policies"]["forbid_caller_timeout_sec"] = False
         self._write_worker(3, 100, final_delay=5)
         result = self._dispatch(task_id="task-timeout", timeout_sec=1)
         record = sessions.get_task_session("task-timeout")

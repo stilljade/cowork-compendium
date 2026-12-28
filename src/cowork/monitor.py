@@ -11,6 +11,7 @@ import errno
 import fcntl
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -21,6 +22,7 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -33,11 +35,24 @@ logger = logging.getLogger("cowork.monitor")
 MONITOR_DIR = STATE_DIR / "monitor"
 MONITOR_SESSION = "cowork-monitor"
 MAX_RECENT_RUNS = 50
+ACTIVE_RUN_STATUSES = ("running", "queued_for_lock")
 EVENTS_MAX_BYTES = 2 * 1024 * 1024
 EVENTS_KEEP_LINES = 500
 _MAX_SUMMARY_CHARS = 160
 _DEFAULT_MONITOR_DIR = MONITOR_DIR
 _DEFAULT_STATE_DIR = STATE_DIR
+_AGY_MEMBERS = ("agy_rw", "agy_ro", "agy_worker", "agy_cli")
+_AGY_STAMP = re.compile(r"^[IWE](\d{4} \d{2}:\d{2}:\d{2}\.\d{6})\s")
+_AGY_CONVERSATION = re.compile(r"Created conversation ([0-9a-f-]{36})\b", re.IGNORECASE)
+_AGY_RETRY = re.compile(r"\bretry=(\d+)/(\d+)\b")
+_AGY_PROGRESS = (
+    "streamgeneratecontent?alt=sse", "auto-approving file write",
+    "tool confirmation for conversation", "sending user message to conversation",
+)
+_AGY_ERRORS = (
+    "http 503", "unavailable (code 503)", "resuming stream generation from continuation checkpoint",
+    "retrying continuation stream dial", "stream idle timeout",
+)
 
 
 def _now() -> float:
@@ -129,12 +144,11 @@ def _load_runs(directory: Path) -> list[dict[str, Any]]:
 
 
 def _write_runs(directory: Path, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    running = [row for row in rows if row.get("status") == "running"]
-    finished = [row for row in rows if row.get("status") != "running"]
-    running.sort(key=lambda row: row.get("updated_ts") or 0, reverse=True)
+    active = [row for row in rows if row.get("status") in ACTIVE_RUN_STATUSES]
+    finished = [row for row in rows if row.get("status") not in ACTIVE_RUN_STATUSES]
     finished.sort(key=lambda row: row.get("updated_ts") or 0, reverse=True)
     kept = sorted(
-        running + finished[:MAX_RECENT_RUNS],
+        active + finished[:MAX_RECENT_RUNS],
         key=lambda row: row.get("updated_ts") or 0,
         reverse=True,
     )
@@ -324,6 +338,71 @@ def record_run_start(
         return dict(record)
 
 
+def record_run_queued(
+    attempt_id: str,
+    *,
+    lock_key: str | None = None,
+    lock_path: str | None = None,
+    holder_pid: int | None = None,
+    holder_task_id: str | None = None,
+    holder_member: str | None = None,
+    holder_acquired_at: str | None = None,
+) -> dict[str, Any] | None:
+    summary = (
+        f"queued for lock (holder pid={holder_pid or '-'} "
+        f"task={holder_task_id or '-'} member={holder_member or '-'})"
+    )
+    with _lock() as directory:
+        rows = _load_runs(directory)
+        run = _find_run(rows, attempt_id)
+        if run is None or run.get("status") not in ACTIVE_RUN_STATUSES:
+            return None
+        now = _now()
+        lock_wait = {
+            "lock_key": lock_key,
+            "lock_path": lock_path,
+            "holder_pid": holder_pid,
+            "holder_task_id": holder_task_id,
+            "holder_member": holder_member,
+            "holder_acquired_at": holder_acquired_at,
+            "queued_at": _iso(now),
+        }
+        run.update(status="queued_for_lock", lock_wait=lock_wait, last_event=summary,
+                   updated_at=_iso(now), updated_ts=now)
+        _write_runs(directory, rows)
+        _append_event(directory, {
+            "ts": _iso(now), "event": "queued_for_lock", "attempt_id": attempt_id,
+            "member": run.get("member"), "lock_wait": lock_wait, "summary": summary,
+        })
+        _append_live(directory, f"{run.get('member') or attempt_id} [{attempt_id}] {summary}")
+        return dict(run)
+
+
+def _mark_lock_acquired(
+    directory: Path, rows: list[dict[str, Any]], run: dict[str, Any], now: float,
+) -> None:
+    summary = "lock acquired; starting"
+    run.update(status="running", lock_wait=None, last_event=summary,
+               updated_at=_iso(now), updated_ts=now)
+    _write_runs(directory, rows)
+    attempt_id = run["attempt_id"]
+    _append_event(directory, {
+        "ts": _iso(now), "event": "lock_acquired", "attempt_id": attempt_id,
+        "member": run.get("member"), "summary": summary,
+    })
+    _append_live(directory, f"{run.get('member') or attempt_id} [{attempt_id}] {summary}")
+
+
+def record_run_lock_acquired(attempt_id: str) -> dict[str, Any] | None:
+    with _lock() as directory:
+        rows = _load_runs(directory)
+        run = _find_run(rows, attempt_id)
+        if run is None or run.get("status") != "queued_for_lock":
+            return None
+        _mark_lock_acquired(directory, rows, run, _now())
+        return dict(run)
+
+
 def record_run_pid(attempt_id: str, pid: int | None) -> dict[str, Any] | None:
     """Attach the live child worker PID to an active monitor run entry."""
     if not isinstance(attempt_id, str) or not attempt_id.strip():
@@ -333,15 +412,18 @@ def record_run_pid(attempt_id: str, pid: int | None) -> dict[str, Any] | None:
     with _lock() as directory:
         rows = _load_runs(directory)
         existing = _find_run(rows, attempt_id)
-        if existing is None or existing.get("status") != "running":
+        if existing is None or existing.get("status") not in ACTIVE_RUN_STATUSES:
             return None
-        if existing.get("pid") == pid:
+        queued = existing.get("status") == "queued_for_lock"
+        if not queued and existing.get("pid") == pid:
             return dict(existing)
         now = _now()
         existing["pid"] = pid
-        existing["updated_at"] = _iso(now)
-        existing["updated_ts"] = now
-        _write_runs(directory, rows)
+        if queued:
+            _mark_lock_acquired(directory, rows, existing, now)
+        else:
+            existing.update(updated_at=_iso(now), updated_ts=now)
+            _write_runs(directory, rows)
         return dict(existing)
 
 
@@ -459,6 +541,7 @@ def record_run_end(
         status = _status_for_outcome(outcome)
         existing.update({
             "status": status,
+            "lock_wait": None,
             "outcome": outcome,
             "session_id": session_id or existing.get("session_id"),
             "duration_ms": (
@@ -556,6 +639,127 @@ def _resume_command_for(row: dict[str, Any]) -> str | None:
     )
 
 
+def _agy_log_timestamp(stamp: str, mtime: float, year: int) -> float | None:
+    # glog omits the year. Pick the date closest to mtime across New Year.
+    candidates = []
+    for candidate_year in (year - 1, year, year + 1):
+        try:
+            date = datetime.strptime(f"{candidate_year} {stamp}", "%Y %m%d %H:%M:%S.%f")
+            candidates.append(date.timestamp())
+        except (ValueError, OverflowError, OSError):
+            continue
+    return min(candidates, key=lambda ts: abs(ts - mtime), default=None)
+
+
+def inspect_agy_run_health(
+    run: dict[str, Any],
+    *,
+    agy_log_dir: str | Path | None = None,
+    stall_threshold_sec: float | None = None,
+) -> dict[str, Any] | None:
+    """Read bounded log excerpts only when the header identifies this run's PID."""
+    pid = run.get("pid")
+    if (
+        run.get("status") != "running" or run.get("pid_alive") is not True
+        or type(pid) is not int or pid <= 0
+        or (run.get("member") not in _AGY_MEMBERS and run.get("worker") not in _AGY_MEMBERS)
+    ):
+        return None
+    pid_marker = re.compile(rb"\bStarting language server process with pid " + str(pid).encode() + rb"\b")
+    try:
+        directory = Path(agy_log_dir or os.environ.get("COWORK_AGY_LOG_DIR")
+                         or Path.home() / ".gemini" / "antigravity-cli" / "log")
+        recent = sorted(
+            ((path.stat().st_mtime, path) for path in directory.glob("cli-*.log") if path.is_file()),
+            reverse=True,
+        )
+        for mtime, path in recent[:25]:
+            with path.open("rb") as stream:
+                header = stream.read(4096)
+                # A PID cut off at byte 4096 may only be the prefix of another PID.
+                pid_match = next((match for match in pid_marker.finditer(header)
+                               if match.end() < len(header) or len(header) < 4096), None)
+                if pid_match is None:
+                    continue
+                size = stream.seek(0, os.SEEK_END)
+                offset = max(0, size - 32 * 1024)
+                stream.seek(offset)
+                tail = stream.read(32 * 1024)
+                if offset:
+                    tail = tail.partition(b"\n")[2]
+                break
+        else:
+            return None
+    except (OSError, RuntimeError):
+        return None
+
+    if stall_threshold_sec is None:
+        try:
+            stall_threshold_sec = float(os.environ.get("COWORK_AGY_STALL_SEC", "240"))
+        except ValueError:
+            stall_threshold_sec = 240.0
+        if not math.isfinite(stall_threshold_sec) or stall_threshold_sec < 0:
+            stall_threshold_sec = 240.0
+
+    header_text = header.decode("utf-8", errors="replace")
+    tail_text = tail.decode("utf-8", errors="replace")
+    conversations = _AGY_CONVERSATION.findall(tail_text) or _AGY_CONVERSATION.findall(header_text)
+    year = datetime.fromtimestamp(mtime).year
+    last_activity = None
+    errors: list[tuple[float, str]] = []
+    for line in tail_text.splitlines():
+        stamp = _AGY_STAMP.match(line)
+        if stamp is None:
+            continue
+        lowered = line.lower()
+        ts = _agy_log_timestamp(stamp[1], mtime, year)
+        if ts is None:
+            continue
+        if any(marker in lowered for marker in _AGY_ERRORS):
+            errors.append((ts, line))
+        elif any(marker in lowered for marker in _AGY_PROGRESS):
+            last_activity = max(last_activity or ts, ts)
+
+    unresolved = [(ts, line) for ts, line in errors if last_activity is None or ts > last_activity]
+    unresolved.sort(key=lambda event: event[0])
+    retry_count = retry_max = last_error = None
+    idle_timeout = False
+    for _, line in unresolved:
+        if retry := _AGY_RETRY.search(line):
+            retry_count, retry_max = (int(value) for value in retry.groups())
+        idle_timeout |= "stream idle timeout" in line.lower()
+        last_error = _clean_summary(line)
+
+    if last_activity is None:
+        line_start = header.rfind(b"\n", 0, pid_match.start()) + 1
+        startup = _AGY_STAMP.match(header[line_start:pid_match.start()].decode("utf-8", errors="replace"))
+        last_activity = _agy_log_timestamp(startup[1], mtime, year) if startup else None
+        if last_activity is None:
+            started = run.get("started_ts")
+            if type(started) not in (int, float) or not math.isfinite(started):
+                return None
+            last_activity = started
+    age = max(0.0, _now() - last_activity)
+    if age > stall_threshold_sec or idle_timeout or (retry_count or 0) >= 2:
+        state = "stalled"
+    else:
+        state = "retrying" if unresolved else "healthy"
+    alert = None
+    if unresolved:
+        retry_label = f"（retry={retry_count}/{retry_max}）" if retry_count is not None else ""
+        condition = "断流后卡滞" if state == "stalled" else "503/断流重试"
+        detail = "stream idle timeout" if idle_timeout else last_error
+        alert = f"agy 进程 pid={pid} {condition}{retry_label}：{detail}，距上次推进已 {age:.0f}s"
+    elif state == "stalled":
+        alert = f"agy 进程 pid={pid} 已 {age:.0f}s 无实际推进"
+    return {
+        "state": state, "log_path": str(path),
+        "conversation_id": conversations[-1] if conversations else None,
+        "last_activity": _iso(last_activity), "last_activity_age_sec": round(age, 2),
+        "retry_count": retry_count, "retry_max": retry_max, "last_error": last_error, "alert": alert,
+    }
+
+
 def list_runs(*, active_only: bool = False, limit: int = 20) -> list[dict[str, Any]]:
     if type(limit) is not int or limit < 1:
         raise ValueError("limit 必须是正整数")
@@ -567,17 +771,25 @@ def list_runs(*, active_only: bool = False, limit: int = 20) -> list[dict[str, A
     enriched: list[dict[str, Any]] = []
     for row in rows:
         item = dict(row)
-        if item.get("status") == "running" and isinstance(item.get("pid"), int):
+        if item.get("status") in ACTIVE_RUN_STATUSES and type(item.get("pid")) is int:
             item["pid_alive"] = _pid_alive(item["pid"])
         if active_only:
-            if item.get("status") != "running":
+            if item.get("status") not in ACTIVE_RUN_STATUSES:
                 continue
             if item.get("pid_alive") is False:
                 continue
-        item["resume_command"] = _resume_command_for(item)
         enriched.append(item)
     enriched.sort(key=lambda row: row.get("updated_ts") or 0, reverse=True)
-    return enriched[:limit]
+    result = enriched[:limit]
+    for item in result:
+        if health := inspect_agy_run_health(item):
+            item["agy_health"] = health
+            if health["conversation_id"] and not item.get("session_id"):
+                item["session_id"] = health["conversation_id"]
+            if health["alert"]:
+                item["stall_alert"] = health["alert"]
+        item["resume_command"] = _resume_command_for(item)
+    return result
 
 
 def running_liveness_signature() -> tuple[tuple[str, bool | None], ...]:
@@ -591,7 +803,7 @@ def running_liveness_signature() -> tuple[tuple[str, bool | None], ...]:
         return ()
     sig: list[tuple[str, bool | None]] = []
     for row in rows:
-        if row.get("status") != "running":
+        if row.get("status") not in ACTIVE_RUN_STATUSES:
             continue
         aid = row.get("attempt_id")
         if not isinstance(aid, str) or not aid:
@@ -629,7 +841,7 @@ def reconcile_dead_runs(
         rows = _load_runs(locked_dir)
         changed = False
         for row in rows:
-            if row.get("status") != "running":
+            if row.get("status") not in ACTIVE_RUN_STATUSES:
                 continue
             pid = row.get("pid")
             has_pid = isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
@@ -648,6 +860,7 @@ def reconcile_dead_runs(
             if dry_run:
                 continue
             row["status"] = "stopped"
+            row["lock_wait"] = None
             row["outcome"] = "aborted"
             row["error"] = reason
             row["ended_at"] = _iso(now)
@@ -714,6 +927,20 @@ def format_runs(runs: list[dict[str, Any]]) -> str:
             f"| task={task} | duration={duration_text}{pid_info}"
         )
         lines.append(f"  progress: {run.get('last_event') or '-'}")
+        if lock_wait := run.get("lock_wait"):
+            lines.append(
+                f"  lock_wait: key={lock_wait.get('lock_key') or '-'} "
+                f"holder_pid={lock_wait.get('holder_pid') or '-'} "
+                f"holder_task={lock_wait.get('holder_task_id') or '-'} "
+                f"holder_member={lock_wait.get('holder_member') or '-'}"
+            )
+        if health := run.get("agy_health"):
+            lines.append(
+                f"  agy_health: state={health['state']} age={health['last_activity_age_sec']}s "
+                f"conv={health.get('conversation_id') or '-'}"
+            )
+        if run.get("stall_alert"):
+            lines.append(f"  ALERT: {run['stall_alert']}")
         usage = _usage_numbers(run.get("usage"))
         if usage is not None:
             input_tokens, cached_tokens, output_tokens = usage

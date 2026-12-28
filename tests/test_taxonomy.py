@@ -118,7 +118,7 @@ class TaxonomyTests(unittest.TestCase):
                     self.assertIn("novel_writing", cli_cfg["model_by_task_kind"])
         self.assertEqual(
             team["channel_routing"]["novel_writing"],
-            ["gemini_pi", "agy_ro", "doubao_ro", "aws_quick", "grok_ro"],
+            ["gemini_pi", "agy_ro", "doubao_ro", "aws_quick", "grok_ro", "claude"],
         )
 
     def test_taxonomy_cli(self):
@@ -237,16 +237,22 @@ class CapabilityTests(unittest.TestCase):
             dispatch.build_deepseek_command("/fake", task_kind="code", task_profile="development", difficulty="medium")
         with self.assertRaisesRegex(ValueError, "非推理模型"):
             dispatch.build_cli_command(
-                "gemini_pi", "文案", "/fake/gemini_pi",
-                task_kind="writing", task_profile="copy", difficulty="low",
+                "gemini_pi", "提取字段", "/fake/gemini_pi",
+                task_kind="writing", task_profile="extract", difficulty="low",
             )
         cmd, meta = dispatch.build_cli_command(
-            "gemini_pi", "文案", "/fake/gemini_pi",
-            task_kind="writing", task_profile="copy",
+            "gemini_pi", "提取字段", "/fake/gemini_pi",
+            task_kind="writing", task_profile="extract",
         )
         self.assertEqual(cmd[cmd.index("--model") + 1], "gemini-flash")
         self.assertNotIn("--thinking", cmd)
         self.assertEqual(meta["effort"], "unsupported")
+        cmd, _ = dispatch.build_cli_command(
+            "gemini_pi", "文案", "/fake/gemini_pi",
+            task_kind="writing", task_profile="copy",
+        )
+        self.assertEqual(cmd[cmd.index("--model") + 1], "gemini-pro")
+        self.assertEqual(cmd[cmd.index("--thinking") + 1], "medium")
 
     def test_prompt_budget_fails_fast(self):
         cap = get_model_capability("gemini-pro")

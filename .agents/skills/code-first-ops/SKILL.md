@@ -27,27 +27,30 @@ description: >-
 > 本区块由 `python3 -B tools/sync_code_first_skill.py` 从 `config/team.json` 自动生成，请勿手工修改；运行时真源以 `manage.py guide --json` / `config/team.json` 为准。
 
 - **实时 PM 判定**：无静态兜底；完全由当前主会话入口（`sessions claim` / `COWORK_ACTIVE_PM`）按 `pm_by_main_cli` 动态确定
+- **支持只读终端探针审阅（supports_ro_bash_probe）**：claude, codex, deepseek, grok, doubao, codebuddy；**静态纯审（无 Bash 探针）**：gemini_pi, aws_quick, agy_worker
 - **活跃成员**：`antigravity`（Antigravity / `gemini`）、`claude`（Claude / `gpt`）、`codex`（Codex / `gpt`）、`deepseek`（DeepSeek / `deepseek`）、`google_flow`（Google Flow / `gemini`）、`gemini_pi`（Gemini Pi / `gemini`）、`aws_quick`（AWS Quick / `aws_quick`）、`grok`（Grok / `grok`）、`doubao`（Doubao / `doubao`）、`codebuddy`（CodeBuddy / `tencent`）、`agy_worker`（AGY / `gemini`）、`chatgpt_web`（ChatGPT Web / `gpt`）
-- **Tier-1 核心成员**：`antigravity`（Antigravity / `gemini`）、`codex`（Codex / `gpt`）、`deepseek`（DeepSeek / `deepseek`）、`google_flow`（Google Flow / `gemini`）、`gemini_pi`（Gemini Pi / `gemini`）、`agy_worker`（AGY / `gemini`）、`chatgpt_web`（ChatGPT Web / `gpt`）
-- **Tier-2 外围可插拔成员**：`claude`（Claude / `gpt`）、`aws_quick`（AWS Quick / `aws_quick`）、`grok`（Grok / `grok`）、`doubao`（Doubao / `doubao`）、`codebuddy`（CodeBuddy / `tencent`）
+- **Tier-1 核心成员**：`antigravity`（Antigravity / `gemini`）、`claude`（Claude / `gpt`）、`codex`（Codex / `gpt`）、`deepseek`（DeepSeek / `deepseek`）、`google_flow`（Google Flow / `gemini`）、`gemini_pi`（Gemini Pi / `gemini`）、`agy_worker`（AGY / `gemini`）、`chatgpt_web`（ChatGPT Web / `gpt`）
+- **Tier-2 外围可插拔成员**：`aws_quick`（AWS Quick / `aws_quick`）、`grok`（Grok / `grok`）、`doubao`（Doubao / `doubao`）、`codebuddy`（CodeBuddy / `tencent`）
 - **当前暂停成员**：无
 - **低额度预警成员**：无
 - **主会话 PM 可直接接手（仍须跨家族复核）**：无
 - **不调度硬边界（`fix_on_error` / `gate check-skip`）**：仅允许在成员 `paused`（已停用） 或 `cooldown`（额度耗尽冷却中） 时不调度；遇工具/超时/脚本异常一律先定位修复，禁止绕开成员
 - **审阅候选（`review_candidates`）**：`codex`、`agy_worker`、`aws_quick`、`doubao`、`grok`、`deepseek`、`codebuddy`、`claude`
-- **网页渠道模型与思考深度**：`google_flow`（默认 `imagen-4` / `medium`，自动封顶 `high`，`Fast` 关；分档：`image_draft`→`imagen-3`/`medium`、`video_default`→`veo-3-flash`/`medium`）；`chatgpt_web`（默认 `gpt-5` / `medium`，自动封顶 `high`，`Fast` 关；分档：`image_complex`→`gpt-5-pro`/`medium`、`image_draft`→`gpt-5`/`low`、`video_fallback`→`gpt-5`/`medium`）
+- **零超时硬边界（`forbid_caller_timeout_sec`）**：已全局禁止调用方传入 `timeout_sec`（`dispatch_cli` / `dispatch_deepseek` / `start_cli_job` / `start_deepseek_job` 传入非 `None` 的 `timeout_sec` 将直接 fail-closed 报错拦截，一律保持默认 `None` 让成员自然跑完）
+- **共享额度联动（`quota_source`）**：`chatgpt_web`（ChatGPT Web）→ `codex`（Codex）
+- **网页渠道模型与思考深度**：`google_flow`（默认 `imagen-4` / `high`，自动封顶 `high`，`Fast` 关；分档：`image_draft`→`imagen-3`/`medium`、`video_default`→`veo-3-flash`/`medium`）；`chatgpt_web`（默认 `gpt-5-pro` / `medium`，自动封顶 `high`，`Fast` 关；分档：`image_complex`→`gpt-5-pro`/`high`、`image_draft`→`gpt-5`/`low`、`video_fallback`→`gpt-5-pro`/`medium`）
 
 | `task_kind` | 路由通道（`channel_routing`） |
 | --- | --- |
 | `deterministic` | `local_script` |
-| `research` | `gemini_pi`, `agy_ro`, `codex_ro`, `aws_quick`, `doubao_ro`, `grok_ro`, `codebuddy_ro`, `deepseek_ro` |
-| `planning` | `agy_ro`, `codex_ro`, `aws_quick`, `gemini_pi`, `doubao_ro`, `grok_ro`, `deepseek_ro` |
-| `writing` | `gemini_pi`, `agy_ro`, `aws_quick`, `doubao_ro`, `codex_ro`, `grok_ro`, `codebuddy_ro` |
-| `novel_writing` | `gemini_pi`, `agy_ro`, `doubao_ro`, `aws_quick`, `grok_ro` |
-| `doc_review` | `codex_ro`, `agy_ro`, `aws_quick`, `doubao_ro`, `grok_ro`, `deepseek_ro` |
-| `second_opinion` | `codex_ro`, `agy_ro`, `aws_quick`, `doubao_ro`, `grok_ro`, `deepseek_ro` |
-| `code` | `agy_rw`, `codex_rw`, `gemini_pi`, `doubao_rw`, `grok_rw`, `deepseek_rw`, `codebuddy_rw` |
-| `script` | `codebuddy_rw`, `agy_rw`, `codex_rw`, `doubao_rw`, `gemini_pi`, `grok_rw`, `deepseek_rw` |
+| `research` | `gemini_pi`, `agy_ro`, `codex_ro`, `aws_quick`, `doubao_ro`, `grok_ro`, `codebuddy_ro`, `deepseek_ro`, `claude` |
+| `planning` | `agy_ro`, `codex_ro`, `aws_quick`, `gemini_pi`, `doubao_ro`, `grok_ro`, `deepseek_ro`, `claude` |
+| `writing` | `gemini_pi`, `agy_ro`, `aws_quick`, `doubao_ro`, `codex_ro`, `grok_ro`, `codebuddy_ro`, `claude` |
+| `novel_writing` | `gemini_pi`, `agy_ro`, `doubao_ro`, `aws_quick`, `grok_ro`, `claude` |
+| `doc_review` | `codex_ro`, `agy_ro`, `aws_quick`, `doubao_ro`, `grok_ro`, `deepseek_ro`, `claude` |
+| `second_opinion` | `codex_ro`, `agy_ro`, `aws_quick`, `doubao_ro`, `grok_ro`, `deepseek_ro`, `claude` |
+| `code` | `codex_rw`, `agy_rw`, `gemini_pi`, `doubao_rw`, `grok_rw`, `deepseek_rw`, `codebuddy_rw`, `claude` |
+| `script` | `codebuddy_rw`, `agy_rw`, `codex_rw`, `doubao_rw`, `gemini_pi`, `grok_rw`, `deepseek_rw`, `claude` |
 | `image` | `chatgpt_web`, `google_flow` |
 | `video` | `google_flow`, `chatgpt_web` |
 <!-- AUTO-GENERATED:TEAM_ROUTING:END -->
@@ -72,7 +75,8 @@ description: >-
 ## 2. 团队 CLI 动态配档与工程避坑（真源：`config/team.json`）
 
 - **Code-First 铁律（规则进代码，不靠文档人治）**：凡新增或调整协作规则（配档、PM 真源、成员启停、`channel_routing`、门禁条件），必须优先落入 `config/team.json` 与 `src/cowork/` 运行时强校验；修改 `config/team.json` 后必跑 `python3 -B tools/sync_code_first_skill.py` 同步受管区块（`tests/test_skill_sync.py` 会在 `manage.py check` 中拦截漂移）。
-- **按 `config/team.json` 自动路由模型与思考档位**：各 CLI 的底模与启停状态以 `manage.py status --json`、`TEAM_ROUTING` 区块及 `config/team.json` 为准（固定底模成员禁止动态传 `model`）；选人优先按实时可用成员与跨家族规则匹配，不假定特定成员始终在线。派单时**默认不手传 `effort`**，由 `dispatch.py` 按 `config/team.json` 的 `effort_by_task_kind[task_kind]` 自动路由（优先级：显式覆盖 > `effort_by_task_kind` > `default_effort`）；常规任务默认受控在 `low` / `medium`，仅高复杂度疑难单才显式提升档位，日志会记录覆盖来源以备审计。
+- **任务配档**：按 `manage.py status --json` 选择可用成员。非 PM 派单须指定 `task_profile`，不手传 `model`、`effort` 或 `timeout_sec`。以 `config/team.json` 的任务配方为准。低额度时仅调整适用的写者档位，保留审阅与关键任务的质量档位。AGY 执行位使用 `agy_worker`，桌面主会话使用 `antigravity`。
+- **启停与返修**：`manage.py member status` 查看开关，`member off` 暂停，`member on` 恢复。纯环境故障用 `pm reject --category env`，业务返修用默认 `business`。写者再派单时按 `escalation_ladder` 自动升档。
 - **可选推理深度补丁与参数规范**：使用支持推理深度配置补丁的适配器（如 `config/deepseek_patches/`）时，由 `cowork.dispatch` 统一按档位注入启动参数，避免手工拼接命令行参数顺序出错；列表类 Prompt 首行应加引导语，避免以 `-` 开头被参数解析拦截。
 - **严禁绕开 `cowork.dispatch` 手拼裸 CLI**：无论是否挂载 `cowork` MCP，所有团队派单（如 `agy_rw` / `agy_ro` / `codex_rw` / `codex_ro` / `gemini_pi` / `aws_quick` / `doubao_rw` / `grok_rw` / `codebuddy_rw` / `deepseek_rw` / `deepseek_ro`）一律通过 `PYTHONPATH=src python3 -B -c "from cowork.dispatch import dispatch_cli, dispatch_deepseek ..."`（或 MCP 等价工具）执行，默认 `terminal=False` 走原生非交互流（真只读沙箱、100% 真实 usage 与 monitor 事件、不弹窗）并必传 `task_id`（自动记录 `pm board`、绑定会话并满足 `gate check-delivery` 追溯）；仅需人工介入时显式 `terminal=True` 或用 `manage.py resume` 前置接管。注意写者传通道名而非裸命令名，严禁手拼裸 CLI 绕过调度与记账。
 - **`claude` 写单必传最小 `allowed_tools`**：`config/team.json` 中 `claude` 默认 `base_args` 不授予写文件或跑测试权限；派发写码或改文件任务时须显式传最小工具集（如 `["Read", "Write", "Edit", "Glob", "Grep", "Bash(python3:*)", "Bash(pytest:*)"]`，默认不放行 `git` 防误提交），否则会因未授权空跑。

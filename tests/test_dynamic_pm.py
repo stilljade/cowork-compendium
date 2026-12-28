@@ -124,14 +124,14 @@ class DynamicPMTests(unittest.TestCase):
 
     def test_routing(self):
         routes = config.load_team()['channel_routing']
-        self.assertEqual(routes['research'], ['gemini_pi', 'agy_ro', 'codex_ro', 'aws_quick', 'doubao_ro', 'grok_ro', 'codebuddy_ro', 'deepseek_ro'])
-        self.assertEqual(routes['planning'], ['agy_ro', 'codex_ro', 'aws_quick', 'gemini_pi', 'doubao_ro', 'grok_ro', 'deepseek_ro'])
-        self.assertEqual(routes['code'], ['agy_rw', 'codex_rw', 'gemini_pi', 'doubao_rw', 'grok_rw', 'deepseek_rw', 'codebuddy_rw'])
-        self.assertEqual(routes['script'], ['codebuddy_rw', 'agy_rw', 'codex_rw', 'doubao_rw', 'gemini_pi', 'grok_rw', 'deepseek_rw'])
-        self.assertEqual(routes['writing'], ['gemini_pi', 'agy_ro', 'aws_quick', 'doubao_ro', 'codex_ro', 'grok_ro', 'codebuddy_ro'])
-        self.assertEqual(routes['novel_writing'], ['gemini_pi', 'agy_ro', 'doubao_ro', 'aws_quick', 'grok_ro'])
+        self.assertEqual(routes['research'], ['gemini_pi', 'agy_ro', 'codex_ro', 'aws_quick', 'doubao_ro', 'grok_ro', 'codebuddy_ro', 'deepseek_ro', 'claude'])
+        self.assertEqual(routes['planning'], ['agy_ro', 'codex_ro', 'aws_quick', 'gemini_pi', 'doubao_ro', 'grok_ro', 'deepseek_ro', 'claude'])
+        self.assertEqual(routes['code'], ['codex_rw', 'agy_rw', 'gemini_pi', 'doubao_rw', 'grok_rw', 'deepseek_rw', 'codebuddy_rw', 'claude'])
+        self.assertEqual(routes['script'], ['codebuddy_rw', 'agy_rw', 'codex_rw', 'doubao_rw', 'gemini_pi', 'grok_rw', 'deepseek_rw', 'claude'])
+        self.assertEqual(routes['writing'], ['gemini_pi', 'agy_ro', 'aws_quick', 'doubao_ro', 'codex_ro', 'grok_ro', 'codebuddy_ro', 'claude'])
+        self.assertEqual(routes['novel_writing'], ['gemini_pi', 'agy_ro', 'doubao_ro', 'aws_quick', 'grok_ro', 'claude'])
         for kind in ('doc_review', 'second_opinion'):
-            self.assertEqual(routes[kind], ['codex_ro', 'agy_ro', 'aws_quick', 'doubao_ro', 'grok_ro', 'deepseek_ro'])
+            self.assertEqual(routes[kind], ['codex_ro', 'agy_ro', 'aws_quick', 'doubao_ro', 'grok_ro', 'deepseek_ro', 'claude'])
 
     def test_paused_pm_fallback_and_env_override_error(self):
         team = config.load_team()

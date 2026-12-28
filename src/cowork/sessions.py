@@ -7,9 +7,11 @@ reused through the CLI's native resume mechanism with a separate task index for 
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import re
 import stat
@@ -18,11 +20,13 @@ import time
 from contextlib import contextmanager, nullcontext
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from zoneinfo import ZoneInfo
 
 from . import config
 from .config import STATE_DIR
+
+logger = logging.getLogger(__name__)
 
 BINDINGS_FILE = STATE_DIR / "sessions" / "bindings.json"
 TASK_SESSIONS_FILE = STATE_DIR / "sessions" / "task_sessions.json"
@@ -94,7 +98,14 @@ def _store_lock() -> Iterator[None]:
 
 
 @contextmanager
-def session_lock(key: str) -> Iterator[None]:
+def session_lock(
+    key: str,
+    *,
+    task_id: str | None = None,
+    member: str | None = None,
+    on_wait: Callable[[dict[str, Any]], None] | None = None,
+    on_acquired: Callable[[], None] | None = None,
+) -> Iterator[None]:
     """Serialize dispatches bound to the same worker session."""
     target = _check_path(_bindings_path())
     locks_dir = _check_path(target.parent / "locks")
@@ -102,10 +113,55 @@ def session_lock(key: str) -> Iterator[None]:
     lock_path = _check_path(locks_dir / f"{key}.lock")
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        notified = False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if not isinstance(exc, BlockingIOError) and exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                raise
+            if on_wait is not None:
+                try:
+                    holder = json.loads(os.pread(fd, 4096, 0))
+                except (OSError, ValueError):
+                    holder = {}
+                if not isinstance(holder, dict):
+                    holder = {}
+                notified = True
+                try:
+                    on_wait({
+                        "lock_key": key,
+                        "lock_path": str(lock_path),
+                        "holder_pid": holder.get("pid"),
+                        "holder_task_id": holder.get("task_id"),
+                        "holder_member": holder.get("member"),
+                        "holder_acquired_at": holder.get("acquired_at"),
+                    })
+                except Exception:
+                    logger.warning("session lock wait callback failed for %s", key, exc_info=True)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            payload = json.dumps({
+                "pid": os.getpid(),
+                "key": key,
+                "task_id": task_id,
+                "member": member,
+                "acquired_at": _iso(),
+            }, ensure_ascii=False)
+            os.ftruncate(fd, 0)
+            os.write(fd, payload.encode("utf-8"))
+            os.fsync(fd)
+            if notified and on_acquired is not None:
+                try:
+                    on_acquired()
+                except Exception:
+                    logger.warning("session lock acquired callback failed for %s", key, exc_info=True)
+            yield
+        finally:
+            try:
+                os.ftruncate(fd, 0)
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
         os.close(fd)
 
 

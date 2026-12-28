@@ -230,6 +230,8 @@ def _cli_specs(team: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
             continue
         active_mode = member.get("_active_member_mode")
         mode_extra = {"member_mode": str(active_mode)} if active_mode else {}
+        if member.get("_auto_economy_reason"):
+            mode_extra["auto_economy_reason"] = member["_auto_economy_reason"]
         exe = expand_path(cli_cfg.get("default_path")) or cli_cfg["executable"]
         variants = cli_cfg.get("variants") or {}
         if "base_args" in cli_cfg:
@@ -612,7 +614,7 @@ def _attempt_role(
     source: str | None = None,
 ) -> str:
     if (
-        member in ("codex_ro", "deepseek_ro", "agy_ro")
+        member in READ_ONLY_MEMBERS
         or task_kind in ("doc_review", "second_opinion")
         or source in ("dispatch_deepseek", "codex_review")
     ):
@@ -727,6 +729,26 @@ def _stream_monitor_handler(
     return handle
 
 
+FORBID_CALLER_TIMEOUT_ERROR = (
+    "中台策略 forbid_caller_timeout_sec=true 已全局禁用人为超时上限："
+    "严禁传入 timeout_sec，请省略该参数（保持 None）让成员自然跑完"
+)
+
+
+def _check_timeout_policy(
+    team: dict[str, Any] | None,
+    timeout_sec: Any,
+    *,
+    invalid_message: str = "timeout_sec 必须为正整数或 None（不限超时）",
+) -> None:
+    policies = (team or {}).get("policies")
+    forbid = policies.get("forbid_caller_timeout_sec", False) if isinstance(policies, dict) else False
+    if forbid is True and timeout_sec is not None:
+        raise ValueError(FORBID_CALLER_TIMEOUT_ERROR)
+    if timeout_sec is not None and (type(timeout_sec) is not int or timeout_sec <= 0):
+        raise ValueError(invalid_message)
+
+
 def _check_terminal_policy(team: dict[str, Any], member: str, terminal: bool) -> None:
     del team, member
     if not isinstance(terminal, bool):
@@ -797,8 +819,10 @@ def build_cli_command(
         same_hypothesis_failures=same_hypothesis_failures,
         sessions=sessions, expand_path_fn=expand_path,
     )
-    if spec.get("member_mode"):
-        meta["member_mode"] = str(spec["member_mode"])
+    for key in ("member_mode", "auto_economy_reason"):
+        if spec.get(key):
+            meta[key] = str(spec[key])
+    meta.update(spec.get("rework_meta", {}))
     return command, meta
 
 
@@ -820,13 +844,19 @@ def build_deepseek_command(
     same_hypothesis_failures: int = 0,
 ) -> tuple[list[str], dict[str, str]]:
     data_team = team if team is not None else quota.apply_member_modes(load_team())
-    return deepseek_adapter.build_deepseek_command(
+    command, meta = deepseek_adapter.build_deepseek_command(
         executable, effort, task_kind=task_kind, patch_dir=patch_dir, team=data_team,
         permission_mode=permission_mode, main_cli=main_cli,
         task_profile=task_profile, difficulty=difficulty, risk=risk,
         long_context=long_context, reasoning_insufficient=reasoning_insufficient,
         same_hypothesis_failures=same_hypothesis_failures,
     )
+    entry = data_team["members"]["deepseek"]
+    if entry.get("_active_member_mode"):
+        meta["member_mode"] = entry["_active_member_mode"]
+    if entry.get("_auto_economy_reason"):
+        meta["auto_economy_reason"] = entry["_auto_economy_reason"]
+    return command, meta
 
 
 
@@ -1023,10 +1053,39 @@ def _validate_deepseek_channel(
     return command, meta
 
 
+def _is_env_reject_event(event: dict[str, Any]) -> bool:
+    category = event.get("category")
+    if category is not None:
+        return category == "env"
+    # Only legacy events need the framework's fixed failure prefixes.
+    reason = (event.get("reason") or "").strip().lower()
+    return reason.startswith(("verification evidence must ", "spawn_error", "timeout>", "[env]"))
+
+
+def _rework_reject_count(task_id: str | None, member_id: str) -> int:
+    if not task_id:
+        return 0
+    try:
+        snapshot = budget.ledger_snapshot()
+        reviewers = {a.get("attempt_id") for a in snapshot.get("attempts", ())
+                     if budget.infer_attempt_role(a) == "reviewer"}
+        return len({
+            event["source_attempt_id"] for event in snapshot["acceptances"]
+            if event.get("task_id") == task_id and event.get("member") == member_id
+            and event.get("outcome") == "failed" and event.get("source_attempt_id")
+            and event["source_attempt_id"] not in reviewers
+            and not _is_env_reject_event(event)
+        })
+    except Exception:
+        # A missing or corrupt ledger must not block dispatch.
+        return 0
+
+
 def validate_cli_dispatch(
     member: str,
     prompt: str,
     *,
+    timeout_sec: int | None = None,
     model: str | None = None,
     effort: str | None = None,
     reviewer: str | None = None,
@@ -1037,7 +1096,7 @@ def validate_cli_dispatch(
     channel_fallback_reason: str | None = None,
     chatgpt_web_evidence: str | Path | None = None,
     add_dirs: Sequence[str | Path] | None = None,
-    allowed_tools: Sequence[str] | None = None,
+    allowed_tools: Sequence[str | Path] | None = None,
     attach_paths: Sequence[str | Path] | None = None,
     allow_self_cli: bool = False,
     context_files: Sequence[str] | None = None,
@@ -1055,6 +1114,9 @@ def validate_cli_dispatch(
     fresh_session: bool = False,
     task_id: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]], list[str], dict[str, str]]:
+    team = quota.apply_member_modes(load_team())
+    _check_terminal_policy(team, member, terminal)
+    _check_timeout_policy(team, timeout_sec)
     _validate_context_files(context_files)
     if not isinstance(fresh_session, bool):
         raise ValueError("fresh_session 必须为布尔值")
@@ -1063,8 +1125,25 @@ def validate_cli_dispatch(
     if _entry is None:
         identity = identity or sessions.get_active_main()
     entry = identity[0] if identity else (_entry or "")
-    team = quota.apply_member_modes(load_team())
-    _check_terminal_policy(team, member, terminal)
+    specs = {} if member in DEEPSEEK_CHANNELS else _cli_specs(team)
+    if member not in DEEPSEEK_CHANNELS and member not in specs:
+        raise ValueError(f"不支持的成员: {member}")
+    member_id = "deepseek" if member in DEEPSEEK_CHANNELS else specs[member]["member_id"]
+    route_meta = {}
+    is_pm = member_id == resolve_active_pm(team, main_cli=entry, required=False)
+    if (task_id and not is_pm and not member.endswith("_ro")
+            and task_kind not in ("doc_review", "second_opinion")
+            and type(same_hypothesis_failures) is int and same_hypothesis_failures == 0
+            and (member not in DEEPSEEK_CHANNELS or _deepseek_channel_permission_mode(member, team) == "workspace-write")):
+        rejects = _rework_reject_count(task_id, member_id)
+        if rejects:
+            same_hypothesis_failures = 1
+            reasoning_insufficient = True
+            route_meta.update(rework_escalated=True, rework_reject_count=rejects, route_reason=f"rework:{rejects}")
+            if rejects >= 2:
+                route_meta["rework_warning"] = (
+                    f"同成员 {member_id} 在任务 {task_id} 已连续业务返修 {rejects} 次，建议跨成员换人或拆单"
+                )
     if member in DEEPSEEK_CHANNELS:
         command, meta = _validate_deepseek_channel(
             member,
@@ -1098,11 +1177,11 @@ def validate_cli_dispatch(
                 "cli_cfg": deepseek_cli,
             }
         }
+        meta.update(route_meta)
         return team, specs, command, meta
-    specs = _cli_specs(team)
-    if member not in specs:
-        raise ValueError(f"不支持的成员: {member}")
-    if specs[member]["member_id"] == resolve_active_pm(team, main_cli=entry, required=False):
+    if route_meta:
+        specs[member]["rework_meta"] = route_meta
+    if is_pm:
         # An authorized PM fallback is not a worker assignment, including on resume.
         cfg = dict(specs[member]["cli_cfg"], model_by_task_kind={}, effort_by_task_kind={})
         specs[member] = dict(specs[member], cli_cfg=cfg, is_pm=True)
@@ -1197,6 +1276,8 @@ def _dispatch_bound_cli(
     task_profile: str | None = None,
     reviewer: str | None = None,
     attempt_id: str | None = None,
+    on_lock_wait: Callable[[dict[str, Any]], None] | None = None,
+    on_lock_acquired: Callable[[], None] | None = None,
 ) -> tuple[str, dict[str, Any] | None]:
     monitor_attempt = attempt_id or f"local-{uuid.uuid4().hex[:12]}"
     started = time.perf_counter()
@@ -1224,6 +1305,17 @@ def _dispatch_bound_cli(
     )
     def _record_bound_pid(child_pid: int) -> None:
         _monitor_call(monitor.record_run_pid, monitor_attempt, child_pid)
+
+    def _record_lock_wait(details: dict[str, Any]) -> None:
+        _monitor_call(monitor.record_run_queued, monitor_attempt, **details)
+        if on_lock_wait is not None:
+            on_lock_wait(details)
+
+    def _record_lock_acquired() -> None:
+        _monitor_call(monitor.record_run_lock_acquired, monitor_attempt)
+        if on_lock_acquired is not None:
+            on_lock_acquired()
+
     try:
         result, dispatch_usage = _dispatch_bound_cli_impl(
             member=member,
@@ -1255,6 +1347,8 @@ def _dispatch_bound_cli(
             reviewer=reviewer,
             on_stdout_line=handler,
             on_process_start=_record_bound_pid,
+            on_lock_wait=_record_lock_wait,
+            on_lock_acquired=_record_lock_acquired,
         )
     except BaseException as exc:
         _monitor_call(
@@ -1290,6 +1384,31 @@ def _dispatch_bound_cli(
     return result, dispatch_usage
 
 
+def _select_dispatch_task_session(
+    task_id: str, *, worker: str, worker_member: str, protocol: str, mode: str,
+    cwd: str, meta: dict[str, Any],
+) -> dict[str, Any] | None:
+    automatic_route = bool(meta.get("rework_escalated") or meta.get("auto_economy_reason"))
+    model, effort = meta.get("model"), meta.get("effective_effort")
+    # Validate the binding scope and session ID before considering a route change.
+    record = sessions.select_task_session(
+        task_id, worker=worker, worker_member=worker_member, protocol=protocol,
+        mode=mode, cwd=cwd, model=model, effort=effort, keep_terminal_route=automatic_route,
+    )
+    if automatic_route and record is not None and (record.get("model"), record.get("effort")) != (model, effort):
+        # AGY can resume an existing session across directories. Rebuilding it requires the same cwd.
+        if protocol == "agy" and record.get("cwd") != str(Path(cwd).expanduser().resolve()):
+            raise ValueError(f"任务 {task_id} 的 {worker} cwd 不匹配；如需另起，请传 fresh_session=True")
+        reason = "rework_escalated" if meta.get("rework_escalated") else "auto_economy"
+        meta["session_rebuilt_reason"] = reason
+        logger.info(
+            "Rebuilding task session task_id=%s worker=%s reason=%s model/effort=%s/%s -> %s/%s",
+            task_id, worker, reason, record.get("model"), record.get("effort"), model, effort,
+        )
+        return None
+    return record
+
+
 def _dispatch_bound_cli_impl(
     *,
     member: str,
@@ -1321,6 +1440,8 @@ def _dispatch_bound_cli_impl(
     reviewer: str | None = None,
     on_stdout_line: Callable[[str], None] | None = None,
     on_process_start: Callable[[int], None] | None = None,
+    on_lock_wait: Callable[[dict[str, Any]], None] | None = None,
+    on_lock_acquired: Callable[[], None] | None = None,
 ) -> tuple[str, dict[str, Any] | None]:
     normalized_task_id = sessions.normalize_task_id(task_id)
     if not isinstance(fresh_session, bool):
@@ -1332,17 +1453,20 @@ def _dispatch_bound_cli_impl(
         adapter = get_adapter(protocol)
         with ExitStack() as locks:
             locks.enter_context(sessions.task_dispatch_lock(normalized_task_id, member))
-            if key is not None:
-                locks.enter_context(sessions.session_lock(key))
+            if key is not None and normalized_task_id is None:
+                locks.enter_context(sessions.session_lock(
+                    key, task_id=None, member=member,
+                    on_wait=on_lock_wait, on_acquired=on_lock_acquired,
+                ))
             task_record = None
             if normalized_task_id is not None and not fresh_session:
-                task_record = sessions.select_task_session(
+                task_record = _select_dispatch_task_session(
                     normalized_task_id, worker=member, worker_member=worker_member, protocol=protocol,
-                    mode=mode, cwd=cwd, model=meta.get("model"), effort=meta.get("effective_effort"),
+                    mode=mode, cwd=cwd, meta=meta,
                 )
             record = sessions.get_binding(key) if key is not None else None
             resume_id = record.get("session_id") if record and record.get("status") != "invalid" else None
-            rebuilt_reason = "fresh_session" if fresh_session else None
+            rebuilt_reason = "fresh_session" if fresh_session else meta.get("session_rebuilt_reason")
             resume_file = None
             if task_record is not None:
                 resume_id = task_record["session_id"]
@@ -1353,7 +1477,7 @@ def _dispatch_bound_cli_impl(
                     resume_file = adapter.find_resume_file(
                         resume_id, task_record, cwd=cwd, sessions=sessions,
                     )
-            elif fresh_session:
+            elif rebuilt_reason:
                 resume_id = None
             elif record and sessions.is_valid_session_id(resume_id):
                 bound_task = record.get("last_task_id")
@@ -1842,9 +1966,9 @@ def _dispatch_deepseek_headless(
             locks.enter_context(sessions.task_dispatch_lock(task_id, member))
             resume_id = None
             if task_id is not None and not fresh_session:
-                record = sessions.select_task_session(
+                record = _select_dispatch_task_session(
                     task_id, worker=member, worker_member="deepseek", protocol="deepseek",
-                    mode=mode, cwd=cwd, model=meta["model"], effort=meta["effective_effort"],
+                    mode=mode, cwd=cwd, meta=meta,
                 )
                 if record is not None:
                     resume_id = record["session_id"]
@@ -1855,6 +1979,7 @@ def _dispatch_deepseek_headless(
                     permission_index = command.index("--permission-mode")
                     command[permission_index:permission_index] = ["--session-id", resume_id]
 
+            rebuilt_reason = "fresh_session" if fresh_session else meta.get("session_rebuilt_reason")
             attempt_id = _budget_begin(
                 "deepseek", team, prompt=instruction, meta=meta,
                 task_kind=task_kind, task_profile=task_profile, source=source,
@@ -1942,7 +2067,7 @@ def _dispatch_deepseek_headless(
                             model=meta["model"], effort=meta["effective_effort"],
                             session_file=str(path) if path else None, prompt_chars=len(instruction),
                             usage=usage or None, context_tokens=sessions.explicit_context_tokens(usage),
-                            error=error, note="resumed" if resume_id else "fresh_session" if fresh_session else None,
+                            error=error, note="resumed" if resume_id else rebuilt_reason,
                             owner_main=main_identity,
                         )
                         monitor_session_id = session_id
@@ -2064,7 +2189,9 @@ def _dispatch_deepseek_channel(
         team, _specs, _command, meta = validate_cli_dispatch(
             member,
             prompt,
+            task_id=task_id,
             terminal=False,
+            timeout_sec=timeout_sec,
             model=model,
             effort=effort,
             reviewer=reviewer,
@@ -2207,8 +2334,6 @@ def dispatch_cli(
             task_id=task_id,
             _budget_attempt_id=_budget_attempt_id,
         )
-    if timeout_sec is not None and (type(timeout_sec) is not int or timeout_sec <= 0):
-        return "[ERROR] timeout_sec 必须为正整数或 None（不限超时）"
     try:
         explicit_main_identity = sessions.normalize_main_identity(main_cli, main_session_id)
         main_identity = explicit_main_identity or (None if _background else sessions.get_active_main())
@@ -2216,6 +2341,7 @@ def dispatch_cli(
             member, prompt,
             _entry=main_identity[0] if main_identity else "",
             terminal=terminal,
+            timeout_sec=timeout_sec,
             model=model,
             effort=effort,
             task_profile=task_profile, difficulty=difficulty, risk=risk,
@@ -2471,12 +2597,15 @@ def validate_deepseek_dispatch(
 ) -> tuple[str, dict[str, Any]]:
     data = quota.apply_member_modes(load_team())
     _check_terminal_policy(data, "deepseek", terminal)
+    _check_timeout_policy(
+        data,
+        timeout_sec,
+        invalid_message="DeepSeek 超时必须为正整数或 None（不限超时）",
+    )
     _validate_context_files(context_files)
     instruction = task.strip() if isinstance(task, str) else ""
     if not instruction:
         raise ValueError("DeepSeek 任务不能为空")
-    if timeout_sec is not None and (type(timeout_sec) is not int or timeout_sec <= 0):
-        raise ValueError("DeepSeek 超时必须为正整数或 None（不限超时）")
     if not isinstance(task_kind, str) or not task_kind.strip():
         raise ValueError("DeepSeek 派单必须显式指定 task_kind")
     _, meta = build_deepseek_command(

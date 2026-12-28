@@ -683,6 +683,7 @@ def record_acceptance(
     team: dict[str, Any] | None = None,
     reviewer: str | None = None,
     reason: str | None = None,
+    category: str | None = None,
     source: str = "check_delivery",
     model: str | None = None,
     effective_effort: str | None = None,
@@ -693,6 +694,8 @@ def record_acceptance(
 ) -> None:
     if outcome not in ("passed", "failed"):
         raise ValueError("acceptance outcome must be passed or failed")
+    if category is not None and category not in ("business", "env"):
+        raise ValueError("acceptance category must be business or env")
     data = _load_team_for(team)
     canonical = _canonical_member(member, data)
     with _ledger_lock() as path:
@@ -730,6 +733,7 @@ def record_acceptance(
             "outcome": outcome,
             "reviewer": reviewer,
             "reason": reason[:500] if isinstance(reason, str) and reason else None,
+            "category": category,
             "source": source,
             "model": model or (match.get("model") if match else None),
             "effective_effort": effective_effort or (match.get("effective_effort") if match else None),

@@ -204,6 +204,7 @@ class SessionPolicyTests(unittest.TestCase):
         self.assertEqual(len(sessions.list_bindings()), 1)
 
     def test_native_error_resumes_same_session_with_one_ledger_attempt(self):
+        self.team["policies"]["forbid_caller_timeout_sec"] = False
         self.native_errors = [("NATIVE_CONNECTION_FAILED", 0)]
         result = self._dispatch(task_id="pi-recovery", timeout_sec=30, allow_cache=True)
         record = sessions.get_task_session("pi-recovery")
@@ -230,7 +231,7 @@ class SessionPolicyTests(unittest.TestCase):
                 self.calls.clear()
                 self.native_errors = [(code, 0)]
                 task_id = f"pi-recovery-{code.lower()}"
-                result = self._dispatch(task_id=task_id, timeout_sec=30, main_session_id=task_id)
+                result = self._dispatch(task_id=task_id, main_session_id=task_id)
                 record = sessions.get_task_session(task_id)
                 sid = record["session_id"]
                 self.assertEqual(result, f"ok:{sid}\n\n[session_id: {sid}]")
@@ -311,6 +312,7 @@ class SessionPolicyTests(unittest.TestCase):
         self.assertEqual(len(self.calls), 2)
 
     def test_native_error_after_deadline_does_not_resume(self):
+        self.team["policies"]["forbid_caller_timeout_sec"] = False
         self.native_errors = [("NATIVE_CONNECTION_FAILED", 0)]
         now = 100.0
         fake_run = self._fake_run

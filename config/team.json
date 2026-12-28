@@ -25,7 +25,8 @@
     "skip_member_only_when": [
       "paused",
       "cooldown"
-    ]
+    ],
+    "forbid_caller_timeout_sec": true
   },
   "dispatch_limits": {
     "max_return_chars": 1500
@@ -72,7 +73,8 @@
       "doubao_ro",
       "grok_ro",
       "codebuddy_ro",
-      "deepseek_ro"
+      "deepseek_ro",
+      "claude"
     ],
     "planning": [
       "agy_ro",
@@ -81,7 +83,8 @@
       "gemini_pi",
       "doubao_ro",
       "grok_ro",
-      "deepseek_ro"
+      "deepseek_ro",
+      "claude"
     ],
     "writing": [
       "gemini_pi",
@@ -90,14 +93,16 @@
       "doubao_ro",
       "codex_ro",
       "grok_ro",
-      "codebuddy_ro"
+      "codebuddy_ro",
+      "claude"
     ],
     "novel_writing": [
       "gemini_pi",
       "agy_ro",
       "doubao_ro",
       "aws_quick",
-      "grok_ro"
+      "grok_ro",
+      "claude"
     ],
     "doc_review": [
       "codex_ro",
@@ -105,7 +110,8 @@
       "aws_quick",
       "doubao_ro",
       "grok_ro",
-      "deepseek_ro"
+      "deepseek_ro",
+      "claude"
     ],
     "second_opinion": [
       "codex_ro",
@@ -113,16 +119,18 @@
       "aws_quick",
       "doubao_ro",
       "grok_ro",
-      "deepseek_ro"
+      "deepseek_ro",
+      "claude"
     ],
     "code": [
-      "agy_rw",
       "codex_rw",
+      "agy_rw",
       "gemini_pi",
       "doubao_rw",
       "grok_rw",
       "deepseek_rw",
-      "codebuddy_rw"
+      "codebuddy_rw",
+      "claude"
     ],
     "script": [
       "codebuddy_rw",
@@ -131,7 +139,8 @@
       "doubao_rw",
       "gemini_pi",
       "grok_rw",
-      "deepseek_rw"
+      "deepseek_rw",
+      "claude"
     ],
     "image": [
       "chatgpt_web",
@@ -182,7 +191,7 @@
     },
     "claude": {
       "name": "Claude",
-      "tier": "peripheral",
+      "tier": "core",
       "channel": "claude -p",
       "family": "gpt",
       "cli": {
@@ -251,7 +260,7 @@
           },
           "script": {
             "label": "脚本",
-            "model": "gpt-5-mini",
+            "model": "gpt-5",
             "effort": "low"
           },
           "simple_fix": {
@@ -291,52 +300,52 @@
           },
           "requirements": {
             "label": "需求分析",
-            "model": "gpt-5",
+            "model": "gpt-5-pro",
             "effort": "medium"
           },
           "technical_plan": {
             "label": "技术方案",
-            "model": "gpt-5",
-            "effort": "medium"
+            "model": "gpt-5-pro",
+            "effort": "high"
           },
           "code_review": {
             "label": "代码审查",
-            "model": "gpt-5",
+            "model": "gpt-5-pro",
             "effort": "medium"
           },
           "debug": {
             "label": "复杂调试",
-            "model": "gpt-5",
-            "effort": "medium"
+            "model": "gpt-5-pro",
+            "effort": "high"
           },
           "cross_module": {
             "label": "跨模块开发",
-            "model": "gpt-5",
-            "effort": "medium"
+            "model": "gpt-5-pro",
+            "effort": "high"
           },
           "architecture": {
             "label": "架构",
             "model": "gpt-5-pro",
-            "effort": "medium"
+            "effort": "high"
           },
           "core_review": {
             "label": "核心与权限审核",
             "model": "gpt-5-pro",
-            "effort": "medium"
+            "effort": "high"
           },
           "decision": {
             "label": "重大决策",
             "model": "gpt-5-pro",
-            "effort": "medium"
+            "effort": "high"
           },
           "breakthrough": {
             "label": "攻关",
             "model": "gpt-5-pro",
-            "effort": "medium"
+            "effort": "high"
           },
           "doc_review": {
             "label": "文档审核",
-            "model": "gpt-5",
+            "model": "gpt-5-pro",
             "effort": "medium"
           }
         },
@@ -344,11 +353,11 @@
           "script": "gpt-5",
           "code": "gpt-5",
           "research": "gpt-5",
-          "planning": "gpt-5",
+          "planning": "gpt-5-pro",
           "writing": "gpt-5",
           "novel_writing": "gpt-5",
-          "doc_review": "gpt-5",
-          "second_opinion": "gpt-5"
+          "doc_review": "gpt-5-pro",
+          "second_opinion": "gpt-5-pro"
         },
         "default_effort": "medium",
         "effort_by_task_kind": {
@@ -385,11 +394,34 @@
           "low",
           "medium",
           "high"
+        ],
+        "escalation_ladder": [
+          {
+            "model": "gpt-5-mini",
+            "effort": "low"
+          },
+          {
+            "model": "gpt-5",
+            "effort": "low"
+          },
+          {
+            "model": "gpt-5",
+            "effort": "medium"
+          },
+          {
+            "model": "gpt-5-pro",
+            "effort": "medium"
+          },
+          {
+            "model": "gpt-5-pro",
+            "effort": "high"
+          }
         ]
       },
       "aliases": [
         "claude_code"
-      ]
+      ],
+      "supports_ro_bash_probe": true
     },
     "codex": {
       "name": "Codex",
@@ -416,11 +448,11 @@
           "script": "gpt-5",
           "code": "gpt-5",
           "research": "gpt-5",
-          "planning": "gpt-5",
+          "planning": "gpt-5-pro",
           "writing": "gpt-5",
           "novel_writing": "gpt-5",
-          "doc_review": "gpt-5",
-          "second_opinion": "gpt-5"
+          "doc_review": "gpt-5-pro",
+          "second_opinion": "gpt-5-pro"
         },
         "default_effort": "medium",
         "effort_by_task_kind": {
@@ -505,7 +537,7 @@
           },
           "script": {
             "label": "脚本",
-            "model": "gpt-5-mini",
+            "model": "gpt-5",
             "effort": "low"
           },
           "simple_fix": {
@@ -545,59 +577,82 @@
           },
           "requirements": {
             "label": "需求分析",
-            "model": "gpt-5",
+            "model": "gpt-5-pro",
             "effort": "medium"
           },
           "technical_plan": {
             "label": "技术方案",
-            "model": "gpt-5",
-            "effort": "medium"
+            "model": "gpt-5-pro",
+            "effort": "high"
           },
           "code_review": {
             "label": "代码审查",
-            "model": "gpt-5",
+            "model": "gpt-5-pro",
             "effort": "medium"
           },
           "debug": {
             "label": "复杂调试",
-            "model": "gpt-5",
-            "effort": "medium"
+            "model": "gpt-5-pro",
+            "effort": "high"
           },
           "cross_module": {
             "label": "跨模块开发",
-            "model": "gpt-5",
-            "effort": "medium"
+            "model": "gpt-5-pro",
+            "effort": "high"
           },
           "architecture": {
             "label": "架构",
             "model": "gpt-5-pro",
-            "effort": "medium"
+            "effort": "high"
           },
           "core_review": {
             "label": "核心与权限审核",
             "model": "gpt-5-pro",
-            "effort": "medium"
+            "effort": "high"
           },
           "decision": {
             "label": "重大决策",
             "model": "gpt-5-pro",
-            "effort": "medium"
+            "effort": "high"
           },
           "breakthrough": {
             "label": "攻关",
             "model": "gpt-5-pro",
-            "effort": "medium"
+            "effort": "high"
           },
           "doc_review": {
             "label": "文档审核",
-            "model": "gpt-5",
+            "model": "gpt-5-pro",
             "effort": "medium"
           }
-        }
+        },
+        "escalation_ladder": [
+          {
+            "model": "gpt-5-mini",
+            "effort": "low"
+          },
+          {
+            "model": "gpt-5",
+            "effort": "low"
+          },
+          {
+            "model": "gpt-5",
+            "effort": "medium"
+          },
+          {
+            "model": "gpt-5-pro",
+            "effort": "medium"
+          },
+          {
+            "model": "gpt-5-pro",
+            "effort": "high"
+          }
+        ]
       },
       "aliases": [
         "openai_codex"
-      ]
+      ],
+      "supports_ro_bash_probe": true
     },
     "deepseek": {
       "aliases": [
@@ -636,7 +691,7 @@
           "script": "low",
           "code": "low",
           "research": "low",
-          "planning": "low",
+          "planning": "high",
           "writing": "low",
           "novel_writing": "high",
           "doc_review": "low",
@@ -740,7 +795,7 @@
           "visual_acceptance": {
             "label": "复杂视觉验收",
             "model": "deepseek-reasoner",
-            "effort": "low"
+            "effort": "high"
           },
           "requirements": {
             "label": "需求分析",
@@ -750,7 +805,7 @@
           "technical_plan": {
             "label": "技术方案",
             "model": "deepseek-reasoner",
-            "effort": "low"
+            "effort": "high"
           },
           "code_review": {
             "label": "代码审查",
@@ -760,12 +815,12 @@
           "debug": {
             "label": "复杂调试",
             "model": "deepseek-reasoner",
-            "effort": "low"
+            "effort": "high"
           },
           "cross_module": {
             "label": "跨模块开发",
             "model": "deepseek-reasoner",
-            "effort": "low"
+            "effort": "high"
           },
           "architecture": {
             "label": "架构",
@@ -792,8 +847,19 @@
             "model": "deepseek-reasoner",
             "effort": "low"
           }
-        }
-      }
+        },
+        "escalation_ladder": [
+          {
+            "model": "deepseek-reasoner",
+            "effort": "low"
+          },
+          {
+            "model": "deepseek-reasoner",
+            "effort": "high"
+          }
+        ]
+      },
+      "supports_ro_bash_probe": true
     },
     "google_flow": {
       "name": "Google Flow",
@@ -816,12 +882,12 @@
           "veo-3-flash": "Veo 3 Flash"
         },
         "model_roles": {
-          "imagen-3-fast": "轻量极速生图",
-          "imagen-3": "标准高清生图",
-          "imagen-4": "旗舰高清生图主力（默认 2K / 中思考 / x1）",
-          "veo-3-flash": "主力视频生成（默认 16:9 / x1）"
+          "imagen-3-fast": "轻量极速生图（0 积分）",
+          "imagen-3": "标准高清生图（0 积分）",
+          "imagen-4": "旗舰高清生图主力（默认 2K / 高思考 / x1）",
+          "veo-3-flash": "主力视频生成（默认 16:9 / x1，360p 1积分/秒 + 放大免费）"
         },
-        "default_effort": "medium",
+        "default_effort": "high",
         "effort_levels": [
           "low",
           "medium",
@@ -872,14 +938,14 @@
           "video": "veo-3-flash"
         },
         "effort_by_task_kind": {
-          "image": "medium",
+          "image": "high",
           "video": "medium"
         },
         "task_profiles": {
           "image_default": {
-            "label": "默认高清生图（Imagen 4 / 2K / 中思考 / x1）",
+            "label": "默认高清生图（Imagen 4 / 2K / 高思考 / x1）",
             "model": "imagen-4",
-            "effort": "medium",
+            "effort": "high",
             "resolution": "2K",
             "output_count": 1
           },
@@ -975,8 +1041,8 @@
           },
           "copy": {
             "label": "简单文案",
-            "model": "gemini-flash",
-            "effort": null
+            "model": "gemini-pro",
+            "effort": "medium"
           },
           "extract": {
             "label": "提取",
@@ -1011,7 +1077,7 @@
           "research": {
             "label": "调研",
             "model": "gemini-pro",
-            "effort": "low"
+            "effort": "medium"
           },
           "development": {
             "label": "常规开发",
@@ -1088,11 +1154,26 @@
             "model": "gemini-pro",
             "effort": "medium"
           }
-        }
+        },
+        "escalation_ladder": [
+          {
+            "model": "gemini-flash",
+            "effort": null
+          },
+          {
+            "model": "gemini-pro",
+            "effort": "low"
+          },
+          {
+            "model": "gemini-pro",
+            "effort": "medium"
+          }
+        ]
       },
       "aliases": [
         "pi"
-      ]
+      ],
+      "supports_ro_bash_probe": false
     },
     "aws_quick": {
       "name": "AWS Quick",
@@ -1152,11 +1233,11 @@
         },
         "model_by_task_kind": {
           "research": "quick-balanced",
-          "planning": "quick-balanced",
+          "planning": "quick-smart",
           "writing": "quick-balanced",
-          "novel_writing": "quick-balanced",
-          "doc_review": "quick-balanced",
-          "second_opinion": "quick-balanced"
+          "novel_writing": "quick-smart",
+          "doc_review": "quick-smart",
+          "second_opinion": "quick-smart"
         },
         "effort_by_task_kind": {
           "research": "medium",
@@ -1234,61 +1315,80 @@
           },
           "visual_acceptance": {
             "label": "复杂视觉验收",
-            "model": "quick-balanced",
+            "model": "quick-smart",
             "effort": "medium"
           },
           "requirements": {
             "label": "需求分析",
-            "model": "quick-balanced",
+            "model": "quick-smart",
             "effort": "medium"
           },
           "technical_plan": {
             "label": "技术方案",
-            "model": "quick-balanced",
-            "effort": "medium"
+            "model": "quick-smart",
+            "effort": "high"
           },
           "code_review": {
             "label": "代码审查",
-            "model": "quick-balanced",
+            "model": "quick-smart",
             "effort": "medium"
           },
           "debug": {
             "label": "复杂调试",
-            "model": "quick-balanced",
-            "effort": "medium"
+            "model": "quick-smart",
+            "effort": "high"
           },
           "cross_module": {
             "label": "跨模块开发",
-            "model": "quick-balanced",
-            "effort": "medium"
+            "model": "quick-smart",
+            "effort": "high"
           },
           "architecture": {
             "label": "架构",
             "model": "quick-smart",
-            "effort": "medium"
+            "effort": "high"
           },
           "core_review": {
             "label": "核心与权限审核",
             "model": "quick-smart",
-            "effort": "medium"
+            "effort": "high"
           },
           "decision": {
             "label": "重大决策",
             "model": "quick-smart",
-            "effort": "medium"
+            "effort": "high"
           },
           "breakthrough": {
             "label": "攻关",
             "model": "quick-smart",
-            "effort": "medium"
+            "effort": "high"
           },
           "doc_review": {
             "label": "文档审核",
-            "model": "quick-balanced",
+            "model": "quick-smart",
             "effort": "medium"
           }
-        }
-      }
+        },
+        "escalation_ladder": [
+          {
+            "model": "quick-fast",
+            "effort": null
+          },
+          {
+            "model": "quick-balanced",
+            "effort": "medium"
+          },
+          {
+            "model": "quick-smart",
+            "effort": "medium"
+          },
+          {
+            "model": "quick-smart",
+            "effort": "high"
+          }
+        ]
+      },
+      "supports_ro_bash_probe": false
     },
     "grok": {
       "name": "Grok",
@@ -1493,7 +1593,8 @@
             "effort": "medium"
           }
         }
-      }
+      },
+      "supports_ro_bash_probe": true
     },
     "doubao": {
       "name": "Doubao",
@@ -1561,7 +1662,7 @@
         "model_by_task_kind": {
           "script": "doubao-1.5-pro",
           "code": "glm-4-plus",
-          "research": "qwen-max",
+          "research": "deepseek-v3",
           "planning": "deepseek-v3",
           "writing": "kimi-k2",
           "novel_writing": "kimi-k2",
@@ -1569,14 +1670,14 @@
           "second_opinion": "deepseek-v3"
         },
         "effort_by_task_kind": {
-          "code": "low",
-          "script": "low",
-          "research": "low",
-          "planning": "medium",
+          "code": "high",
+          "script": "medium",
+          "research": "medium",
+          "planning": "high",
           "writing": "medium",
           "novel_writing": "medium",
-          "doc_review": "medium",
-          "second_opinion": "medium"
+          "doc_review": "high",
+          "second_opinion": "high"
         },
         "pm_recommendation": {
           "model": "deepseek-v3",
@@ -1627,22 +1728,22 @@
           "script": {
             "label": "脚本",
             "model": "doubao-1.5-pro",
-            "effort": "low"
+            "effort": "medium"
           },
           "simple_fix": {
             "label": "简单修复",
             "model": "doubao-1.5-pro",
-            "effort": "low"
+            "effort": "medium"
           },
           "research": {
             "label": "调研",
-            "model": "qwen-max",
-            "effort": "low"
+            "model": "deepseek-v3",
+            "effort": "medium"
           },
           "development": {
             "label": "常规开发",
-            "model": "glm-4-plus",
-            "effort": "low"
+            "model": "deepseek-v3",
+            "effort": "medium"
           },
           "screenshot": {
             "label": "截图识别",
@@ -1662,60 +1763,79 @@
           "visual_acceptance": {
             "label": "复杂视觉验收",
             "model": "qwen-max",
-            "effort": "low"
+            "effort": "high"
           },
           "requirements": {
             "label": "需求分析",
             "model": "qwen-max",
-            "effort": "low"
+            "effort": "high"
           },
           "technical_plan": {
             "label": "技术方案",
             "model": "deepseek-v3",
-            "effort": "medium"
+            "effort": "high"
           },
           "code_review": {
             "label": "代码审查",
             "model": "deepseek-v3",
-            "effort": "medium"
+            "effort": "high"
           },
           "debug": {
             "label": "复杂调试",
             "model": "deepseek-v3",
-            "effort": "medium"
+            "effort": "high"
           },
           "cross_module": {
             "label": "跨模块开发",
             "model": "glm-4-plus",
-            "effort": "low"
+            "effort": "high"
           },
           "architecture": {
             "label": "架构",
             "model": "deepseek-v3",
-            "effort": "medium"
+            "effort": "high"
           },
           "core_review": {
             "label": "核心与权限审核",
             "model": "deepseek-v3",
-            "effort": "medium"
+            "effort": "high"
           },
           "decision": {
             "label": "重大决策",
             "model": "deepseek-v3",
-            "effort": "medium"
+            "effort": "high"
           },
           "breakthrough": {
             "label": "攻关",
             "model": "deepseek-v3",
-            "effort": "medium"
+            "effort": "high"
           },
           "doc_review": {
             "label": "文档审核",
             "model": "kimi-k2",
-            "effort": "medium"
+            "effort": "high"
           }
-        }
-      }
+        },
+        "escalation_ladder": [
+          {
+            "model": "Auto",
+            "effort": "low"
+          },
+          {
+            "model": "doubao-1.5-pro",
+            "effort": "medium"
+          },
+          {
+            "model": "deepseek-v3",
+            "effort": "medium"
+          },
+          {
+            "model": "deepseek-v3",
+            "effort": "high"
+          }
+        ]
+      },
+      "supports_ro_bash_probe": true
     },
     "codebuddy": {
       "name": "CodeBuddy",
@@ -1911,7 +2031,8 @@
             "effort": "high"
           }
         }
-      }
+      },
+      "supports_ro_bash_probe": true
     },
     "agy_worker": {
       "name": "AGY",
@@ -2137,8 +2258,35 @@
             "model": "gemini-2.5-pro-medium",
             "effort": "medium"
           }
-        }
-      }
+        },
+        "escalation_ladder": [
+          {
+            "model": "gemini-2.5-flash-lite-low",
+            "effort": "low"
+          },
+          {
+            "model": "gemini-2.5-flash-medium",
+            "effort": "medium"
+          },
+          {
+            "model": "gemini-2.5-pro-medium",
+            "effort": "medium"
+          },
+          {
+            "model": "gemini-2.5-pro-high",
+            "effort": "high"
+          },
+          {
+            "model": "gemini-2.5-ultra-medium",
+            "effort": "medium"
+          },
+          {
+            "model": "gemini-2.5-ultra-high",
+            "effort": "high"
+          }
+        ]
+      },
+      "supports_ro_bash_probe": false
     },
     "chatgpt_web": {
       "name": "ChatGPT Web",
@@ -2147,7 +2295,7 @@
       "family": "gpt",
       "web": {
         "url": "https://chatgpt.com/",
-        "default_model": "gpt-5",
+        "default_model": "gpt-5-pro",
         "allowed_models": [
           "gpt-5-mini",
           "gpt-5-vision",
@@ -2163,8 +2311,8 @@
         "model_roles": {
           "gpt-5-mini": "轻量",
           "gpt-5-vision": "视觉",
-          "gpt-5": "日常生图与草图主力",
-          "gpt-5-pro": "复杂多图一致性与精修"
+          "gpt-5": "快速草图与低额度生图",
+          "gpt-5-pro": "正式锚图、复杂多图一致性与精修"
         },
         "default_effort": "medium",
         "effort_levels": [
@@ -2203,8 +2351,8 @@
         },
         "fast_mode": false,
         "model_by_task_kind": {
-          "image": "gpt-5",
-          "video": "gpt-5"
+          "image": "gpt-5-pro",
+          "video": "gpt-5-pro"
         },
         "effort_by_task_kind": {
           "image": "medium",
@@ -2212,14 +2360,14 @@
         },
         "task_profiles": {
           "image_default": {
-            "label": "日常生图与系列锚图（性价比主力）",
-            "model": "gpt-5",
+            "label": "正式生图与系列锚图",
+            "model": "gpt-5-pro",
             "effort": "medium"
           },
           "image_complex": {
             "label": "复杂多图一致性与精修",
             "model": "gpt-5-pro",
-            "effort": "medium"
+            "effort": "high"
           },
           "image_draft": {
             "label": "快速草图与风格试探",
@@ -2228,11 +2376,12 @@
           },
           "video_fallback": {
             "label": "视频备选",
-            "model": "gpt-5",
+            "model": "gpt-5-pro",
             "effort": "medium"
           }
         }
-      }
+      },
+      "quota_source": "codex"
     }
   }
 }

@@ -693,11 +693,12 @@ def refresh_all(
     """Run official read-only CLI probes in parallel and update cache."""
     if os.environ.get("COWORK_DISABLE_PROVIDER_QUOTA") == "1":
         return {}
+    from . import quota
+
     team = config.load_team()
-    team_members = team.get("members") if isinstance(team, Mapping) else {}
     targets = [
         m for m in (OFFICIAL_PROBE_MEMBERS if members is None else tuple(members))
-        if m in _PROBERS and not bool((team_members.get(m) or {}).get("paused"))
+        if m in _PROBERS and not quota.is_member_paused(m, team)[0]
     ]
     if not targets:
         return get_cached_quotas(path=path)

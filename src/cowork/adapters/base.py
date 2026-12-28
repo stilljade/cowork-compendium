@@ -232,6 +232,29 @@ def route_reason(
     return "preset"
 
 
+def _next_ladder_step(ladder, model, effort, task_kind):
+    steps = [(step["model"], step["effort"]) for step in ladder]
+    current = (model, effort)
+    if current in steps:
+        start = steps.index(current) + 1
+    else:
+        # A risk clamp or a specialist model can put the route between steps.
+        rank = effort_rank(effort) if effort else -1
+        same = [i for i, (name, _) in enumerate(steps) if name == model]
+        start = next((i for i in same if steps[i][1] and effort_rank(steps[i][1]) > rank),
+                     same[-1] + 1 if same else len(steps))
+        if not same:
+            start = next((i for i, (_, level) in enumerate(steps)
+                          if level and effort_rank(level) > rank), len(steps))
+    for name, level in steps[start:]:
+        try:
+            cap = validate_model_capability(name, task_kind=task_kind, effort=level)
+        except ValueError:
+            continue
+        return name, level if cap.reasoning else None
+    return current
+
+
 def worker_route(
     cfg, task_kind, model, options, *, explicit_effort=None, adaptive_effort=None, is_pm=False,
 ):
@@ -281,11 +304,17 @@ def worker_route(
     cap = validate_model_capability(selected_model, task_kind=task_kind)
     if explicit_effort is not None:
         return selected_model, None, None
+    escalate = failures == 1 and options["reasoning_insufficient"]
+    ladder = cfg.get("escalation_ladder") if escalate else None
+    if ladder and options["long_context"]:
+        ladder = [dict(step, model=variants[step["model"]]) for step in ladder if step["model"] in variants]
     if not cap.reasoning or not cap.supported_effort_levels:
         if options["difficulty"] is not None or options["risk"] is not None:
             raise ValueError(f"模型 {selected_model} 为非推理模型，不支持思考深度参数")
         if profile is not None and defaults.get("effort") is not None:
             raise ValueError(f"模型 {selected_model} 为非推理模型，不支持 task_profile={profile} 的思考深度")
+        if ladder:
+            return (*_next_ladder_step(ladder, selected_model, None, task_kind), None)
         return selected_model, None, None
     profile_effort = defaults.get("effort") if profile is not None else None
     # A task kind must never silently raise the selected profile's effort.
@@ -299,8 +328,9 @@ def worker_route(
     requested = max(candidates, key=effort_rank) if candidates else None
     allowed = tuple(cfg.get("worker_effort_levels", cfg["effort_levels"]))
     effective, clamped_from = resolve_effort_with_clamp(cap, requested, allowed)
-    escalate = failures == 1 and options["reasoning_insufficient"]
-    if escalate and effective is not None:
+    if ladder:
+        selected_model, effective = _next_ladder_step(ladder, selected_model, effective, task_kind)
+    elif escalate and effective is not None:
         usable = [
             level for level in EFFORT_ORDER
             if level in cap.supported_effort_levels and level in allowed

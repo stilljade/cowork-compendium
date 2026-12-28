@@ -251,13 +251,15 @@ def _member_today(stats: Mapping, acceptance: Mapping) -> dict:
 
 def _member_quota(key: str, entry: Mapping, cooldown: object, limits: Mapping,
                   today: Mapping, low_quota: Mapping | None = None,
-                  official_quota: Mapping | None = None) -> dict:
+                  official_quota: Mapping | None = None,
+                  *, paused: bool | None = None) -> dict:
     empty_cd = {
         "cooldown_reset_at": None,
         "cooldown_recorded_at": None,
         "cooldown_reason": None,
     }
-    if bool(entry.get("paused")):
+    is_paused = bool(entry.get("paused")) if paused is None else bool(paused)
+    if is_paused:
         return {
             "state": "paused",
             "remaining_ratio": 0.0,
@@ -366,9 +368,14 @@ def build_overview_payload(*, day: str | None = None, runs_limit: int = 30, live
     cooldowns = quota_snap.get("active") if isinstance(quota_snap.get("active"), Mapping) else {}
     dynamic_low = quota_snap.get("low_quota") if isinstance(quota_snap.get("low_quota"), Mapping) else {}
     member_modes = quota_snap.get("member_modes") if isinstance(quota_snap.get("member_modes"), Mapping) else {}
+    dynamic_paused = quota_snap.get("paused_members") if isinstance(quota_snap.get("paused_members"), Mapping) else {}
+    paused_map = quota.effective_paused_members(team, dynamic_paused=dict(dynamic_paused))
     low_map = quota.effective_low_quota(team, dynamic_low=dict(dynamic_low))
     availability = quota.member_availability(
-        team, cooldowns=dict(cooldowns), dynamic_low=dict(dynamic_low),
+        team,
+        cooldowns=dict(cooldowns),
+        dynamic_low=dict(dynamic_low),
+        dynamic_paused=dict(dynamic_paused),
     )
     snapshot = budget.ledger_snapshot()
     summary = budget.summarize(day, snapshot=snapshot)
@@ -410,6 +417,17 @@ def build_overview_payload(*, day: str | None = None, runs_limit: int = 30, live
             acceptance_by_member.get(key) or {},
         )
         cooldown = cooldowns.get(key)
+        member_avail = availability.get(key) or {}
+        quota_src = config.resolve_quota_source(key, team)
+        if (cooldown is None and quota_src is not None
+                and member_avail.get("state") == "cooldown"
+                and member_avail.get("source") == "shared_cooldown"):
+            parent_cd = cooldowns[quota_src]
+            cooldown = {
+                "reset_at": member_avail.get("available_at"),
+                "reason": member_avail.get("reason"),
+                "recorded_at": parent_cd.get("recorded_at"),
+            }
         low_info = low_map.get(key)
         mode_raw = member_modes.get(key)
         q_slot, pm_slot = (
@@ -435,12 +453,16 @@ def build_overview_payload(*, day: str | None = None, runs_limit: int = 30, live
                 }
         else:
             active_mode = None
-        official_info = official_quotas.get(key) or (
-            official_quotas.get("antigravity") if key == "agy_worker" else None
-        )
+        official_info = (official_quotas.get(key) or official_quotas.get(quota_src) or
+                         (official_quotas.get("antigravity") if key == "agy_worker" else None))
+        p_info = paused_map.get(key)
+        is_paused = p_info is not None
+        paused_reason = (p_info["reason"] or None) if p_info is not None else None
+        pause_source = p_info["source"] if p_info is not None else None
         members.append({
             "id": key, "name": entry.get("name") or key, "family": entry.get("family"),
-            "paused": bool(entry.get("paused")), "paused_reason": entry.get("paused_reason"),
+            "paused": is_paused, "paused_reason": paused_reason,
+            "pause_source": pause_source, "hidden": bool(entry.get("hidden") is True),
             "cooldown": cooldown,
             "low_quota": low_info,
             "active_mode": active_mode,
@@ -450,10 +472,16 @@ def build_overview_payload(*, day: str | None = None, runs_limit: int = 30, live
             "quota": _member_quota(
                 key, entry, cooldown, limits, member_today,
                 low_quota=low_info, official_quota=official_info,
+                paused=is_paused,
             ),
         })
     runs = monitor.list_runs(limit=runs_limit)
     for run in runs:
+        if run.get("status") == "queued_for_lock":
+            # The HUD consumes this payload and uses "running" for active runs.
+            run["raw_status"] = "queued_for_lock"
+            if run.get("pid_alive") is not False:
+                run["status"] = "running"
         run["tokens"] = budget._normalize_usage(run.get("usage"))
     token_timeline = _build_token_timeline(snapshot, extra_antigravity_rows=agy_rows)
     return {
@@ -941,10 +969,12 @@ def _signature() -> tuple:
         active = snap.get("active")
         active_low = snap.get("low_quota")
         active_modes = snap.get("member_modes")
+        active_paused = snap.get("paused_members")
     except (OSError, ValueError, TypeError):
         active = {}
         active_low = {}
         active_modes = {}
+        active_paused = {}
     cooldown_snapshot = tuple(sorted(
         (key, value.get("reset_at") if isinstance(value, dict) else None)
         for key, value in (active.items() if isinstance(active, dict) else ())
@@ -982,7 +1012,17 @@ def _signature() -> tuple:
                     value.get("reset_at") if isinstance(value, dict) else None,
                 ))
     mode_entries = tuple(sorted(mode_entries_list))
-    low_snapshot = (*low_entries, *mode_entries) if mode_entries else low_entries
+    paused_entries = tuple(sorted(
+        (
+            "paused",
+            key,
+            value.get("paused") if isinstance(value, dict) else None,
+            value.get("reason") if isinstance(value, dict) else None,
+        )
+        for key, value in (active_paused.items() if isinstance(active_paused, dict) else ())
+    ))
+    extra_entries = (*mode_entries, *paused_entries)
+    low_snapshot = (*low_entries, *extra_entries) if extra_entries else low_entries
     result.append(cooldown_snapshot)
     result.append(low_snapshot)
     result.append(monitor.running_liveness_signature())
@@ -1064,6 +1104,42 @@ def register_routes(mcp_server) -> None:
     async def stream(request: Request):
         return StreamingResponse(_events(request), media_type="text/event-stream",
                                  headers={**no_store, "X-Accel-Buffering": "no"})
+
+    @mcp_server.custom_route("/api/member-pause", methods=["POST"])
+    async def member_pause(request: Request):
+        try:
+            validate_local_write_request(request.headers)
+        except PermissionError as exc:
+            return JSONResponse({"ok": False, "reason": str(exc)}, status_code=403, headers=no_store)
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("请求必须是 JSON 对象")
+            member = body.get("member")
+            if not isinstance(member, str) or not member.strip():
+                raise ValueError("member 必须是非空字符串")
+            action_raw = body.get("action", "toggle")
+            if not isinstance(action_raw, str) or (act := action_raw.strip().lower()) not in ("pause", "resume", "toggle"):
+                raise ValueError("action 必须是 pause、resume 或 toggle")
+            reason_raw = body.get("reason", "")
+            if reason_raw is None:
+                reason_str = ""
+            elif isinstance(reason_raw, str):
+                reason_str = reason_raw
+            else:
+                raise ValueError("reason 必须是字符串")
+            force = body.get("force", False)
+            if not isinstance(force, bool):
+                raise ValueError("force 必须是布尔值")
+            if act == "pause":
+                data = await asyncio.to_thread(quota.pause_member, member, reason_str, force=force)
+            elif act == "resume":
+                data = await asyncio.to_thread(quota.resume_member, member)
+            else:
+                data = await asyncio.to_thread(quota.toggle_member, member, reason_str, force=force)
+        except (ValueError, OSError, RuntimeError) as exc:
+            return JSONResponse({"ok": False, "reason": str(exc)}, status_code=400, headers=no_store)
+        return JSONResponse(data, headers=no_store)
 
     @mcp_server.custom_route("/api/resume", methods=["POST"])
     @mcp_server.custom_route("/api/cleanup", methods=["POST"])

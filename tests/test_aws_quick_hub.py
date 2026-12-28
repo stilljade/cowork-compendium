@@ -70,16 +70,16 @@ class AWSQuickConfigAndGateTests(unittest.TestCase):
             self.assertIsNone(cli["task_profiles"][key]["effort"])
         for key in ("architecture", "breakthrough", "core_review", "decision"):
             self.assertEqual(cli["task_profiles"][key]["model"], "quick-smart")
-            self.assertEqual(cli["task_profiles"][key]["effort"], "medium")
+            self.assertEqual(cli["task_profiles"][key]["effort"], "high")
         self.assertEqual(
             cli["model_by_task_kind"],
             {
                 "research": "quick-balanced",
-                "planning": "quick-balanced",
+                "planning": "quick-smart",
                 "writing": "quick-balanced",
-                "novel_writing": "quick-balanced",
-                "doc_review": "quick-balanced",
-                "second_opinion": "quick-balanced",
+                "novel_writing": "quick-smart",
+                "doc_review": "quick-smart",
+                "second_opinion": "quick-smart",
             },
         )
         self.assertEqual(
@@ -97,8 +97,8 @@ class AWSQuickConfigAndGateTests(unittest.TestCase):
         self.assertIn("aws_quick", team["members"]["gemini_pi"]["reviewer_families"])
         for kind in ("research", "planning", "writing", "novel_writing", "doc_review", "second_opinion"):
             self.assertIn("aws_quick", team["channel_routing"][kind])
-        self.assertEqual(team["channel_routing"]["code"], ["agy_rw", "codex_rw", "gemini_pi", "doubao_rw", "grok_rw", "deepseek_rw", "codebuddy_rw"])
-        self.assertEqual(team["channel_routing"]["script"], ["codebuddy_rw", "agy_rw", "codex_rw", "doubao_rw", "gemini_pi", "grok_rw", "deepseek_rw"])
+        self.assertEqual(team["channel_routing"]["code"], ["codex_rw", "agy_rw", "gemini_pi", "doubao_rw", "grok_rw", "deepseek_rw", "codebuddy_rw", "claude"])
+        self.assertEqual(team["channel_routing"]["script"], ["codebuddy_rw", "agy_rw", "codex_rw", "doubao_rw", "gemini_pi", "grok_rw", "deepseek_rw", "claude"])
 
         self.assertTrue({"quick-fast", "quick-balanced", "quick-smart"} <= set(MODEL_CAPABILITIES))
         fast = get_model_capability("quick-fast")
@@ -186,7 +186,7 @@ class AWSQuickAdapterTests(unittest.TestCase):
         cases = (
             ("copy", "research", "fast", None),
             ("research", "research", "balanced", "medium"),
-            ("architecture", "planning", "smart", "medium"),
+            ("architecture", "planning", "smart", "high"),
         )
         for profile, task_kind, mode, thinking in cases:
             with self.subTest(profile=profile, task_kind=task_kind):

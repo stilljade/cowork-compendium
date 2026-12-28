@@ -89,7 +89,7 @@ class SessionIdentityTests(unittest.TestCase):
             session={"protocol": "pi", "new_session_id": cid},
         )
         self.assertEqual(cmd[0], "/fake/gemini_pi")
-        self.assertEqual(cmd[cmd.index("--thinking") + 1], "low")
+        self.assertEqual(cmd[cmd.index("--thinking") + 1], "medium")
         self.assertIn("--mode", cmd)
         self.assertIn("json", cmd)
         self.assertIn("--print", cmd)
@@ -293,9 +293,9 @@ class BoundDispatchTests(unittest.TestCase):
         self.assertIn(f"[session_id: {session_id}]", first)
         self.assertIn("gemini_pi says hi", second)
         self.assertIn(f"[session_id: {session_id}]", second)
-        self.assertEqual(first_cmd[first_cmd.index("--thinking") + 1], "low")
+        self.assertEqual(first_cmd[first_cmd.index("--thinking") + 1], "medium")
         self.assertIn("禁止手动指定 model / effort", mismatch)
-        self.assertEqual(second_cmd[second_cmd.index("--thinking") + 1], "low")
+        self.assertEqual(second_cmd[second_cmd.index("--thinking") + 1], "medium")
         self.assertEqual(self._pi_fixture_session_id(second_cmd), session_id)
         binding = sessions.list_bindings()[0]
         self.assertEqual(binding["session_id"], session_id)
@@ -324,7 +324,10 @@ class BoundDispatchTests(unittest.TestCase):
             ]) + "\n"
             return Mock(returncode=0, stdout=stdout, stderr="")
 
-        with patch.object(Path, "home", return_value=self.project), \
+        timeout_team = dispatch.load_team()
+        timeout_team["policies"]["forbid_caller_timeout_sec"] = False
+        with patch.object(dispatch, "load_team", return_value=timeout_team), \
+             patch.object(Path, "home", return_value=self.project), \
              patch.object(dispatch, "resolve_bin", return_value="/fake/gemini_pi"), \
              patch.object(dispatch, "_run_command", side_effect=fake_run):
             first = dispatch.dispatch_cli(

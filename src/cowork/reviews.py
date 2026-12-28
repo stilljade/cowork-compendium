@@ -11,9 +11,11 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 
 from cowork import config as _config
+from cowork import dispatch as _dispatch
 from cowork.config import STATE_DIR
 from cowork.dispatch import (
     DEEPSEEK_CHANNELS,
+    _check_timeout_policy,
     _outcome_from_text,
     build_deepseek_command,
     dispatch_cli,
@@ -363,8 +365,15 @@ def start_job(kind: str, **request) -> dict:
     if kind not in _JOB_KINDS:
         return {"error": f"不支持的后台任务类型: {kind!r}"}
     limit = request.get("timeout_sec")
-    if limit is not None and (type(limit) is not int or limit < 1):
-        return {"error": "timeout_sec 须为正整数或 None（不限超时）"}
+    if limit is not None:
+        try:
+            _check_timeout_policy(
+                _dispatch.load_team(),
+                limit,
+                invalid_message="timeout_sec 须为正整数或 None（不限超时）",
+            )
+        except ValueError as exc:
+            return {"error": str(exc)}
 
     if kind == "cli":
         member = request.get("member")
@@ -401,6 +410,7 @@ def start_job(kind: str, **request) -> dict:
                 request["member"],
                 request.get("prompt"),
                 terminal=request.get("terminal", False),
+                timeout_sec=limit,
                 model=request.get("model"),
                 effort=request.get("effort"),
                 task_profile=request.get("task_profile"),
@@ -427,7 +437,7 @@ def start_job(kind: str, **request) -> dict:
                 task_id=request.get("task_id"),
             )
         else:
-            validate_deepseek_dispatch(
+            _instruction, team = validate_deepseek_dispatch(
                 request.get("task"),
                 terminal=request.get("terminal", False),
                 timeout_sec=limit,
@@ -447,7 +457,6 @@ def start_job(kind: str, **request) -> dict:
                 context_files=request.get("context_files"),
                 include_diff=bool(request.get("include_diff", False)),
             )
-            team = _config.load_team()
             _, meta = build_deepseek_command(
                 "",
                 request.get("effort"),

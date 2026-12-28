@@ -160,6 +160,16 @@ def _format_skip_policy(policies: dict[str, Any]) -> str:
     return f"仅允许在成员 {rendered} 时不调度{suffix}"
 
 
+def _format_timeout_policy(policies: dict[str, Any]) -> str:
+    if policies.get("forbid_caller_timeout_sec") is not True:
+        return ""
+    return (
+        "已全局禁止调用方传入 `timeout_sec`（`dispatch_cli` / `dispatch_deepseek` / "
+        "`start_cli_job` / `start_deepseek_job` 传入非 `None` 的 `timeout_sec` 将直接 fail-closed 报错拦截，"
+        "一律保持默认 `None` 让成员自然跑完）"
+    )
+
+
 def render_team_routing_block(team: dict[str, Any]) -> str:
     """Render the auto-generated TEAM_ROUTING markdown block from team.json data."""
     pm_id = str(team.get("pm") or "").strip()
@@ -190,6 +200,8 @@ def render_team_routing_block(team: dict[str, Any]) -> str:
         "> 本区块由 `python3 -B tools/sync_code_first_skill.py` 从 `config/team.json` 自动生成，请勿手工修改；运行时真源以 `manage.py guide --json` / `config/team.json` 为准。",
         "",
         pm_line,
+        f"- **支持只读终端探针审阅（supports_ro_bash_probe）**：{', '.join(k for k, v in members.items() if v.get('supports_ro_bash_probe') is True)}；"
+        f"**静态纯审（无 Bash 探针）**：{', '.join(k for k, v in members.items() if v.get('supports_ro_bash_probe') is False)}",
         f"- **活跃成员**：{_format_active_members(members)}",
     ]
     if has_tiers:
@@ -202,6 +214,21 @@ def render_team_routing_block(team: dict[str, Any]) -> str:
         f"- **不调度硬边界（`fix_on_error` / `gate check-skip`）**：{_format_skip_policy(policies)}",
         f"- **审阅候选（`review_candidates`）**：{_format_review_candidates(review_candidates, members)}",
     ])
+
+    timeout_policy = _format_timeout_policy(policies)
+    if timeout_policy:
+        lines.append(f"- **零超时硬边界（`forbid_caller_timeout_sec`）**：{timeout_policy}")
+
+    shared_quotas = []
+    for member_id, info in members.items():
+        source = info.get("quota_source") if isinstance(info, dict) else None
+        parent = members.get(source) if isinstance(source, str) else None
+        if isinstance(parent, dict):
+            shared_quotas.append(
+                f"`{member_id}`（{info.get('name') or member_id}）→ `{source}`（{parent.get('name') or source}）"
+            )
+    if shared_quotas:
+        lines.append(f"- **共享额度联动（`quota_source`）**：{'、'.join(shared_quotas)}")
 
     web_configs = _format_web_channel_configs(members)
     if web_configs:

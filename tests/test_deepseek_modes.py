@@ -333,11 +333,10 @@ class DshAsyncModeTests(unittest.TestCase):
              patch.object(reviews.subprocess, "Popen", return_value=Mock(pid=4321)) as popen:
             started_rw = reviews.start_job(
                 "cli", member="deepseek_rw", prompt="implement", task_kind="code", task_profile="development",
-                reviewer="codex", timeout_sec=60,
+                reviewer="codex",
             )
             started_ro = reviews.start_job(
                 "cli", member="deepseek_ro", prompt="review", task_kind="doc_review", task_profile="doc_review",
-                timeout_sec=60,
             )
         self.assertIn("job_id", started_rw)
         self.assertIn("job_id", started_ro)
@@ -346,7 +345,7 @@ class DshAsyncModeTests(unittest.TestCase):
 
         payload_rw = {"kind": "cli", "request": {
             "member": "deepseek_rw", "prompt": "implement", "task_kind": "code",
-            "reviewer": "codex", "timeout_sec": 60, "max_return_chars": 0,
+            "reviewer": "codex", "max_return_chars": 0,
         }}
         with tempfile.TemporaryDirectory() as tmp, \
              patch.object(reviews, "STATE_DIR", Path(tmp)), \

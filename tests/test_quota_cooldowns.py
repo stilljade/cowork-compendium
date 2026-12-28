@@ -68,7 +68,7 @@ class QuotaCooldownTests(unittest.TestCase):
             run.assert_not_called()
         with patch.object(reviews.quota, "check_available", side_effect=ValueError("冷却拦截")), \
              patch.object(reviews, "database") as db, patch.object(reviews.subprocess, "Popen") as popen:
-            result = reviews.start_job("cli", member="codex_ro", prompt="prompt", task_kind="research", task_profile="research", timeout_sec=10)
+            result = reviews.start_job("cli", member="codex_ro", prompt="prompt", task_kind="research", task_profile="research")
             self.assertIn("冷却拦截", result["error"])
             db.assert_not_called()
             popen.assert_not_called()
@@ -736,28 +736,28 @@ class QuotaCooldownTests(unittest.TestCase):
             self.assertNotIn("member_mode", codex_ce)
 
             _, claude_ce = dispatch.build_cli_command("claude", "PROMPT", "/fake/claude", task_profile="architecture")
-            self.assertEqual((claude_ce["model"], claude_ce["effective_effort"]), ("gpt-5-pro", "medium"))
+            self.assertEqual((claude_ce["model"], claude_ce["effective_effort"]), ("gpt-5-pro", "high"))
 
             _, aq_ce = dispatch.build_cli_command("aws_quick", "PROMPT", "/fake/aq", task_kind="planning", task_profile="architecture")
-            self.assertEqual((aq_ce["model"], aq_ce["effective_effort"]), ("quick-smart", "medium"))
+            self.assertEqual((aq_ce["model"], aq_ce["effective_effort"]), ("quick-smart", "high"))
 
             _, doubao_ce = dispatch.build_cli_command("doubao_ro", "PROMPT", "/fake/doubao", task_profile="code_review")
-            self.assertEqual((doubao_ce["model"], doubao_ce["effective_effort"]), ("deepseek-v3", "medium"))
+            self.assertEqual((doubao_ce["model"], doubao_ce["effective_effort"]), ("deepseek-v3", "high"))
 
             _, ds_ce = dispatch.build_deepseek_command("/fake/ds", task_profile="visual_acceptance")
-            self.assertEqual((ds_ce["model"], ds_ce["effective_effort"]), ("deepseek-reasoner", "low"))
+            self.assertEqual((ds_ce["model"], ds_ce["effective_effort"]), ("deepseek-reasoner", "high"))
 
             _, gpi_ce = dispatch.build_cli_command("gemini_pi", "PROMPT", "/fake/gpi", task_profile="research")
-            self.assertEqual((gpi_ce["model"], gpi_ce["effective_effort"]), ("gemini-pro", "low"))
+            self.assertEqual((gpi_ce["model"], gpi_ce["effective_effort"]), ("gemini-pro", "medium"))
 
             cweb_ce = config.resolve_web_config("chatgpt_web", task_profile="image_complex")
-            self.assertEqual((cweb_ce["model"], cweb_ce["effort"]), ("gpt-5-pro", "medium"))
+            self.assertEqual((cweb_ce["model"], cweb_ce["effort"]), ("gpt-5-pro", "high"))
             self.assertNotIn("member_mode", cweb_ce)
             cweb_def_ce = config.resolve_web_config("chatgpt_web", task_kind="image")
-            self.assertEqual((cweb_def_ce["model"], cweb_def_ce["effort"]), ("gpt-5", "medium"))
+            self.assertEqual((cweb_def_ce["model"], cweb_def_ce["effort"]), ("gpt-5-pro", "medium"))
 
             gflow_ce = config.resolve_web_config("google_flow", task_profile="image_default")
-            self.assertEqual((gflow_ce["model"], gflow_ce["effort"], gflow_ce["resolution"]), ("imagen-4", "medium", "2K"))
+            self.assertEqual((gflow_ce["model"], gflow_ce["effort"], gflow_ce["resolution"]), ("imagen-4", "high", "2K"))
             self.assertNotIn("member_mode", gflow_ce)
 
             # Activate high_quality on all 8 newly generalized members + direct_author on antigravity PM
@@ -827,10 +827,10 @@ class QuotaCooldownTests(unittest.TestCase):
             # Expiry after 2h1s automatically drops all 8 high_quality modes while keeping 4h direct_author intact
             after_2h = self.now + timedelta(hours=2, seconds=1)
             with patch.object(quota, "_now", side_effect=lambda value: value or after_2h):
-                self.assertEqual(config.resolve_web_config("chatgpt_web", task_kind="image")["model"], "gpt-5")
-                self.assertEqual(config.resolve_web_config("google_flow", task_profile="image_default")["effort"], "medium")
+                self.assertEqual(config.resolve_web_config("chatgpt_web", task_kind="image")["model"], "gpt-5-pro")
+                self.assertEqual(config.resolve_web_config("google_flow", task_profile="image_default")["effort"], "high")
                 _, ds_after = dispatch.build_deepseek_command("/fake/ds", task_profile="visual_acceptance")
-                self.assertEqual(ds_after["effective_effort"], "low")
+                self.assertEqual(ds_after["effective_effort"], "high")
                 self.assertIsNotNone(quota.is_pm_direct_author_active("antigravity", path=self.path, now=after_2h))
 
             # Single-member cost_effective clears surviving high_quality without clobbering direct_author on codex
@@ -934,10 +934,10 @@ class QuotaCooldownTests(unittest.TestCase):
             t_after_2h = self.now + timedelta(hours=2, seconds=1)
             with patch.object(quota, "_now", side_effect=lambda value: value or t_after_2h):
                 _, ds_2h = dispatch.build_deepseek_command("/fake/ds", task_profile="visual_acceptance")
-                self.assertEqual(ds_2h["effective_effort"], "low")
+                self.assertEqual(ds_2h["effective_effort"], "high")
                 self.assertNotIn("member_mode", ds_2h)
                 _, codex_2h = dispatch.build_cli_command("codex_rw", "PROMPT", "/fake/codex", task_profile="technical_plan")
-                self.assertEqual((codex_2h["model"], codex_2h["effective_effort"]), ("gpt-5", "medium"))
+                self.assertEqual((codex_2h["model"], codex_2h["effective_effort"]), ("gpt-5-pro", "high"))
                 self.assertNotIn("member_mode", codex_2h)
 
                 self.assertIsNotNone(quota.is_pm_direct_author_active("deepseek", path=self.path, now=t_after_2h))
@@ -980,7 +980,7 @@ class QuotaCooldownTests(unittest.TestCase):
             ce_single = quota.set_member_mode("codex", "cost_effective", path=self.path, now=self.now)
             self.assertTrue(ce_single["removed"])
             _, codex_after_ce = dispatch.build_cli_command("codex_rw", "PROMPT", "/fake/codex", task_profile="technical_plan")
-            self.assertEqual((codex_after_ce["model"], codex_after_ce["effective_effort"]), ("gpt-5", "medium"))
+            self.assertEqual((codex_after_ce["model"], codex_after_ce["effective_effort"]), ("gpt-5-pro", "high"))
             self.assertIsNotNone(quota.is_pm_direct_author_active("codex", path=self.path, now=self.now))
 
             # Re-enable codex high_quality (dual-active again), then bulk `all` -> cost_effective
@@ -990,9 +990,9 @@ class QuotaCooldownTests(unittest.TestCase):
             self.assertCountEqual(bulk_ce["cleared_members"], ["codex", "deepseek"])
             # Both codex and deepseek revert to cost_effective AND both retain direct_author!
             _, codex_after_all = dispatch.build_cli_command("codex_rw", "PROMPT", "/fake/codex", task_profile="technical_plan")
-            self.assertEqual(codex_after_all["model"], "gpt-5")
+            self.assertEqual(codex_after_all["model"], "gpt-5-pro")
             _, ds_after_all = dispatch.build_deepseek_command("/fake/ds", task_profile="visual_acceptance")
-            self.assertEqual(ds_after_all["effective_effort"], "low")
+            self.assertEqual(ds_after_all["effective_effort"], "high")
             self.assertIsNotNone(quota.is_pm_direct_author_active("codex", path=self.path, now=self.now))
             self.assertIsNotNone(quota.is_pm_direct_author_active("deepseek", path=self.path, now=self.now))
 

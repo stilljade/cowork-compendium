@@ -8,6 +8,7 @@ if __name__ == '__main__':
 
 import argparse
 import ast
+import copy
 import html
 import json
 import os
@@ -31,6 +32,7 @@ TEAM_PATH = ROOT / 'config/team.json'
 GUIDE_PATH = ROOT / 'config/guide.json'
 BINDINGS_PATH = ROOT / 'state/sessions/bindings.json'
 QUOTA_PATH = ROOT / 'state/quota_cooldowns.json'
+_DEFAULT_QUOTA_PATH = QUOTA_PATH
 DEFAULT_OUT = ROOT / 'reports/compendium-visualization.html'
 TEMPLATE = Path(__file__).with_name('compendium.html')
 MERMAID_SCRIPT = 'vendor/mermaid.min.js'
@@ -68,8 +70,36 @@ def esc(value: Any) -> str:
     return html.escape(str(value), quote=True)
 
 
+def _resolve_quota_path(quota_path: Path | None = None) -> Path | None:
+    if quota_path is not None:
+        return quota_path
+    if QUOTA_PATH != _DEFAULT_QUOTA_PATH:
+        return QUOTA_PATH
+    return None
+
+
 def load_cooldowns(now: datetime | None = None) -> dict[str, dict[str, Any]]:
-    return quota.list_cooldowns(path=QUOTA_PATH, now=now, prune=False)['active']
+    return quota.list_cooldowns(path=_resolve_quota_path(), now=now, prune=False)['active']
+
+
+def _apply_dynamic_pauses(team: dict[str, Any], *, quota_path: Path | None = None) -> dict[str, Any]:
+    target = _resolve_quota_path(quota_path)
+    paused_map = quota.effective_paused_members(team, path=target)
+    merged = copy.deepcopy(team)
+    for mid, cfg in merged['members'].items():
+        if not isinstance(cfg, dict) or cfg.get('hidden') is True:
+            continue
+        if mid in paused_map:
+            cfg['paused'] = True
+            reason = paused_map[mid].get('reason')
+            if isinstance(reason, str) and reason.strip():
+                cfg['paused_reason'] = reason.strip()
+            else:
+                cfg.pop('paused_reason', None)
+        else:
+            cfg.pop('paused', None)
+            cfg.pop('paused_reason', None)
+    return merged
 
 
 def format_reset(value: Any) -> str:
@@ -104,7 +134,7 @@ def rows(pairs) -> str:
 
 
 def name(member):
-    return member['name'].removesuffix('·陈')
+    return member['name']
 
 
 def channel_owners(members):
@@ -387,14 +417,14 @@ def session_flow():
     bound -->|无| create
     bound -->|有| resume[原生续接] --> result{{续接结果？}}
     result -->|成功| reuse[复用原会话] --> store
-    result -->|超时或其他失败| failed["同任务续接失败保留原会话并报错（覆盖 Codex / Claude / Gemini Pi / Antigravity会话标识）；换 task_id 或显式 fresh_session=True 才新建"]:::mark --> report
+    result -->|超时或其他失败| failed["同任务续接失败保留原会话并报错（覆盖 Codex / Claude / Gemini Pi / Antigravity会话标识）；换 task_id、显式 fresh_session=True 或自动升降档导致模型或思考深度变化时新建"]:::mark --> report
     create --> ok{{执行成功？}}
     ok -->|是| store[保存绑定与用量] --> report[返回执行结果]
     ok -->|否| failed
     report --> switchMain{{下次切换主会话？}}
     switchMain -->|不切换| taskBranch
     switchMain -->|切换| rest["旧绑定休眠，按最后使用时间保留 {DEFAULT_TTL_DAYS} 天"] --> claim
-    ''', f'同一绑定串行执行。Gemini Pi必传 task_id；同任务续接失败保留原会话并报错，换 task_id 或显式 fresh_session=True 才新建。按最后使用时间保留 {DEFAULT_TTL_DAYS} 天。Gemini Pi和Antigravity在派单结果末尾附会话标识。')
+    ''', f'同一绑定串行执行。Gemini Pi必传 task_id；同任务续接失败保留原会话并报错，换 task_id、显式 fresh_session=True 或自动升降档导致模型或思考深度变化时新建。按最后使用时间保留 {DEFAULT_TTL_DAYS} 天。Gemini Pi和Antigravity在派单结果末尾附会话标识。')
 
 
 def route_flow(team, owners):
@@ -566,6 +596,7 @@ def advanced(team, guide, ids, entry, pm, current, total, turns):
 def render_html(team: dict[str, Any], guide: dict[str, Any], bindings: dict[str, Any], *,
                 generated: str | None = None, cooldowns: dict[str, Any] | None = None,
                 now: datetime | None = None) -> str:
+    team = _apply_dynamic_pauses(team)
     members = team['members']
     if cooldowns is None:
         cooldowns = load_cooldowns(now)

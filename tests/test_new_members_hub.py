@@ -114,7 +114,7 @@ class NewMembersHubTests(unittest.TestCase):
         self.assertNotIn("deepseek-r1-deprecated", doubao_cli["allowed_models"])
         for profile in ("code_review", "architecture", "technical_plan", "debug", "breakthrough"):
             self.assertEqual(doubao_cli["task_profiles"][profile]["model"], "deepseek-v3")
-            self.assertEqual(doubao_cli["task_profiles"][profile]["effort"], "medium")
+            self.assertEqual(doubao_cli["task_profiles"][profile]["effort"], "high")
 
 
 class AutoCooldownCrossSessionTests(unittest.TestCase):

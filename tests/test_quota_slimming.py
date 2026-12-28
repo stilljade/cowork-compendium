@@ -107,11 +107,11 @@ class QuotaSlimmingTests(unittest.TestCase):
         self.assertEqual(team["dispatch_limits"]["max_return_chars"], 1500)
         self.assertEqual(
             team["channel_routing"]["research"],
-            ["gemini_pi", "agy_ro", "codex_ro", "aws_quick", "doubao_ro", "grok_ro", "codebuddy_ro", "deepseek_ro"],
+            ["gemini_pi", "agy_ro", "codex_ro", "aws_quick", "doubao_ro", "grok_ro", "codebuddy_ro", "deepseek_ro", "claude"],
         )
         self.assertEqual(
             team["channel_routing"]["doc_review"],
-            ["codex_ro", "agy_ro", "aws_quick", "doubao_ro", "grok_ro", "deepseek_ro"],
+            ["codex_ro", "agy_ro", "aws_quick", "doubao_ro", "grok_ro", "deepseek_ro", "claude"],
         )
         self.assertEqual(team["channel_routing"]["deterministic"], ["local_script"])
         self.assertNotEqual(team["members"]["deepseek"].get("quota_status"), "low")

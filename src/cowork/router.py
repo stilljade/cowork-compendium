@@ -207,6 +207,67 @@ def _decisions(snapshot):
         yield source, acceptance
 
 
+def _activity_matrices(calls, decisions):
+    profiles, reviewers, review_calls = {}, {}, {}
+
+    def profile_key(a):
+        return tuple(a.get(field) for field in ("member", "task_profile", "model", "effective_effort"))
+
+    for a in calls:
+        key = profile_key(a)
+        row = profiles.setdefault(key, dict(
+            member=key[0], task_profile=key[1], model=key[2], effective_effort=key[3],
+            attempts=0, author_attempts=0, acceptance_passed=0, acceptance_failed=0,
+            net=0, duration=0,
+        ))
+        row["attempts"] += 1
+        row["net"] += a.get("uncached_input_tokens") or 0
+        row["duration"] += a.get("duration_ms") or 0
+        if budget.infer_attempt_role(a) != "reviewer":
+            row["author_attempts"] += 1
+            continue
+        rkey = key[0], key[2], key[3]
+        review = reviewers.setdefault(rkey, dict(
+            reviewer=key[0], model=key[2], effective_effort=key[3],
+            reviews=0, ok=0, error=0, rejects_triggered=0, passes_triggered=0,
+            output=0, duration=0,
+        ))
+        review["reviews"] += 1
+        review["output"] += a.get("output_tokens") or 0
+        review["duration"] += a.get("duration_ms") or 0
+        if a.get("outcome") == "ok":
+            review["ok"] += 1
+            for name in {a.get("member"), a.get("worker")} - {None, ""}:
+                review_calls.setdefault((a["task_id"], name), []).append((a.get("ts") or "", review))
+        elif a.get("outcome") in ("error", "failed", "timeout", "spawn_error"):
+            review["error"] += 1
+
+    for a, decision in decisions:
+        if budget.infer_attempt_role(a) == "reviewer":
+            continue
+        profiles[profile_key(a)]["acceptance_" + decision["outcome"]] += 1
+        # The ledger names the reviewer but has no review attempt ID.
+        candidates = review_calls.get((a["task_id"], decision.get("reviewer")), ())
+        for ts, review in reversed(candidates):
+            if not decision.get("ts") or ts <= decision["ts"]:
+                field = "passes_triggered" if decision["outcome"] == "passed" else "rejects_triggered"
+                review[field] += 1
+                break
+
+    for row in profiles.values():
+        n = row["acceptance_passed"] + row["acceptance_failed"]
+        row["acceptance_rate"] = round(row["acceptance_passed"] / n, 4) if n else None
+        row["avg_uncached_input_tokens"] = round(row.pop("net") / row["attempts"], 2)
+        row["avg_duration_ms"] = round(row.pop("duration") / row["attempts"], 2)
+    for row in reviewers.values():
+        n = row["rejects_triggered"] + row["passes_triggered"]
+        # Share of attributed decisions that rejected work, not a missed-defect rate.
+        row["reject_rate"] = round(row["rejects_triggered"] / n, 4) if n else None
+        row["avg_output_tokens"] = round(row.pop("output") / row["reviews"], 2)
+        row["avg_duration_ms"] = round(row.pop("duration") / row["reviews"], 2)
+    return list(profiles.values()), list(reviewers.values())
+
+
 def cost_efficiency_report(
     day: str | None = None,
     snapshot: Mapping[str, Any] | None = None,
@@ -237,7 +298,9 @@ def cost_efficiency_report(
     tasks = {a["task_id"] for a in calls}
     passed, failed = set(), set()
     rework = 0
-    for attempt, decision in _decisions(scoped):
+    decisions = list(_decisions(scoped))
+    profiles, reviewers = _activity_matrices(calls, decisions)
+    for attempt, decision in decisions:
         if decision["outcome"] == "passed":
             passed.add(attempt["task_id"])
         else:
@@ -247,6 +310,7 @@ def cost_efficiency_report(
     def total(field):
         return sum(a.get(field) or 0 for a in calls)
 
+    passed_rework = sum(a["task_id"] in passed and d["outcome"] == "failed" for a, d in decisions)
     first = len(passed - failed)
     inputs = total("input_tokens")
     cached = total("cached_input_tokens")
@@ -258,6 +322,10 @@ def cost_efficiency_report(
         "passed_tasks": len(passed),
         "first_pass_tasks": first,
         "first_pass_rate": round(first / len(passed), 4) if passed else 0,
+        "avg_rework_per_passed_task": round(passed_rework / len(passed), 4) if passed else 0,
+        "overall_completion_rate": round(len(passed) / len(tasks), 4) if tasks else 0,
+        "profile_quality_matrix": profiles,
+        "reviewer_activity_matrix": reviewers,
         "avg_rework_rounds": round(rework / len(tasks), 4) if tasks else 0,
         "total_calls": len(calls),
         "estimated_calls": sum(bool(a.get("estimated")) for a in calls),

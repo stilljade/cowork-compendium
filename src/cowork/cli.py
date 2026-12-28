@@ -130,11 +130,6 @@ def status(main_cli: str | None = None, main_session_id: str | None = None) -> d
         path = STATE_DIR / name
         exists = path.is_file() and not path.is_symlink()
         databases[name] = {"exists": exists, "size_bytes": path.stat().st_size if exists else None}
-    paused_members = {
-        ident: cfg.get("paused_reason", "")
-        for ident, cfg in team["members"].items()
-        if cfg.get("paused") is True
-    }
     hidden_members = [
         ident for ident, cfg in team["members"].items()
         if cfg.get("hidden") is True
@@ -143,10 +138,13 @@ def status(main_cli: str | None = None, main_session_id: str | None = None) -> d
     active_cooldowns = quota_snap.get("active") if isinstance(quota_snap.get("active"), dict) else {}
     dynamic_low = quota_snap.get("low_quota") if isinstance(quota_snap.get("low_quota"), dict) else {}
     member_modes = quota_snap.get("member_modes") if isinstance(quota_snap.get("member_modes"), dict) else {}
+    dynamic_paused = quota_snap.get("paused_members") if isinstance(quota_snap.get("paused_members"), dict) else {}
+    paused_map = quota.effective_paused_members(team, dynamic_paused=dynamic_paused)
+    paused_members = {ident: info["reason"] for ident, info in paused_map.items()}
     low_map = quota.effective_low_quota(team, dynamic_low=dynamic_low)
     low_quota_members = {ident: _format_low_quota_note(info) for ident, info in low_map.items()}
     members_availability = quota.member_availability(
-        team, cooldowns=active_cooldowns, dynamic_low=dynamic_low,
+        team, cooldowns=active_cooldowns, dynamic_low=dynamic_low, dynamic_paused=dynamic_paused,
     )
     for ident, mode_info in member_modes.items():
         if ident in members_availability and isinstance(mode_info, dict):
@@ -864,7 +862,7 @@ def doctor(*, e2e: bool = False) -> dict[str, Any]:
     team = load_team()
     probe = dispatch.probe_team(team)
     deepseek_member = team["members"].get("deepseek")
-    deepseek_active = isinstance(deepseek_member, dict) and deepseek_member.get("paused") is not True
+    deepseek_active = isinstance(deepseek_member, dict) and not quota.is_member_paused("deepseek", team)[0]
     deepseek_levels = (
         deepseek_member["cli"].get("effort_levels", [])
         if isinstance(deepseek_member, dict) and isinstance(deepseek_member.get("cli"), dict)
@@ -876,13 +874,15 @@ def doctor(*, e2e: bool = False) -> dict[str, Any]:
     required: list[str] = []
     for name in ("claude", "codex"):
         entry = team["members"].get(name)
-        if isinstance(entry, dict) and entry.get("paused") is not True and isinstance(entry.get("cli"), dict):
+        if isinstance(entry, dict) and not quota.is_member_paused(name, team)[0] and isinstance(entry.get("cli"), dict):
             exe = entry["cli"]["executable"]
             if exe not in required:
                 required.append(exe)
     has_active_web = any(
-        isinstance(cfg, dict) and not isinstance(cfg.get("cli"), dict) and cfg.get("paused") is not True
-        for cfg in team["members"].values()
+        isinstance(cfg, dict)
+        and not isinstance(cfg.get("cli"), dict)
+        and not quota.is_member_paused(ident, team)[0]
+        for ident, cfg in team["members"].items()
     )
     if has_active_web:
         required.append("ego-browser")
@@ -1175,7 +1175,7 @@ def pack_context(
 def _gate_error_hint(cmd: str | None, reason: str) -> str:
     text = reason.lower()
     if "is paused" in text or "已暂停" in text:
-        return "该成员当前在 config/team.json 中处于暂停状态；请改派其他可用成员，或待 Maintainer 批准后解除 paused。"
+        return "该成员已暂停。可改派其他可用成员，或通过 `manage.py member on <member>` 恢复启用。"
     if "verification evidence" in text:
         return "重新运行验证，把通过的 JSON 写入非空常规文件（不要用软链），再通过 --verify-evidence 传入。"
     if "authentication or captcha" in text:
@@ -1265,6 +1265,16 @@ def _build_quota_parser() -> Parser:
     mode_parser.add_argument("--reason", default="")
     clear_mode_parser = sub.add_parser("clear-mode")
     clear_mode_parser.add_argument("--member", required=True, help="成员 ID（或 all 一键清除全部 high_quality 模式）")
+    pause_parser = sub.add_parser("pause")
+    pause_parser.add_argument("--member", required=True, help="成员 ID、变体、别名或展示名")
+    pause_parser.add_argument("--reason", default="", help="停用原因备注")
+    pause_parser.add_argument("--force", action="store_true", help="强制停用（含当前活跃主会话 PM）")
+    resume_parser = sub.add_parser("resume")
+    resume_parser.add_argument("--member", required=True, help="成员 ID、变体、别名或展示名")
+    toggle_parser = sub.add_parser("toggle")
+    toggle_parser.add_argument("--member", required=True, help="成员 ID、变体、别名或展示名")
+    toggle_parser.add_argument("--reason", default="", help="切换为停用时的原因备注")
+    toggle_parser.add_argument("--force", action="store_true", help="强制停用（含当前活跃主会话 PM）")
     return parser
 
 
@@ -1287,12 +1297,117 @@ def quota_main(argv: list[str] | None = None) -> int:
             result = quota.clear_low_quota(**args)
         elif command == "mode":
             result = quota.set_member_mode(**args)
+        elif command == "pause":
+            result = quota.pause_member(**args)
+        elif command == "resume":
+            result = quota.resume_member(**args)
+        elif command == "toggle":
+            result = quota.toggle_member(**args)
         else:
             result = quota.clear_member_mode(**args)
     except (ValueError, OSError, UnicodeError, TypeError, RuntimeError) as exc:
         result = {"ok": False, "reason": str(exc)}
     print(json.dumps(result, ensure_ascii=False))
     return 0 if result["ok"] else 1
+
+
+def _build_member_parser() -> Parser:
+    parser = Parser(
+        prog="cowork member",
+        description="成员动态一键启停开关（运行态持久化至 state/quota_cooldowns.json）",
+    )
+    parser.add_argument("--json", action="store_true", dest="top_json", help="输出纯 JSON")
+    sub = parser.add_subparsers(dest="action", required=True, parser_class=Parser)
+
+    for act in ("off", "disable", "pause"):
+        p = sub.add_parser(act, help="动态停用指定成员")
+        p.add_argument("member", help="成员 ID、变体、别名或展示名")
+        p.add_argument("--reason", default="", help="停用原因备注")
+        p.add_argument("--force", action="store_true", help="强制停用（含当前活跃主会话 PM）")
+        p.add_argument("--json", action="store_true", help="输出纯 JSON")
+
+    for act in ("on", "enable", "resume"):
+        p = sub.add_parser(act, help="动态启用指定成员")
+        p.add_argument("member", help="成员 ID、变体、别名或展示名")
+        p.add_argument("--json", action="store_true", help="输出纯 JSON")
+
+    t_p = sub.add_parser("toggle", help="翻转指定成员的启用/停用状态")
+    t_p.add_argument("member", help="成员 ID、变体、别名或展示名")
+    t_p.add_argument("--reason", default="", help="切换为停用时的原因备注")
+    t_p.add_argument("--force", action="store_true", help="强制停用（含当前活跃主会话 PM）")
+    t_p.add_argument("--json", action="store_true", help="输出纯 JSON")
+
+    s_p = sub.add_parser("status", help="列出全部非隐藏成员的启用/停用状态与原因")
+    s_p.add_argument("--json", action="store_true", help="输出纯 JSON")
+
+    return parser
+
+
+_MEMBER_PARSER = _build_member_parser()
+
+
+def _format_member_switch_line(result: dict[str, Any]) -> str:
+    name_label = f"{result.get('name') or result['member']} ({result['member']})"
+    changed = result.get("changed", True)
+    if result.get("paused"):
+        reason = str(result.get("reason") or "").strip()
+        reason_part = f" — 原因：{reason}" if reason else ""
+        unchanged_part = "" if changed else "（已在停用态）"
+        return f"⏸ 已停用 {name_label}{reason_part}{unchanged_part}"
+    unchanged_part = "" if changed else "（已在启用态）"
+    return f"🟢 已启用 {name_label}{unchanged_part}"
+
+
+def member_main(argv: list[str] | None = None) -> int:
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    wants_json = "--json" in args_list
+    action: str | None = None
+    try:
+        parsed = vars(_MEMBER_PARSER.parse_args(args_list))
+        wants_json = bool(parsed.pop("json", False) or parsed.pop("top_json", False))
+        action = parsed.pop("action")
+        if action in ("off", "disable", "pause"):
+            result = quota.pause_member(
+                parsed["member"],
+                parsed.get("reason", ""),
+                force=bool(parsed.get("force", False)),
+            )
+        elif action in ("on", "enable", "resume"):
+            result = quota.resume_member(parsed["member"])
+        elif action == "toggle":
+            result = quota.toggle_member(
+                parsed["member"],
+                parsed.get("reason", ""),
+                force=bool(parsed.get("force", False)),
+            )
+        else:
+            switches = quota.list_member_switches()
+            paused_cnt = sum(1 for item in switches if item["paused"])
+            result = {
+                "ok": True,
+                "members": switches,
+                "paused_count": paused_cnt,
+                "enabled_count": len(switches) - paused_cnt,
+            }
+    except (ValueError, OSError, UnicodeError, TypeError, RuntimeError) as exc:
+        result = {"ok": False, "reason": str(exc)}
+
+    if wants_json:
+        print(json.dumps(result, ensure_ascii=False))
+        return 0 if result.get("ok") else 1
+    if not result.get("ok"):
+        print(f"❌ {result.get('reason', '成员开关操作失败')}")
+        return 1
+    if action == "status":
+        for item in result["members"]:
+            icon = "⏸" if item["paused"] else "🟢"
+            pm_tag = " [PM]" if item.get("is_pm") else ""
+            state_label = "已停用" if item["paused"] else "已启用"
+            reason_suffix = f"（原因：{item['reason']}）" if item["paused"] and item.get("reason") else ""
+            print(f"{icon} {item['name']} ({item['member']} / {item.get('family') or '-'}){pm_tag} — {state_label}{reason_suffix}")
+        return 0
+    print(_format_member_switch_line(result))
+    return 0
 
 
 def gate_main(argv: list[str] | None = None) -> int:
@@ -1567,6 +1682,30 @@ def resume_task(task_id: str, *, member: str | None = None, dry_run: bool = Fals
         if not rows:
             raise ValueError(f"任务 {normalized} 未找到成员 {member} 的会话")
     record = rows[0]
+    target_member = None
+    for candidate in (record.get("worker_member"), record.get("member"), record.get("worker")):
+        if isinstance(candidate, str) and candidate.strip():
+            try:
+                target_member = resolve_member_id(candidate, team)
+                break
+            except ValueError:
+                pass
+    if target_member is None:
+        protocol_fallback = {
+            "codex": "codex", "deepseek": "deepseek", "claude": "claude",
+            "pi": "gemini_pi", "agy": "agy_worker", "quick": "aws_quick",
+            "grok": "grok", "doubao": "doubao", "codebuddy": "codebuddy",
+        }.get(record.get("protocol"))
+        if protocol_fallback:
+            try:
+                target_member = resolve_member_id(protocol_fallback, team)
+            except ValueError:
+                pass
+    if target_member:
+        paused, reason = quota.is_member_paused(target_member, team)
+        if paused:
+            suffix = f"（原因：{reason}）" if reason else ""
+            raise ValueError(f"任务 {normalized} 对应的成员 {target_member} 已暂停使用，拒绝续接{suffix}")
     protocol = record.get("protocol")
     if protocol not in (
         "codex", "deepseek", "claude", "pi", "agy", "quick", "grok",
@@ -1695,8 +1834,10 @@ def guide_payload() -> dict[str, Any]:
     quota_snap = quota.list_cooldowns(prune=False)
     active_cooldowns = quota_snap.get("active") if isinstance(quota_snap.get("active"), dict) else {}
     dynamic_low = quota_snap.get("low_quota") if isinstance(quota_snap.get("low_quota"), dict) else {}
+    dynamic_paused = quota_snap.get("paused_members") if isinstance(quota_snap.get("paused_members"), dict) else {}
+    paused_map = quota.effective_paused_members(team, dynamic_paused=dynamic_paused)
     availability = quota.member_availability(
-        team, cooldowns=active_cooldowns, dynamic_low=dynamic_low,
+        team, cooldowns=active_cooldowns, dynamic_low=dynamic_low, dynamic_paused=dynamic_paused,
     )
     members = {
         ident: {
@@ -1704,8 +1845,8 @@ def guide_payload() -> dict[str, Any]:
             "family": cfg.get("family"),
             "channel": cfg.get("channel"),
             "aliases": list(cfg.get("aliases", ())),
-            "paused": bool(cfg.get("paused", False)),
-            "paused_reason": cfg.get("paused_reason"),
+            "paused": ident in paused_map,
+            "paused_reason": (paused_map[ident]["reason"] or None) if ident in paused_map else None,
             "quota_status": cfg.get("quota_status"),
             "quota_note": cfg.get("quota_note"),
             "cooldown": active_cooldowns.get(ident),
@@ -1801,7 +1942,7 @@ _COWORK_EPILOG = """常用协作入口（Agent 进仓先跑 --help，子命令�
   1. 环境体检 : status --json | doctor | check --json
   2. 派单门禁 : gate check-role --author <A> --reviewer <B> [--pm <PM>]
                gate check-dispatch ... | gate check-review ... | gate check-delivery ...
-  3. 额度管理  : quota status|set|clear
+  3. 额度管理  : quota status|set|clear|low|clear-low|pause|resume|toggle
   4. 省额度打包: pack-context --goal "..." --files a.py:1-80 --out /tmp/brief.md
   5. 提交预检 : git-preflight --json
   6. Agent 指南: guide [--json]  # 规则、分工、团队可用性与项目索引统一输出
@@ -1814,7 +1955,8 @@ _COWORK_EPILOG = """常用协作入口（Agent 进仓先跑 --help，子命令�
  13. 任务记录 : pm export-thread --task-id <id> [--out <path>] [--json]
  14. 清理预览 : cleanup --dry-run [--json]
  15. 实时控制台 : ui [--open] [--json]
- 16. 顶部胶囊 : pill {start,stop,status,restart,build,autostart} [--json] [--force] [--foreground] [--server-url URL] [--expanded] [--select-member ID] [--offset PX] [--edge top|left|right] [--enable|--disable|--status]"""
+ 16. 顶部胶囊 : pill {start,stop,status,restart,build,autostart} [--json] [--force] [--foreground] [--server-url URL] [--expanded] [--select-member ID] [--offset PX] [--edge top|left|right] [--enable|--disable|--status]
+ 17. 成员开关 : member {on,off,toggle,status} [<member>] [--reason "..."] [--force] [--json]"""
 
 
 def _build_pill_parser() -> Parser:
@@ -2023,7 +2165,8 @@ def main(argv: list[str] | None = None) -> int:
                            help="running 尝试超过该小时数视为僵尸（默认 2）")
             p.add_argument("--dry-run", action="store_true", help="只统计将回收的项目，不改动状态")
     sub.add_parser("gate", add_help=False, help="跨家族角色、派单、审稿与交付证据硬门禁（子命令见 gate --help）")
-    sub.add_parser("quota", add_help=False, help="成员额度冷却窗口管理（status/set/clear）")
+    sub.add_parser("quota", add_help=False, help="成员额度冷却窗口与动态开关管理（status/set/clear/pause/resume/toggle）")
+    sub.add_parser("member", add_help=False, help="成员动态一键启停开关（on/off/toggle/status）")
     sub.add_parser("sessions", add_help=False, help="活动主会话与 worker 会话绑定管理（claim/status）")
     sub.add_parser("pill", add_help=False, help="macOS 原生顶部悬浮胶囊生命周期管理（start/stop/status/restart/build）")
     monitor_p = sub.add_parser("monitor", help="查看活跃与最近派单实时监控（真实 token、缓存率与接管命令）")
@@ -2052,6 +2195,8 @@ def main(argv: list[str] | None = None) -> int:
         return gate_main(rest)
     if args.command == "quota":
         return quota_main(rest)
+    if args.command == "member":
+        return member_main(rest)
     if args.command == "sessions":
         return sessions_main(rest)
     if args.command == "pill":

@@ -98,7 +98,7 @@ class DispatchTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'task_profile'):
                 build(task_profile='design', effort='low')
             self.assertIn('low', build(task_profile='organize', same_hypothesis_failures=1))
-            self.assertIn('medium', build(task_profile='organize', same_hypothesis_failures=1,
+            self.assertIn('gpt-5', build(task_profile='organize', same_hypothesis_failures=1,
                                         reasoning_insufficient=True))
             self.assertIn('high', build(task_profile='decision', reasoning_insufficient=True, same_hypothesis_failures=1))
             self.assertIn('high', build(task_profile='copy', difficulty='medium', risk='xhigh'))
@@ -150,7 +150,7 @@ class DispatchTests(unittest.TestCase):
             team, specs, cmd, meta = dispatch.validate_cli_dispatch(
                 member, 'task', main_cli='codex', main_session_id='worker-test', task_kind='research',
                 task_profile='design', long_context=True, reasoning_insufficient=True, same_hypothesis_failures=1)
-            self.assertIn('gpt-5-vision[1M]', cmd)
+            self.assertIn('gpt-5-pro[1M]', cmd)
             self.assertIn('high', cmd)
             resumed, info = dispatch.build_cli_command(member, 'task', '/fake', team=team, _specs=specs,
                 task_kind='research', session=dict(protocol='claude', resume_session_id='abc'))
@@ -228,7 +228,7 @@ class DispatchTests(unittest.TestCase):
         standard = dict(script='low', research='medium', writing='medium', doc_review='medium',
                         code='medium', planning='medium', second_opinion='medium')
         expected_matrix = dict(claude=standard, codex_ro=standard, codex_rw=standard,
-                               deepseek={k: 'low' for k in standard})
+                               deepseek={k: 'high' if k == 'planning' else 'low' for k in standard})
         for member, routes in expected_matrix.items():
             for kind, level in routes.items():
                 with self.subTest(member=member, kind=kind):
@@ -311,7 +311,7 @@ class DispatchTests(unittest.TestCase):
         )
         self.assertEqual(
             command[-10:],
-            ['--model', 'gpt-5-mini', '--effort', 'low', '--add-dir', '/tmp', '--allowedTools', 'Read', '--', 'prompt'],
+            ['--model', 'gpt-5', '--effort', 'low', '--add-dir', '/tmp', '--allowedTools', 'Read', '--', 'prompt'],
         )
 
     def test_dispatch_reuses_loaded_config_specs_and_command(self):
@@ -722,8 +722,11 @@ class McpControlTests(unittest.TestCase):
                 bad_cwd = asyncio.run(m.start_cli_job('claude', 'hello', cwd=str(Path(tmp) / 'missing'), reviewer='deepseek', task_kind='code', task_profile="development"))
                 bad_legacy_prompt = asyncio.run(m.start_cli_job('codex_ro', '', task_kind='doc_review', task_profile='doc_review'))
                 bad_legacy_cwd = asyncio.run(m.start_cli_job('codex_ro', 'hello', cwd=str(Path(tmp) / 'missing'), task_kind='doc_review', task_profile='doc_review'))
-                bad_kind = reviews.start_job('invalid', timeout_sec=10)
-                bad_timeout = reviews.start_job('cli', member='claude', prompt='hi', reviewer='deepseek', task_kind='code', task_profile="development", timeout_sec=0)
+                bad_kind = reviews.start_job('invalid')
+                allow_timeout_team = dispatch.load_team()
+                allow_timeout_team['policies']['forbid_caller_timeout_sec'] = False
+                with patch.object(dispatch, 'load_team', return_value=allow_timeout_team):
+                    bad_timeout = reviews.start_job('cli', member='claude', prompt='hi', reviewer='deepseek', task_kind='code', task_profile="development", timeout_sec=0)
             self.assertIn('reviewer', bad_cli['error'])
             self.assertIn('task_kind', bad_deepseek['error'])
             self.assertIn('工作目录', bad_cwd['error'])
@@ -736,7 +739,7 @@ class McpControlTests(unittest.TestCase):
                 self.assertEqual(db.execute('SELECT count(*) FROM reviews').fetchone()[0], 0)
 
             with patch.object(reviews.subprocess, 'Popen', side_effect=OSError('spawn boom')):
-                spawn_err = asyncio.run(m.start_cli_job('claude', 'hello', reviewer='deepseek', task_kind='code', task_profile="development", timeout_sec=60))
+                spawn_err = asyncio.run(m.start_cli_job('claude', 'hello', reviewer='deepseek', task_kind='code', task_profile="development"))
             self.assertIn('启动后台任务进程失败', spawn_err['error'])
             with reviews.database() as db:
                 self.assertEqual(db.execute('SELECT count(*) FROM reviews').fetchone()[0], 0)
@@ -751,10 +754,10 @@ class McpControlTests(unittest.TestCase):
             with patch.object(reviews.subprocess, 'Popen', side_effect=fake_popen), \
                  patch.object(reviews, '_ps', side_effect=[start, 'S ' + start, start]):
                 cli_started = asyncio.run(m.start_cli_job(
-                    'claude', 'implement slice', reviewer='deepseek', task_kind='code', task_profile="development", timeout_sec=120,
+                    'claude', 'implement slice', reviewer='deepseek', task_kind='code', task_profile="development",
                 ))
                 deepseek_started = asyncio.run(m.start_deepseek_job(
-                    'review diff', author='claude', task_kind='code', task_profile="core_review", timeout_sec=180,
+                    'review diff', author='claude', task_kind='code', task_profile="core_review",
                 ))
             self.assertIn('job_id', cli_started)
             self.assertIn('job_id', deepseek_started)
@@ -833,7 +836,7 @@ class McpControlTests(unittest.TestCase):
                 try:
                     os.chdir(root)
                     ok_job = asyncio.run(m.start_cli_job(
-                        'agy_rw', 'PING', cwd='.', timeout_sec=30,
+                        'agy_rw', 'PING', cwd='.',
                         reviewer='deepseek', task_kind='code', task_profile="development",
                         terminal=False,
                     ))
@@ -846,7 +849,7 @@ class McpControlTests(unittest.TestCase):
                 self.assertEqual(Path(ok_res['output_file']).read_text(encoding='utf-8'), 'REAL_DETACHED_OK:PING')
 
                 fail_job = asyncio.run(m.start_cli_job(
-                    'agy_rw', 'FAIL_NOW', cwd=str(root), timeout_sec=30,
+                    'agy_rw', 'FAIL_NOW', cwd=str(root),
                     reviewer='deepseek', task_kind='code', task_profile="development",
                     terminal=False,
                 ))
@@ -855,11 +858,15 @@ class McpControlTests(unittest.TestCase):
                 self.assertEqual(fail_res['status'], 'failed')
                 self.assertIn('exit=2', fail_res['result'])
 
-                timeout_job = asyncio.run(m.start_cli_job(
-                    'agy_rw', 'SLEEP_NOW', cwd=str(root), timeout_sec=1,
-                    reviewer='deepseek', task_kind='code', task_profile="development",
-                    terminal=False,
-                ))
+                timeout_team = dispatch.load_team()
+                timeout_team['policies']['forbid_caller_timeout_sec'] = False
+                (root / 'config' / 'team.json').write_text(json.dumps(timeout_team), encoding='utf-8')
+                with patch.object(dispatch, 'load_team', return_value=timeout_team):
+                    timeout_job = asyncio.run(m.start_cli_job(
+                        'agy_rw', 'SLEEP_NOW', cwd=str(root), timeout_sec=1,
+                        reviewer='deepseek', task_kind='code', task_profile="development",
+                        terminal=False,
+                    ))
                 self.assertIn('job_id', timeout_job)
                 timeout_res = asyncio.run(m.read_job(timeout_job['job_id'], wait_sec=10))
                 self.assertEqual(timeout_res['status'], 'failed')

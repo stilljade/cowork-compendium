@@ -23,8 +23,8 @@ class ChatGPTWebConfigTests(unittest.TestCase):
     def test_team_json_chatgpt_web_defaults(self) -> None:
         team = config.load_team()
         route = config.resolve_web_config("chatgpt_web", task_kind="image", team=team)
-        self.assertEqual(route["model"], "gpt-5")
-        self.assertEqual(route["ui_model_label"], "GPT-5")
+        self.assertEqual(route["model"], "gpt-5-pro")
+        self.assertEqual(route["ui_model_label"], "GPT-5 Pro")
         self.assertEqual(route["effort"], "medium")
         self.assertEqual(route["ui_effort_label"], "Medium")
         self.assertEqual(route["ui_effort_tick"], 1)
@@ -37,9 +37,9 @@ class ChatGPTWebConfigTests(unittest.TestCase):
             "chatgpt_web", task_profile="image_complex", team=team,
         )
         self.assertEqual(complex_route["model"], "gpt-5-pro")
-        self.assertEqual(complex_route["effort"], "medium")
-        self.assertEqual(complex_route["ui_effort_tick"], 1)
-        self.assertEqual(complex_route["ui_effort_label"], "Medium")
+        self.assertEqual(complex_route["effort"], "high")
+        self.assertEqual(complex_route["ui_effort_tick"], 2)
+        self.assertEqual(complex_route["ui_effort_label"], "High")
 
         draft_route = config.resolve_web_config(
             "chatgpt_web", task_profile="image_draft", team=team,

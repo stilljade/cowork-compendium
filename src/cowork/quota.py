@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Iterator, Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .config import STATE_DIR, load_team, resolve_member_id
+from .config import STATE_DIR, load_team, resolve_active_pm, resolve_member_id, resolve_quota_source
 
 _DEFAULT_COOLDOWN_FILE = STATE_DIR / "quota_cooldowns.json"
 COOLDOWN_FILE = _DEFAULT_COOLDOWN_FILE
@@ -114,6 +114,38 @@ _GPT_HIGH_QUALITY_PRESET: dict[str, Any] = {
             "doc_review": ("gpt-5-pro", "medium"),
         },
     ),
+}
+
+REVIEW_AND_CRITICAL_PROFILES = frozenset({
+    "code_review", "doc_review", "core_review", "architecture", "decision", "breakthrough",
+})
+LOW_QUOTA_AUTO_ECONOMY_THRESHOLD = 0.25
+AUTO_ECONOMY_LONG_WINDOW_GRACE_HOURS = 18.0
+AUTO_ECONOMY_SHORT_WINDOW_GRACE_HOURS = 1.0
+AUTO_ECONOMY_CRITICAL_FLOOR = 0.05
+
+
+def _writer_profiles(names: str, model: str, effort: str) -> dict[str, Any]:
+    return {name: {"model": model, "effort": effort} for name in names.split()
+            if name not in REVIEW_AND_CRITICAL_PROFILES}
+
+
+_GPT_ECONOMY = _writer_profiles("cross_module technical_plan debug", "gpt-5", "medium")
+_ECONOMY_PROFILES = {
+    "codex": _GPT_ECONOMY,
+    "claude": _GPT_ECONOMY,
+    "agy_worker": _writer_profiles("cross_module technical_plan visual_acceptance", "gemini-2.5-pro-medium", "medium"),
+    "deepseek": _writer_profiles("cross_module technical_plan debug visual_acceptance", "deepseek-reasoner", "low"),
+    "aws_quick": _writer_profiles("cross_module technical_plan debug visual_acceptance", "quick-balanced", "medium"),
+    "gemini_pi": _writer_profiles("research simple_fix", "gemini-pro", "low"),
+    "doubao": {
+        **_writer_profiles("document reconstruction design", "doubao-1.5-pro", "medium"),
+        **_writer_profiles("development research", "deepseek-v3", "medium"),
+    },
+    "chatgpt_web": {
+        **_writer_profiles("image_default", "gpt-5", "medium"),
+        **_writer_profiles("image_complex", "gpt-5-pro", "medium"),
+    },
 }
 
 MEMBER_MODE_PRESETS: dict[str, dict[str, dict[str, Any]]] = {
@@ -400,6 +432,14 @@ MEMBER_MODE_PRESETS: dict[str, dict[str, dict[str, Any]]] = {
     },
 }
 
+for _member, _modes in MEMBER_MODE_PRESETS.items():
+    _economy = _modes["cost_effective"]
+    if _member in _ECONOMY_PROFILES:
+        _economy["task_profiles"] = _ECONOMY_PROFILES[_member]
+    if _member == "chatgpt_web":
+        _economy.update(default_model="gpt-5", model_by_task_kind=dict.fromkeys(("image", "video"), "gpt-5"))
+    _modes["economy"] = _economy
+
 AGY_MODE_PRESETS: dict[str, dict[str, Any]] = MEMBER_MODE_PRESETS["agy_worker"]
 
 QUALITY_MODES: tuple[str, ...] = ("cost_effective", "high_quality")
@@ -488,12 +528,14 @@ def parse_reset_at(value: str, *, now: datetime | None = None) -> datetime:
     return result
 
 
-def _load_full_state(target: Path) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+def _load_full_state(
+    target: Path,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
     target = _path(target)
     try:
         fd = os.open(target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except FileNotFoundError:
-        return {}, {}, {}
+        return {}, {}, {}, {}
     try:
         with os.fdopen(fd, "r", encoding="utf-8") as stream:
             data = json.load(stream)
@@ -506,17 +548,19 @@ def _load_full_state(target: Path) -> tuple[dict[str, Any], dict[str, Any], dict
         or not isinstance(data.get("cooldowns", {}), dict)
         or not isinstance(data.get("low_quota", {}), dict)
         or not isinstance(data.get("member_modes", {}), dict)
+        or not isinstance(data.get("paused_members", {}), dict)
     ):
         raise ValueError(f"额度文件格式无效: {target}")
     return (
         data.get("cooldowns", {}),
         data.get("low_quota", {}),
         data.get("member_modes", {}),
+        data.get("paused_members", {}),
     )
 
 
 def _load_state(target: Path) -> tuple[dict[str, Any], dict[str, Any]]:
-    cooldowns, low_quota, _ = _load_full_state(target)
+    cooldowns, low_quota, _, _ = _load_full_state(target)
     return cooldowns, low_quota
 
 
@@ -525,6 +569,7 @@ def _write_full_state(
     cooldowns: dict[str, Any],
     low_quota: dict[str, Any] | None = None,
     member_modes: dict[str, Any] | None = None,
+    paused_members: dict[str, Any] | None = None,
 ) -> None:
     target = _path(target)
     payload: dict[str, Any] = {"cooldowns": cooldowns}
@@ -532,6 +577,8 @@ def _write_full_state(
         payload["low_quota"] = low_quota
     if member_modes:
         payload["member_modes"] = member_modes
+    if paused_members:
+        payload["paused_members"] = paused_members
     dirfd = os.open(target.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
     try:
         try:
@@ -576,24 +623,32 @@ def _write_state(
     cooldowns: dict[str, Any],
     low_quota: dict[str, Any] | None = None,
     member_modes: Any = _KEEP,
+    paused_members: Any = _KEEP,
 ) -> None:
-    if member_modes is _KEEP:
+    existing_modes: dict[str, Any] = {}
+    existing_paused: dict[str, Any] = {}
+    if member_modes is _KEEP or paused_members is _KEEP:
         try:
-            _, _, existing_modes = _load_full_state(target)
+            _, _, existing_modes, existing_paused = _load_full_state(target)
         except (FileNotFoundError, ValueError):
-            existing_modes = {}
+            existing_modes, existing_paused = {}, {}
+    if member_modes is _KEEP:
         modes_to_write: dict[str, Any] | None = existing_modes or None
     else:
         modes_to_write = member_modes if isinstance(member_modes, dict) and member_modes else None
-    _write_full_state(target, cooldowns, low_quota, modes_to_write)
+    if paused_members is _KEEP:
+        paused_to_write: dict[str, Any] | None = existing_paused or None
+    else:
+        paused_to_write = paused_members if isinstance(paused_members, dict) and paused_members else None
+    _write_full_state(target, cooldowns, low_quota, modes_to_write, paused_to_write)
 
 
 def _write(target: Path, records: dict[str, Any]) -> None:
     try:
-        _, existing_low, existing_modes = _load_full_state(target)
+        _, existing_low, existing_modes, existing_paused = _load_full_state(target)
     except (FileNotFoundError, ValueError):
-        existing_low, existing_modes = {}, {}
-    _write_full_state(target, records, existing_low or None, existing_modes or None)
+        existing_low, existing_modes, existing_paused = {}, {}, {}
+    _write_full_state(target, records, existing_low or None, existing_modes or None, existing_paused or None)
 
 
 def _reset(record: Any, current: datetime) -> datetime | None:
@@ -609,7 +664,53 @@ def _reset(record: Any, current: datetime) -> datetime | None:
 
 
 def _canonical(member: str, team: dict[str, Any] | None) -> str:
-    return resolve_member_id(member, team)
+    if not isinstance(member, str) or not member.strip():
+        raise ValueError(f"unknown member or variant: {member!r}")
+    resolved_team = load_team() if team is None else team
+    raw = member.strip()
+    try:
+        return resolve_member_id(raw, resolved_team)
+    except ValueError:
+        pass
+    needle = raw.lower()
+    for ident, cfg in resolved_team["members"].items():
+        if not isinstance(cfg, dict):
+            continue
+        if ident.lower() == needle:
+            return ident
+        variants = (cfg.get("cli") or {}).get("variants") or {}
+        if any(isinstance(v, str) and v.lower() == needle for v in variants):
+            return ident
+        if any(isinstance(a, str) and a.lower() == needle for a in (cfg.get("aliases") or ())):
+            return ident
+        raw_name = cfg.get("name")
+        if isinstance(raw_name, str) and raw_name.strip().lower() == needle:
+            return ident
+    raise ValueError(f"unknown member or variant: {member}")
+
+
+def _filter_paused_members(records: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(records, Mapping):
+        return {}
+    active: dict[str, dict[str, Any]] = {}
+    for member, record in records.items():
+        if not isinstance(member, str) or not member.strip():
+            continue
+        if not isinstance(record, Mapping):
+            continue
+        paused_val = record.get("paused")
+        if not isinstance(paused_val, bool):
+            continue
+        raw_reason = record.get("reason")
+        reason = str(raw_reason).strip() if raw_reason is not None else ""
+        raw_updated = record.get("updated_at")
+        updated_at = raw_updated.strip() if isinstance(raw_updated, str) and raw_updated.strip() else None
+        active[member] = {
+            "paused": paused_val,
+            "reason": reason,
+            "updated_at": updated_at,
+        }
+    return active
 
 
 def _is_pm_member(canonical: str, team: dict[str, Any] | None) -> bool:
@@ -778,15 +879,16 @@ def set_cooldown(member: str, reset_at: str, reason: str = "", *, path: Path | N
         raise ValueError("重置时间已过；如需次日请显式传入日期")
     target = _path(path)
     with _locked(target):
-        records, low_records, mode_records = _load_full_state(target)
+        records, low_records, mode_records, paused_records = _load_full_state(target)
         records = {key: record for key, record in records.items()
                    if (r := _reset(record, current)) is not None and r > current}
         low_records, _ = _filter_low_quota(low_records, current)
         mode_records, _ = _filter_member_modes(mode_records, current)
+        paused_records = _filter_paused_members(paused_records)
         result = {"ok": True, "member": canonical, "reset_at": reset.isoformat(),
                   "reason": str(reason), "recorded_at": current.isoformat()}
         records[canonical] = {k: result[k] for k in ("reset_at", "reason", "recorded_at")}
-        _write_full_state(target, records, low_records, mode_records)
+        _write_full_state(target, records, low_records, mode_records, paused_records)
     return result
 
 
@@ -795,7 +897,7 @@ def clear_cooldown(member: str, *, path: Path | None = None, now: datetime | Non
     canonical = _canonical(member, team)
     target = _path(path)
     with _locked(target):
-        records, low_records, mode_records = _load_full_state(target)
+        records, low_records, mode_records, paused_records = _load_full_state(target)
         removed = records.pop(canonical, None) is not None
         if removed:
             current = _now(now)
@@ -803,7 +905,8 @@ def clear_cooldown(member: str, *, path: Path | None = None, now: datetime | Non
                        if (reset := _reset(record, current)) is not None and reset > current}
             low_records, _ = _filter_low_quota(low_records, current)
             mode_records, _ = _filter_member_modes(mode_records, current)
-            _write_full_state(target, records, low_records, mode_records)
+            paused_records = _filter_paused_members(paused_records)
+            _write_full_state(target, records, low_records, mode_records, paused_records)
     return {"ok": True, "member": canonical, "removed": removed}
 
 
@@ -824,15 +927,16 @@ def set_low_quota(member: str, reason: str = "", *, reset_at: str | datetime | N
         reset_iso = reset.isoformat()
     target = _path(path)
     with _locked(target):
-        cooldowns, low_records, mode_records = _load_full_state(target)
+        cooldowns, low_records, mode_records, paused_records = _load_full_state(target)
         cooldowns = {key: record for key, record in cooldowns.items()
                      if (r := _reset(record, current)) is not None and r > current}
         low_records, _ = _filter_low_quota(low_records, current)
         mode_records, _ = _filter_member_modes(mode_records, current)
+        paused_records = _filter_paused_members(paused_records)
         result = {"ok": True, "member": canonical, "reason": str(reason).strip(),
                   "reset_at": reset_iso, "recorded_at": current.isoformat()}
         low_records[canonical] = {k: result[k] for k in ("reason", "reset_at", "recorded_at")}
-        _write_full_state(target, cooldowns, low_records, mode_records)
+        _write_full_state(target, cooldowns, low_records, mode_records, paused_records)
     return result
 
 
@@ -841,7 +945,7 @@ def clear_low_quota(member: str, *, path: Path | None = None, now: datetime | No
     canonical = _canonical(member, team)
     target = _path(path)
     with _locked(target):
-        cooldowns, low_records, mode_records = _load_full_state(target)
+        cooldowns, low_records, mode_records, paused_records = _load_full_state(target)
         removed = low_records.pop(canonical, None) is not None
         if removed:
             current = _now(now)
@@ -849,7 +953,8 @@ def clear_low_quota(member: str, *, path: Path | None = None, now: datetime | No
                          if (reset := _reset(record, current)) is not None and reset > current}
             low_records, _ = _filter_low_quota(low_records, current)
             mode_records, _ = _filter_member_modes(mode_records, current)
-            _write_full_state(target, cooldowns, low_records, mode_records)
+            paused_records = _filter_paused_members(paused_records)
+            _write_full_state(target, cooldowns, low_records, mode_records, paused_records)
     return {"ok": True, "member": canonical, "removed": removed}
 
 
@@ -858,13 +963,15 @@ def list_low_quota(*, path: Path | None = None, now: datetime | None = None, pru
     target = _path(path)
     guard = _locked(target) if prune else _read_lock(target)
     with guard:
-        cooldowns, low_records, mode_records = _load_full_state(target)
+        cooldowns, low_records, mode_records, paused_records = _load_full_state(target)
         active, discarded = _filter_low_quota(low_records, current)
         if prune and discarded:
             cooldowns = {key: record for key, record in cooldowns.items()
                          if (r := _reset(record, current)) is not None and r > current}
             active_modes, _ = _filter_member_modes(mode_records, current)
-            _write_full_state(target, cooldowns, active, active_modes)
+            unisolated = _is_test_runner_unisolated(path)
+            paused_to_persist = paused_records if unisolated else _filter_paused_members(paused_records)
+            _write_full_state(target, cooldowns, active, active_modes, paused_to_persist)
     return {"ok": True, "path": str(target), "active": active,
             "expired_pruned": discarded if prune else []}
 
@@ -877,7 +984,7 @@ def _clear_all_high_quality_modes(
     current = _now(now)
     target = _path(path)
     with _locked(target):
-        cooldowns, low_records, raw_mode_records = _load_full_state(target)
+        cooldowns, low_records, raw_mode_records, paused_records = _load_full_state(target)
         active_modes, discarded_modes = _filter_member_modes(raw_mode_records, current)
         cleared_members: list[str] = []
         next_modes: dict[str, Any] = {}
@@ -898,7 +1005,8 @@ def _clear_all_high_quality_modes(
                 if (r := _reset(record, current)) is not None and r > current
             }
             low_records, _ = _filter_low_quota(low_records, current)
-            _write_full_state(target, cooldowns, low_records, next_modes)
+            paused_clean = _filter_paused_members(paused_records)
+            _write_full_state(target, cooldowns, low_records, next_modes, paused_clean)
     return {
         "ok": True,
         "member": "all",
@@ -998,13 +1106,14 @@ def set_member_mode(
             raise ValueError("重置时间已过；如需次日请显式传入日期")
     target = _path(path)
     with _locked(target):
-        cooldowns, low_records, mode_records = _load_full_state(target)
+        cooldowns, low_records, mode_records, paused_records = _load_full_state(target)
         cooldowns = {
             key: record for key, record in cooldowns.items()
             if (r := _reset(record, current)) is not None and r > current
         }
         low_records, _ = _filter_low_quota(low_records, current)
         mode_records, _ = _filter_member_modes(mode_records, current)
+        paused_records = _filter_paused_members(paused_records)
         result = {
             "ok": True,
             "member": canonical,
@@ -1025,7 +1134,7 @@ def set_member_mode(
             composed = _compose_member_mode_record(existing_q, new_slot)
         assert composed is not None
         mode_records[canonical] = composed
-        _write_full_state(target, cooldowns, low_records, mode_records)
+        _write_full_state(target, cooldowns, low_records, mode_records, paused_records)
     return result
 
 
@@ -1045,7 +1154,7 @@ def clear_member_mode(
     q_slot: dict[str, Any] | None = None
     pm_slot: dict[str, Any] | None = None
     with _locked(target):
-        cooldowns, low_records, mode_records = _load_full_state(target)
+        cooldowns, low_records, mode_records, paused_records = _load_full_state(target)
         existing = mode_records.get(canonical)
         q_slot, pm_slot = _extract_member_mode_slots(canonical, existing)
         if only_mode == "high_quality":
@@ -1078,7 +1187,8 @@ def clear_member_mode(
             }
             low_records, _ = _filter_low_quota(low_records, current)
             mode_records, _ = _filter_member_modes(mode_records, current)
-            _write_full_state(target, cooldowns, low_records, mode_records)
+            paused_records = _filter_paused_members(paused_records)
+            _write_full_state(target, cooldowns, low_records, mode_records, paused_records)
     if only_mode == "direct_author" or (only_mode is None and pm_slot is not None and q_slot is None):
         cleared_mode = "pm_only"
     elif only_mode == "high_quality" or canonical in MEMBER_MODE_PRESETS:
@@ -1100,7 +1210,7 @@ def list_member_modes(
     target = _path(path)
     guard = _locked(target) if prune else _read_lock(target)
     with guard:
-        cooldowns, low_records, mode_records = _load_full_state(target)
+        cooldowns, low_records, mode_records, paused_records = _load_full_state(target)
         active, discarded = _filter_member_modes(mode_records, current)
         if prune and discarded:
             cooldowns = {
@@ -1108,7 +1218,9 @@ def list_member_modes(
                 if (r := _reset(record, current)) is not None and r > current
             }
             active_low, _ = _filter_low_quota(low_records, current)
-            _write_full_state(target, cooldowns, active_low, active)
+            unisolated = _is_test_runner_unisolated(path)
+            paused_to_persist = paused_records if unisolated else _filter_paused_members(paused_records)
+            _write_full_state(target, cooldowns, active_low, active, paused_to_persist)
     return {
         "ok": True,
         "path": str(target),
@@ -1177,11 +1289,58 @@ def _resolve_preset_cli_profiles(
     return expanded
 
 
+def _read_cached_quota_windows(
+    quota_cache_path: Path | None = None, *, now: datetime | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    from . import provider_quota
+
+    try:
+        entries = provider_quota.get_cached_quotas(
+            path=quota_cache_path or provider_quota.cache_path(),
+            now_ts=now.timestamp() if now is not None else None,
+        )
+    except (OSError, TypeError, ValueError, OverflowError, KeyError):
+        return {}
+
+    def valid(window):
+        ratio = window.get("remaining_ratio") if isinstance(window, dict) else None
+        return isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and 0 <= ratio <= 1
+
+    selected = {}
+    for key, row in entries.items():
+        windows = row.get("windows")
+        candidates = [w for w in windows if valid(w)] if isinstance(windows, list) else []
+        if candidates:
+            selected[key] = candidates
+        elif valid(row):
+            selected[key] = [row]
+    return selected
+
+
+def _read_cached_remaining_ratios(quota_cache_path: Path | None = None, *, now=None) -> dict[str, float]:
+    return {key: min(float(window["remaining_ratio"]) for window in windows)
+            for key, windows in _read_cached_quota_windows(quota_cache_path, now=now).items()}
+
+
+def _within_reset_grace(window: dict[str, Any], current: datetime) -> bool:
+    if window["remaining_ratio"] < AUTO_ECONOMY_CRITICAL_FLOOR:
+        return False
+    reset = _reset(window, current)
+    if reset is None:
+        return False
+    label = " ".join(str(window.get(k) or "") for k in ("window_label", "label", "id")).lower()
+    long_window = any(token in label for token in ("周", "月", "week", "month", "plan"))
+    hours = AUTO_ECONOMY_LONG_WINDOW_GRACE_HOURS if long_window else AUTO_ECONOMY_SHORT_WINDOW_GRACE_HOURS
+    return 0 < (reset - current).total_seconds() <= hours * 3600
+
+
 def apply_member_modes(
     team: dict[str, Any],
     *,
     path: Path | None = None,
     now: datetime | None = None,
+    quota_cache_path: Path | None = None,
+    auto_economy_threshold: float = LOW_QUOTA_AUTO_ECONOMY_THRESHOLD,
 ) -> dict[str, Any]:
     if not isinstance(team, dict):
         return team
@@ -1191,14 +1350,38 @@ def apply_member_modes(
     if _is_test_runner_unisolated(path):
         return team
     active_modes = list_member_modes(path=path, now=now, prune=False)["active"]
-    pending = [
-        member_id
-        for member_id, record in active_modes.items()
-        if _extract_member_mode_slots(member_id, record)[0] is not None
-        and member_id in MEMBER_MODE_PRESETS
-        and isinstance(members.get(member_id), dict)
-        and members[member_id].get("_active_member_mode") != "high_quality"
-    ]
+    active_low_quota = list_low_quota(path=path, now=now, prune=False)["active"]
+    isolated = path is not None or os.environ.get("COWORK_QUOTA_FILE") or COOLDOWN_FILE != _DEFAULT_COOLDOWN_FILE
+    current = _now(now)
+    if current.tzinfo is None:
+        current = current.astimezone()
+    windows_by_source = {}
+    if not isolated or quota_cache_path is not None or os.environ.get("COWORK_PROVIDER_QUOTA_CACHE"):
+        windows_by_source = _read_cached_quota_windows(quota_cache_path, now=current)
+    pending = {}
+    for member_id, modes in MEMBER_MODE_PRESETS.items():
+        entry = members.get(member_id)
+        if not isinstance(entry, dict) or entry.get("_active_member_mode") == "high_quality":
+            continue
+        if _extract_member_mode_slots(member_id, active_modes.get(member_id))[0] is not None:
+            pending[member_id] = None
+        elif modes.get("economy"):
+            sources = (member_id, resolve_quota_source(member_id, team))
+            if member_id == "agy_worker":
+                sources += ("antigravity",)
+            if any(key in active_low_quota for key in sources):
+                pending[member_id] = "low_quota"
+                continue
+            low_ratios = (
+                float(window["remaining_ratio"])
+                for key in sources if key is not None
+                for window in windows_by_source.get(key, ())
+                if window["remaining_ratio"] < auto_economy_threshold
+                and not _within_reset_grace(window, current)
+            )
+            ratio = min(low_ratios, default=None)
+            if ratio is not None:
+                pending[member_id] = f"remaining_ratio={ratio}<{auto_economy_threshold}"
     if not pending:
         return team
 
@@ -1208,12 +1391,16 @@ def apply_member_modes(
         if isinstance(copied.get("task_profile_labels"), dict)
         else {}
     )
-    for member_id in pending:
-        preset = MEMBER_MODE_PRESETS[member_id].get("high_quality")
+    for member_id, reason in pending.items():
+        preset = MEMBER_MODE_PRESETS[member_id]["economy" if reason else "high_quality"]
         if not isinstance(preset, dict):
             continue
         member_entry = copied["members"][member_id]
-        member_entry["_active_member_mode"] = "high_quality"
+        member_entry["_active_member_mode"] = "auto_economy" if reason else "high_quality"
+        if reason:
+            member_entry["_auto_economy_reason"] = reason
+        else:
+            member_entry.pop("_auto_economy_reason", None)
 
         cli_cfg = member_entry.get("cli")
         if isinstance(cli_cfg, dict):
@@ -1299,7 +1486,7 @@ def list_cooldowns(*, path: Path | None = None, now: datetime | None = None, pru
     unisolated_test = _is_test_runner_unisolated(path)
     guard = _locked(target) if prune else _read_lock(target)
     with guard:
-        records, low_records, mode_records = _load_full_state(target)
+        records, low_records, mode_records, paused_records = _load_full_state(target)
         active: dict[str, Any] = {}
         discarded: list[str] = []
         for member, record in records.items():
@@ -1310,14 +1497,263 @@ def list_cooldowns(*, path: Path | None = None, now: datetime | None = None, pru
                 active[member] = record
         active_low, discarded_low = _filter_low_quota(low_records, current)
         active_modes, discarded_modes = _filter_member_modes(mode_records, current)
-        if prune and (discarded or discarded_low or (discarded_modes and not unisolated_test)):
+        active_paused = _filter_paused_members(paused_records)
+        dirty_paused = len(active_paused) != len(paused_records)
+        if prune and (
+            discarded
+            or discarded_low
+            or ((discarded_modes or dirty_paused) and not unisolated_test)
+        ):
             modes_to_persist = mode_records if unisolated_test else active_modes
-            _write_full_state(target, active, active_low, modes_to_persist)
+            paused_to_persist = paused_records if unisolated_test else active_paused
+            _write_full_state(target, active, active_low, modes_to_persist, paused_to_persist)
     return {"ok": True, "path": str(target), "active": active,
             "low_quota": active_low,
             "member_modes": {} if unisolated_test else active_modes,
+            "paused_members": {} if unisolated_test else active_paused,
             "expired_pruned": discarded if prune else [],
             "low_quota_expired_pruned": discarded_low if prune else []}
+
+
+def effective_paused_members(
+    team: dict[str, Any] | None = None,
+    *,
+    path: Path | None = None,
+    dynamic_paused: dict[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    resolved_team = load_team() if team is None else team
+    if dynamic_paused is None:
+        if _is_test_runner_unisolated(path):
+            dyn_map: dict[str, dict[str, Any]] = {}
+        else:
+            snap = list_cooldowns(path=path, prune=False)
+            raw_dyn = snap.get("paused_members")
+            dyn_map = _filter_paused_members(raw_dyn) if isinstance(raw_dyn, Mapping) else {}
+    else:
+        dyn_map = _filter_paused_members(dynamic_paused)
+
+    merged: dict[str, dict[str, Any]] = {}
+    for ident, cfg in resolved_team["members"].items():
+        if not isinstance(cfg, dict):
+            continue
+        if cfg.get("hidden") is True:
+            merged[ident] = {
+                "paused": True,
+                "reason": str(cfg.get("paused_reason") or "").strip(),
+                "source": "config",
+                "updated_at": None,
+            }
+            continue
+        if ident in dyn_map:
+            rec = dyn_map[ident]
+            if rec["paused"] is True:
+                merged[ident] = {
+                    "paused": True,
+                    "reason": str(rec.get("reason") or "").strip(),
+                    "source": "dynamic",
+                    "updated_at": rec.get("updated_at"),
+                }
+            continue
+        if cfg.get("paused") is True:
+            merged[ident] = {
+                "paused": True,
+                "reason": str(cfg.get("paused_reason") or "").strip(),
+                "source": "config",
+                "updated_at": None,
+            }
+    return merged
+
+
+def is_member_paused(
+    member: str,
+    team: dict[str, Any] | None = None,
+    *,
+    path: Path | None = None,
+    dynamic_paused: dict[str, Any] | None = None,
+) -> tuple[bool, str]:
+    resolved_team = load_team() if team is None else team
+    canonical = _canonical(member, resolved_team)
+    paused_map = effective_paused_members(
+        resolved_team, path=path, dynamic_paused=dynamic_paused,
+    )
+    info = paused_map.get(canonical)
+    if info is not None:
+        return True, str(info.get("reason") or "")
+    return False, ""
+
+
+def _apply_member_pause(
+    member: str,
+    paused: bool | None,
+    reason: str = "",
+    *,
+    force: bool = False,
+    path: Path | None = None,
+    now: datetime | None = None,
+    team: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if paused is not None and not isinstance(paused, bool):
+        raise ValueError("paused 必须是布尔值")
+    if not isinstance(force, bool):
+        raise ValueError("force 必须是布尔值")
+    current = _now(now)
+    resolved_team = load_team() if team is None else team
+    canonical = _canonical(member, resolved_team)
+    member_cfg = resolved_team["members"][canonical]
+    member_name = member_cfg.get("name") or canonical
+    is_hidden = member_cfg.get("hidden") is True
+
+    if paused is False and is_hidden:
+        raise ValueError(
+            f"成员 {canonical} 已由 init 隐藏（本机未安装对应 CLI），请先安装后运行 manage.py init"
+        )
+    active_pm = resolve_active_pm(resolved_team, required=False) if not force else None
+    if paused is True and not force and active_pm is not None and active_pm == canonical:
+        raise ValueError(f"不能停用当前活跃主会话 PM（{canonical}）；确需停用请加 --force")
+
+    target = _path(path)
+    with _locked(target):
+        cooldowns, low_records, mode_records, raw_paused = _load_full_state(target)
+        paused_records = _filter_paused_members(raw_paused)
+        prev_map = effective_paused_members(resolved_team, dynamic_paused=paused_records)
+        previous_paused = canonical in prev_map
+        target_paused = (not previous_paused) if paused is None else paused
+
+        if target_paused is False and is_hidden:
+            raise ValueError(
+                f"成员 {canonical} 已由 init 隐藏（本机未安装对应 CLI），请先安装后运行 manage.py init"
+            )
+        if target_paused is True and not force and active_pm is not None and active_pm == canonical:
+            raise ValueError(f"不能停用当前活跃主会话 PM（{canonical}）；确需停用请加 --force")
+
+        cooldowns = {
+            key: record for key, record in cooldowns.items()
+            if (r := _reset(record, current)) is not None and r > current
+        }
+        low_records, _ = _filter_low_quota(low_records, current)
+        mode_records, _ = _filter_member_modes(mode_records, current)
+
+        static_paused = bool(member_cfg.get("paused") is True)
+        clean_reason = str(reason).strip() if target_paused else ""
+        if target_paused == static_paused:
+            paused_records.pop(canonical, None)
+            source = "config"
+            effective_reason = str(member_cfg.get("paused_reason") or "").strip() if target_paused else ""
+        else:
+            paused_records[canonical] = {
+                "paused": target_paused,
+                "reason": clean_reason,
+                "updated_at": current.isoformat(),
+            }
+            source = "dynamic"
+            effective_reason = clean_reason
+
+        _write_full_state(target, cooldowns, low_records, mode_records, paused_records)
+
+    return {
+        "ok": True,
+        "member": canonical,
+        "name": member_name,
+        "paused": target_paused,
+        "previous_paused": previous_paused,
+        "changed": target_paused != previous_paused,
+        "reason": effective_reason,
+        "source": source,
+        "path": str(target),
+    }
+
+
+def set_member_paused(
+    member: str,
+    paused: bool,
+    reason: str = "",
+    *,
+    force: bool = False,
+    path: Path | None = None,
+    now: datetime | None = None,
+    team: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if not isinstance(paused, bool):
+        raise ValueError("paused 必须是布尔值")
+    return _apply_member_pause(
+        member,
+        paused,
+        reason,
+        force=force,
+        path=path,
+        now=now,
+        team=team,
+    )
+
+
+def pause_member(
+    member: str,
+    reason: str = "",
+    *,
+    force: bool = False,
+    path: Path | None = None,
+    now: datetime | None = None,
+    team: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return set_member_paused(
+        member, True, reason, force=force, path=path, now=now, team=team,
+    )
+
+
+def resume_member(
+    member: str,
+    *,
+    path: Path | None = None,
+    now: datetime | None = None,
+    team: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return set_member_paused(
+        member, False, "", path=path, now=now, team=team,
+    )
+
+
+def toggle_member(
+    member: str,
+    reason: str = "",
+    *,
+    force: bool = False,
+    path: Path | None = None,
+    now: datetime | None = None,
+    team: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return _apply_member_pause(
+        member, None, reason, force=force, path=path, now=now, team=team,
+    )
+
+
+def list_member_switches(
+    *,
+    path: Path | None = None,
+    team: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    resolved_team = load_team() if team is None else team
+    paused_map = effective_paused_members(resolved_team, path=path)
+    active_pm = resolve_active_pm(resolved_team, required=False)
+    items: list[dict[str, Any]] = []
+    for ident, cfg in resolved_team["members"].items():
+        if not isinstance(cfg, dict) or cfg.get("hidden") is True:
+            continue
+        p_info = paused_map.get(ident)
+        is_paused = p_info is not None
+        items.append({
+            "member": ident,
+            "id": ident,
+            "name": cfg.get("name") or ident,
+            "family": cfg.get("family"),
+            "tier": cfg.get("tier"),
+            "paused": is_paused,
+            "enabled": not is_paused,
+            "reason": p_info["reason"] if p_info else "",
+            "source": p_info["source"] if p_info else "config",
+            "updated_at": p_info["updated_at"] if p_info else None,
+            "is_pm": ident == active_pm,
+        })
+    return items
 
 
 @contextmanager
@@ -1347,15 +1783,25 @@ def check_available(member: str, *, path: Path | None = None, now: datetime | No
                     team: dict[str, Any] | None = None) -> None:
     resolved_team = load_team() if team is None else team
     canonical = _canonical(member, resolved_team)
-    member_cfg = resolved_team["members"][canonical]
-    if member_cfg.get("paused") is True:
-        reason = member_cfg.get("paused_reason", "")
+    paused, reason = is_member_paused(canonical, resolved_team, path=path)
+    if paused:
         suffix = f"（原因：{reason}）" if reason else ""
         raise ValueError(f"成员 {canonical} 已暂停使用{suffix}")
     current = _now(now)
-    record = list_cooldowns(path=path, now=current, prune=False)["active"].get(canonical)
+    cooldowns = list_cooldowns(path=path, now=current, prune=False)["active"]
+    record = cooldowns.get(canonical)
     if record:
         raise ValueError(f"成员 {canonical} 额度冷却中，预计 {record['reset_at']} 重置（原因：{record.get('reason', '')}）")
+    parent = resolve_quota_source(canonical, resolved_team)
+    if parent is not None and (record := cooldowns.get(parent)):
+        reason = _shared_quota_reason(resolved_team, parent, "额度冷却中", record.get("reason"))
+        raise ValueError(f"成员 {canonical}：{reason}，预计 {record['reset_at']} 重置")
+
+
+def _shared_quota_reason(team: dict[str, Any], parent: str, state: str, reason: Any) -> str:
+    parent_name = team["members"][parent].get("name") or parent
+    suffix = f"：{reason}" if reason else ""
+    return f"共享额度源 {parent_name}（{parent}）{state}{suffix}"
 
 
 def _active_quota_maps(*, path: Path | None = None, now: datetime | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -1395,6 +1841,22 @@ def effective_low_quota(team: dict[str, Any] | None = None, *, path: Path | None
                 "recorded_at": None,
                 "source": "config",
             }
+    # Inherit only the configured parent's own quota state, independent of member order.
+    own_low = merged.copy()
+    for ident, cfg in resolved_team["members"].items():
+        if not isinstance(cfg, dict) or ident in own_low:
+            continue
+        parent = resolve_quota_source(ident, resolved_team)
+        if parent not in own_low:
+            continue
+        parent_info = own_low[parent]
+        merged[ident] = {
+            "source": "shared",
+            "quota_source": parent,
+            "reset_at": parent_info.get("reset_at"),
+            "recorded_at": parent_info.get("recorded_at"),
+            "reason": _shared_quota_reason(resolved_team, parent, "额度偏紧", parent_info.get("reason")),
+        }
     return merged
 
 
@@ -1444,16 +1906,26 @@ def active_avoid_window(member_cfg: dict[str, Any], *, now: datetime | None = No
 def member_availability(team: dict[str, Any] | None = None, *, path: Path | None = None,
                         now: datetime | None = None,
                         cooldowns: dict[str, Any] | None = None,
-                        dynamic_low: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
+                        dynamic_low: dict[str, Any] | None = None,
+                        dynamic_paused: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
     """Unified read-only availability snapshot for every configured member."""
     resolved_team = load_team() if team is None else team
     current = _now(now)
-    if cooldowns is None or dynamic_low is None:
-        snap_cd, snap_low = _active_quota_maps(path=path, now=current)
+    need_paused_from_snap = dynamic_paused is None and not _is_test_runner_unisolated(path)
+    if cooldowns is None or dynamic_low is None or need_paused_from_snap:
+        snapshot = list_cooldowns(path=path, now=current, prune=False)
         if cooldowns is None:
-            cooldowns = snap_cd
+            raw_cd = snapshot.get("active")
+            cooldowns = raw_cd if isinstance(raw_cd, dict) else {}
         if dynamic_low is None:
-            dynamic_low = snap_low
+            raw_low = snapshot.get("low_quota")
+            dynamic_low = raw_low if isinstance(raw_low, dict) else {}
+        if dynamic_paused is None:
+            raw_paused = snapshot.get("paused_members")
+            dynamic_paused = raw_paused if isinstance(raw_paused, dict) else {}
+    paused_map = effective_paused_members(
+        resolved_team, path=path, dynamic_paused=dynamic_paused,
+    )
     low_map = effective_low_quota(resolved_team, dynamic_low=dynamic_low)
     result: dict[str, dict[str, Any]] = {}
     for ident, cfg in resolved_team["members"].items():
@@ -1469,14 +1941,19 @@ def member_availability(team: dict[str, Any] | None = None, *, path: Path | None
             "avoid_window": avoid_now,
             "avoid_windows_schedule": aw_cfg,
         }
-        if cfg.get("paused") is True:
+        parent = resolve_quota_source(ident, resolved_team)
+        if parent is not None:
+            base_entry["quota_source"] = parent
+        parent_cd = cooldowns.get(parent) if parent is not None else None
+        if ident in paused_map:
+            p_info = paused_map[ident]
             result[ident] = {
                 **base_entry,
                 "state": "paused",
                 "available": False,
                 "available_at": None,
-                "reason": cfg.get("paused_reason") or None,
-                "source": "config",
+                "reason": p_info["reason"] or None,
+                "source": p_info["source"],
             }
         elif isinstance(cooldowns.get(ident), dict):
             cd = cooldowns[ident]
@@ -1487,6 +1964,15 @@ def member_availability(team: dict[str, Any] | None = None, *, path: Path | None
                 "available_at": cd.get("reset_at"),
                 "reason": cd.get("reason") or None,
                 "source": "dynamic",
+            }
+        elif isinstance(parent_cd, dict):
+            result[ident] = {
+                **base_entry,
+                "state": "cooldown",
+                "available": False,
+                "available_at": parent_cd.get("reset_at"),
+                "reason": _shared_quota_reason(resolved_team, parent, "额度冷却中", parent_cd.get("reason")),
+                "source": "shared_cooldown",
             }
         elif ident in low_map:
             low = low_map[ident]

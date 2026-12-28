@@ -26,6 +26,10 @@ def configure(parser):
             sub.add_argument("--attempt-id", required=True)
             sub.add_argument("--reason", required=True)
             sub.add_argument(
+                "--category", choices=("business", "env"), default="business",
+                help="返修原因分类：business（业务/代码质量问题，默认）或 env（纯环境/工具故障）",
+            )
+            sub.add_argument(
                 "--reviewer",
                 help="真实跨家族复核人；默认自动读取任务卡 brief.md 声明的复核人，无任务卡时回落当前 PM",
             )
@@ -199,6 +203,7 @@ def run(args):
         roles = gate.check_role(row["member"], effective_reviewer)
         budget.record_acceptance(member=row["member"], task_kind=row["task_kind"], task_id=args.task_id,
                                  attempt_id=args.attempt_id, reviewer=roles["reviewer"], outcome="failed",
-                                 reason=args.reason, source="pm.reject", require_match=True)
+                                 reason=args.reason, category=getattr(args, "category", "business"),
+                                 source="pm.reject", require_match=True)
         snap = budget.ledger_snapshot()
     return {"ok": True, "pm": resolve_active_pm(required=False), "tasks": board(snap, args.task_id)}
