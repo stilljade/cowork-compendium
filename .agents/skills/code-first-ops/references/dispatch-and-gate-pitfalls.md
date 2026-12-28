@@ -21,3 +21,4 @@
 - 同一任务对同一成员的多次派单应串行执行。看到 `queued_for_lock` 时先核对持锁任务，AGY 停滞告警需结合进程与最新进展判断。
 - 长文审阅需要完整反馈时，可用 `skip_standard_prompt=True` 避免短回复模板截断结论。Gemini Pi 的简短文案用 `copy`，正式长文用 `document`。
 - ChatGPT Web 共享 Codex 额度。执行前查看 `manage.py status --json` 中的 `live_routing.image` 和成员可用性。发生下载故障时先恢复已有结果，避免重复提交。
+- **拆分成员与共享额度源统一走映射键**：当同一账号拆分为主会话与独立执行位（如 `antigravity` / `agy_worker`）或配置共享额度源（如 `chatgpt_web` → `codex`）时，凡新增读取 `state/provider_quota_cache.json` 或 `low_quota` 水位的逻辑，必须复用 `quota.py` 的共享/别名映射函数，严禁直接用裸 `member_id` 查缓存键导致自动节流静默失效。
