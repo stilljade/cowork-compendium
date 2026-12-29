@@ -1258,13 +1258,13 @@ def _build_quota_parser() -> Parser:
     clear_low_parser = sub.add_parser("clear-low")
     clear_low_parser.add_argument("--member", required=True)
     mode_parser = sub.add_parser("mode")
-    mode_parser.add_argument("--member", required=True, help="成员 ID（或 all 一键回退全部 high_quality 至 cost_effective）")
-    mode_parser.add_argument("--mode", required=True, help="目标模式：cost_effective / high_quality / pm_only / direct_author")
+    mode_parser.add_argument("--member", required=True, help="成员 ID（或 all 一键回退全部品质模式至 cost_effective）")
+    mode_parser.add_argument("--mode", required=True, help="目标模式：cost_effective / high_quality / ultra（仅 codex）/ pm_only / direct_author")
     mode_parser.add_argument("--reset-at", default=None)
     mode_parser.add_argument("--duration", default=None)
     mode_parser.add_argument("--reason", default="")
     clear_mode_parser = sub.add_parser("clear-mode")
-    clear_mode_parser.add_argument("--member", required=True, help="成员 ID（或 all 一键清除全部 high_quality 模式）")
+    clear_mode_parser.add_argument("--member", required=True, help="成员 ID（或 all 一键清除全部品质模式）")
     pause_parser = sub.add_parser("pause")
     pause_parser.add_argument("--member", required=True, help="成员 ID、变体、别名或展示名")
     pause_parser.add_argument("--reason", default="", help="停用原因备注")
@@ -2292,7 +2292,7 @@ def main(argv: list[str] | None = None) -> int:
             if not args.member or not args.task_kind:
                 parser.error("route 需要 --member 和 --task-kind，或使用 --report")
             result = router.recommend_route(
-                load_team(), args.member, args.task_kind, explicit_effort=args.effort,
+                quota.apply_member_modes(load_team()), args.member, args.task_kind, explicit_effort=args.effort,
             )
             if not args.json:
                 print(

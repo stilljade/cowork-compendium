@@ -175,7 +175,7 @@ TASK_GROUPS: dict[TaskGroup, tuple[TaskKind, ...]] = {
     TaskGroup.WEB_FIRST: (TaskKind.IMAGE, TaskKind.VIDEO),
 }
 
-EFFORT_ORDER: tuple[str, ...] = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
+EFFORT_ORDER: tuple[str, ...] = ("off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
 
 
 def effort_rank(level: str) -> int:
@@ -217,12 +217,15 @@ _QUICK_TEXT_KINDS = frozenset(
 )
 
 
-def _gpt(model_id: str, label: str, context_window: int) -> ModelCapability:
+def _gpt(
+    model_id: str, label: str, context_window: int, *,
+    effort_levels: tuple[str, ...] = _GPT_EFFORTS,
+) -> ModelCapability:
     return ModelCapability(
         model_id=model_id,
         label=label,
         reasoning=True,
-        supported_effort_levels=_GPT_EFFORTS,
+        supported_effort_levels=effort_levels,
         context_window=context_window,
         max_output_tokens=None,
         supported_task_kinds=LLM_TASK_KINDS,
@@ -249,8 +252,12 @@ MODEL_CAPABILITIES: dict[str, ModelCapability] = {
     "gpt-5-vision[1M]": _gpt("gpt-5-vision[1M]", "GPT-5 Vision 1M（视觉长文）", 1000000),
     "gpt-5": _gpt("gpt-5", "GPT-5（日常）", 262144),
     "gpt-5[1M]": _gpt("gpt-5[1M]", "GPT-5 1M（日常长文）", 1000000),
-    "gpt-5-pro": _gpt("gpt-5-pro", "GPT-5 Pro（复杂）", 262144),
-    "gpt-5-pro[1M]": _gpt("gpt-5-pro[1M]", "GPT-5 Pro 1M（复杂长文）", 1000000),
+    "gpt-5-pro": _gpt(
+        "gpt-5-pro", "GPT-5 Pro（复杂）", 262144, effort_levels=(*_GPT_EFFORTS, "ultra"),
+    ),
+    "gpt-5-pro[1M]": _gpt(
+        "gpt-5-pro[1M]", "GPT-5 Pro 1M（复杂长文）", 1000000, effort_levels=(*_GPT_EFFORTS, "ultra"),
+    ),
     "gemini-2.5-flash-lite-low": _antigravity("gemini-2.5-flash-lite-low", "Gemini 2.5 Flash-Lite（低）", "low"),
     "gemini-2.5-flash-lite-medium": _antigravity("gemini-2.5-flash-lite-medium", "Gemini 2.5 Flash-Lite（中）", "medium"),
     "gemini-2.5-flash-low": _antigravity("gemini-2.5-flash-low", "Gemini 2.5 Flash（低）", "low"),
@@ -477,7 +484,7 @@ def resolve_effort_with_clamp(
     requested: str | None,
     allowed: tuple[str, ...] | list[str] | None = None,
 ) -> tuple[str | None, str | None]:
-    """Return (effective_effort, clamped_from). Reject gaps; clamp only above ceiling."""
+    """Clamp above the ceiling or across policy gaps, rejecting model capability gaps."""
     if requested is None:
         return None, None
     if not cap.reasoning or not cap.supported_effort_levels:
@@ -495,6 +502,10 @@ def resolve_effort_with_clamp(
     ceiling = usable[-1]
     if requested_rank > effort_rank(ceiling):
         return ceiling, requested
+    if requested in cap.supported_effort_levels:
+        for level in reversed(usable):
+            if effort_rank(level) <= requested_rank:
+                return level, requested
     raise ValueError(
         f"模型 {cap.model_id} 不支持思考深度 {requested!r}"
         f"（可用: {list(usable)}，模型支持: {list(cap.supported_effort_levels)}）"

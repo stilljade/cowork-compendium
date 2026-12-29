@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from . import budget
+from . import budget, quota
 from .config import load_team, resolve_member_id
 from .taxonomy import (
     EFFORT_ORDER,
@@ -60,7 +60,7 @@ def quality_matrix(
     task_kind: str | None = None,
     day: str | None = None,
 ) -> list[dict[str, Any]]:
-    data = team or load_team()
+    data = quota.apply_member_modes(load_team()) if team is None else team
     target_member = None
     if member is not None:
         try:
@@ -139,7 +139,7 @@ def recommend_route(
     explicit_effort: str | None = None,
     allow_adaptive: bool = False,
 ) -> dict[str, Any]:
-    data = team or load_team()
+    data = quota.apply_member_modes(load_team()) if team is None else team
     canonical, cli = _member_config(data, member)
     if not isinstance(task_kind, str) or not task_kind.strip():
         raise ValueError("task_kind 必须是非空字符串")

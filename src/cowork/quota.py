@@ -203,6 +203,35 @@ MEMBER_MODE_PRESETS: dict[str, dict[str, dict[str, Any]]] = {
     "codex": {
         "cost_effective": {},
         "high_quality": copy.deepcopy(_GPT_HIGH_QUALITY_PRESET),
+        "ultra": {
+            "default_model": "gpt-5-pro",
+            "default_effort": "ultra",
+            "effort_levels": ["low", "medium", "high", "xhigh", "max", "ultra"],
+            "worker_effort_levels": ["low", "medium", "high", "ultra"],
+            "model_by_task_kind": {
+                **dict.fromkeys((
+                    "code", "planning", "novel_writing", "doc_review", "second_opinion", "research", "writing",
+                ), "gpt-5-pro"),
+                "script": "gpt-5",
+            },
+            "effort_by_task_kind": {
+                **dict.fromkeys(("code", "planning", "novel_writing", "doc_review", "second_opinion"), "ultra"),
+                "research": "high",
+                "writing": "high",
+                "script": "medium",
+            },
+            "task_profiles": _cli_preset_profiles(
+                "gpt-5-pro",
+                "ultra",
+                {
+                    **dict.fromkeys(("document", "simple_fix", "research"), ("gpt-5-pro", "high")),
+                    "script": ("gpt-5", "medium"),
+                    **dict.fromkeys(("copy", "extract", "classify", "organize"), ("gpt-5-mini", "low")),
+                    "screenshot": ("gpt-5-vision", "medium"),
+                    **dict.fromkeys(("reconstruction", "design", "visual_acceptance"), ("gpt-5-vision", "high")),
+                },
+            ),
+        },
     },
     "deepseek": {
         "cost_effective": {},
@@ -442,7 +471,8 @@ for _member, _modes in MEMBER_MODE_PRESETS.items():
 
 AGY_MODE_PRESETS: dict[str, dict[str, Any]] = MEMBER_MODE_PRESETS["agy_worker"]
 
-QUALITY_MODES: tuple[str, ...] = ("cost_effective", "high_quality")
+QUALITY_MODES: tuple[str, ...] = ("cost_effective", "high_quality", "ultra")
+ACTIVE_QUALITY_MODES = QUALITY_MODES[1:]
 PM_DIRECT_AUTHOR_MODES: tuple[str, ...] = ("pm_only", "direct_author")
 
 _DURATION_RE = re.compile(
@@ -773,7 +803,7 @@ def _extract_member_mode_slots(
     nested_map = nested if isinstance(nested, Mapping) else {}
 
     raw_quality = nested_map.get("quality")
-    if not isinstance(raw_quality, Mapping) and record.get("mode") == "high_quality":
+    if not isinstance(raw_quality, Mapping):
         raw_quality = record
 
     raw_pm = nested_map.get("pm")
@@ -785,13 +815,10 @@ def _extract_member_mode_slots(
             raw_pm = record
 
     quality_rec: dict[str, Any] | None = None
-    if (
-        isinstance(raw_quality, Mapping)
-        and member in MEMBER_MODE_PRESETS
-        and raw_quality.get("mode") == "high_quality"
-    ):
+    quality_mode = raw_quality.get("mode")
+    if quality_mode in ACTIVE_QUALITY_MODES and quality_mode in MEMBER_MODE_PRESETS.get(member, {}):
         quality_rec = _normalize_mode_slot(
-            raw_quality, mode="high_quality", default_fallback="cost_effective",
+            raw_quality, mode=quality_mode, default_fallback="cost_effective",
         )
 
     pm_rec: dict[str, Any] | None = None
@@ -976,7 +1003,7 @@ def list_low_quota(*, path: Path | None = None, now: datetime | None = None, pru
             "expired_pruned": discarded if prune else []}
 
 
-def _clear_all_high_quality_modes(
+def _clear_all_quality_modes(
     *,
     path: Path | None = None,
     now: datetime | None = None,
@@ -995,11 +1022,7 @@ def _clear_all_high_quality_modes(
             kept = _compose_member_mode_record(None, pm_slot)
             if kept is not None:
                 next_modes[m] = kept
-        had_raw_hq = any(
-            _extract_member_mode_slots(m, rec)[0] is not None
-            for m, rec in raw_mode_records.items()
-        )
-        if cleared_members or discarded_modes or had_raw_hq:
+        if cleared_members or discarded_modes:
             cooldowns = {
                 key: record for key, record in cooldowns.items()
                 if (r := _reset(record, current)) is not None and r > current
@@ -1039,20 +1062,25 @@ def set_member_mode(
             raise ValueError(
                 f"member='all' 仅支持回退至 'cost_effective'，不支持批量设置 {norm_mode!r}"
             )
-        return _clear_all_high_quality_modes(path=path, now=current)
+        return _clear_all_quality_modes(path=path, now=current)
 
     resolved_team = load_team() if team is None else team
     canonical = _canonical(member, resolved_team)
     if norm_mode in QUALITY_MODES:
-        if canonical not in MEMBER_MODE_PRESETS:
+        presets = MEMBER_MODE_PRESETS.get(canonical, {})
+        if not presets:
             raise ValueError(
                 f"成员 {member!r} ({canonical!r}) 为固定模型或不支持品质模式切换"
                 f"（可切换成员: {sorted(MEMBER_MODE_PRESETS)}）"
             )
-        allowed_modes: Sequence[str] = QUALITY_MODES
+        if norm_mode not in presets:
+            raise ValueError(
+                f"成员 {member!r} ({canonical!r}) 不支持的成员模式: {norm_mode!r}"
+            )
+        allowed_modes: Sequence[str] = tuple(mode for mode in QUALITY_MODES if mode in presets)
         default_fallback = "cost_effective"
         clear_mode = "cost_effective"
-        only_clear_target = "high_quality"
+        only_clear_target = "cost_effective"
     else:
         if not _is_pm_member(canonical, resolved_team):
             raise ValueError(
@@ -1128,7 +1156,7 @@ def set_member_mode(
             for k in _MODE_SLOT_KEYS
         }
         existing_q, existing_pm = _extract_member_mode_slots(canonical, mode_records.get(canonical))
-        if norm_mode == "high_quality":
+        if norm_mode in ACTIVE_QUALITY_MODES:
             composed = _compose_member_mode_record(new_slot, existing_pm)
         else:
             composed = _compose_member_mode_record(existing_q, new_slot)
@@ -1147,7 +1175,7 @@ def clear_member_mode(
     only_mode: str | None = None,
 ) -> dict[str, Any]:
     if isinstance(member, str) and member.strip().lower() == "all":
-        return _clear_all_high_quality_modes(path=path, now=now)
+        return _clear_all_quality_modes(path=path, now=now)
     resolved_team = load_team() if team is None else team
     canonical = _canonical(member, resolved_team)
     target = _path(path)
@@ -1157,8 +1185,8 @@ def clear_member_mode(
         cooldowns, low_records, mode_records, paused_records = _load_full_state(target)
         existing = mode_records.get(canonical)
         q_slot, pm_slot = _extract_member_mode_slots(canonical, existing)
-        if only_mode == "high_quality":
-            if q_slot is not None:
+        if only_mode in QUALITY_MODES:
+            if q_slot is not None and (only_mode == "cost_effective" or q_slot["mode"] == only_mode):
                 removed = True
                 kept = _compose_member_mode_record(None, pm_slot)
                 if kept is None:
@@ -1191,7 +1219,7 @@ def clear_member_mode(
             _write_full_state(target, cooldowns, low_records, mode_records, paused_records)
     if only_mode == "direct_author" or (only_mode is None and pm_slot is not None and q_slot is None):
         cleared_mode = "pm_only"
-    elif only_mode == "high_quality" or canonical in MEMBER_MODE_PRESETS:
+    elif only_mode in QUALITY_MODES or canonical in MEMBER_MODE_PRESETS:
         cleared_mode = "cost_effective"
     elif _is_pm_member(canonical, resolved_team):
         cleared_mode = "pm_only"
@@ -1358,19 +1386,22 @@ def apply_member_modes(
     windows_by_source = {}
     if not isolated or quota_cache_path is not None or os.environ.get("COWORK_PROVIDER_QUOTA_CACHE"):
         windows_by_source = _read_cached_quota_windows(quota_cache_path, now=current)
-    pending = {}
+    pending: dict[str, tuple[str, str | None]] = {}
     for member_id, modes in MEMBER_MODE_PRESETS.items():
         entry = members.get(member_id)
-        if not isinstance(entry, dict) or entry.get("_active_member_mode") == "high_quality":
+        if not isinstance(entry, dict):
             continue
-        if _extract_member_mode_slots(member_id, active_modes.get(member_id))[0] is not None:
-            pending[member_id] = None
+        quality_slot, _ = _extract_member_mode_slots(member_id, active_modes.get(member_id))
+        if quality_slot is not None:
+            active_q_mode = quality_slot["mode"]
+            if entry.get("_active_member_mode") != active_q_mode:
+                pending[member_id] = (active_q_mode, None)
         elif modes.get("economy"):
             sources = (member_id, resolve_quota_source(member_id, team))
             if member_id == "agy_worker":
                 sources += ("antigravity",)
             if any(key in active_low_quota for key in sources):
-                pending[member_id] = "low_quota"
+                pending[member_id] = ("auto_economy", "low_quota")
                 continue
             low_ratios = (
                 float(window["remaining_ratio"])
@@ -1381,7 +1412,7 @@ def apply_member_modes(
             )
             ratio = min(low_ratios, default=None)
             if ratio is not None:
-                pending[member_id] = f"remaining_ratio={ratio}<{auto_economy_threshold}"
+                pending[member_id] = ("auto_economy", f"remaining_ratio={ratio}<{auto_economy_threshold}")
     if not pending:
         return team
 
@@ -1391,12 +1422,12 @@ def apply_member_modes(
         if isinstance(copied.get("task_profile_labels"), dict)
         else {}
     )
-    for member_id, reason in pending.items():
-        preset = MEMBER_MODE_PRESETS[member_id]["economy" if reason else "high_quality"]
+    for member_id, (active_mode, reason) in pending.items():
+        preset = MEMBER_MODE_PRESETS[member_id]["economy" if reason else active_mode]
         if not isinstance(preset, dict):
             continue
         member_entry = copied["members"][member_id]
-        member_entry["_active_member_mode"] = "auto_economy" if reason else "high_quality"
+        member_entry["_active_member_mode"] = active_mode
         if reason:
             member_entry["_auto_economy_reason"] = reason
         else:
@@ -1410,6 +1441,9 @@ def apply_member_modes(
                     cli_cfg["default_model"] = preset["default_model"]
             if "default_effort" in preset:
                 cli_cfg["default_effort"] = preset["default_effort"]
+            for key in ("effort_levels", "worker_effort_levels"):
+                if key in preset:
+                    cli_cfg[key] = list(preset[key])
             if "model_by_task_kind" in cli_cfg and isinstance(preset.get("model_by_task_kind"), dict):
                 cli_cfg["model_by_task_kind"] = {
                     kind: model
