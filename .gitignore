@@ -1,5 +1,6 @@
 # Keep this public directory guide; keep dated task logs out of the repository.
 tasks/20*
+tasks/decision-pilot/
 !tasks/README.md
 state/
 runs/
@@ -19,3 +20,5 @@ reports/
 !/docs/vendor/
 !/docs/vendor/mermaid.min.js
 state/swift-module-cache/
+!.agents/skills/code-first-ops/scripts/
+!.agents/skills/code-first-ops/scripts/decision_pilot.py
