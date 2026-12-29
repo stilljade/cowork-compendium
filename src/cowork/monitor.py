@@ -28,7 +28,7 @@ from typing import Any, Iterator
 
 from . import adapters, budget, sessions
 from .adapters import base as _adapter_base
-from .config import ROOT, STATE_DIR
+from .config import ROOT, STATE_DIR, load_team, resolve_member_id
 
 logger = logging.getLogger("cowork.monitor")
 
@@ -117,7 +117,7 @@ def _lock() -> Iterator[Path]:
 
 
 def _load_runs(directory: Path) -> list[dict[str, Any]]:
-    path = directory / "runs.json"
+    path = _check_path(directory / "runs.json")
     try:
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -281,9 +281,11 @@ def record_run_start(
     cwd: str | None = None,
     pid: int | None = None,
     session_id: str | None = None,
+    protocol: str | None = None,
 ) -> dict[str, Any]:
     if not isinstance(attempt_id, str) or not attempt_id.strip():
         raise ValueError("attempt_id 必须是非空字符串")
+    pid = pid if type(pid) is int and pid > 0 else None
     with _lock() as directory:
         rows = _load_runs(directory)
         existing = _find_run(rows, attempt_id) or {}
@@ -298,7 +300,10 @@ def record_run_start(
             "effort": effort,
             "mode": mode,
             "cwd": str(cwd) if cwd is not None else None,
-            "pid": pid if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 else None,
+            "pid": pid,
+            "launcher_pid": pid,
+            "child_pid": None,
+            "protocol": protocol,
             "session_id": session_id,
             "status": "running",
             "outcome": None,
@@ -319,6 +324,7 @@ def record_run_start(
         _append_event(directory, {
             "ts": _iso(now),
             "event": "start",
+            "protocol": protocol,
             "attempt_id": attempt_id,
             "task_id": task_id,
             "member": member,
@@ -415,16 +421,84 @@ def record_run_pid(attempt_id: str, pid: int | None) -> dict[str, Any] | None:
         if existing is None or existing.get("status") not in ACTIVE_RUN_STATUSES:
             return None
         queued = existing.get("status") == "queued_for_lock"
-        if not queued and existing.get("pid") == pid:
+        if not queued and existing.get("pid") == existing.get("child_pid") == pid:
             return dict(existing)
         now = _now()
         existing["pid"] = pid
+        existing["child_pid"] = pid
         if queued:
             _mark_lock_acquired(directory, rows, existing, now)
         else:
             existing.update(updated_at=_iso(now), updated_ts=now)
             _write_runs(directory, rows)
         return dict(existing)
+
+
+def record_run_session(attempt_id: str, session_id: str | None) -> dict[str, Any] | None:
+    if not _valid_session_id(session_id):
+        return None
+    with _lock() as directory:
+        rows = _load_runs(directory)
+        run = _find_run(rows, attempt_id)
+        if not run or run.get("status") not in ACTIVE_RUN_STATUSES:
+            return None
+        if run.get("session_id") != session_id:
+            now = _now()
+            run.update(session_id=session_id, updated_at=_iso(now), updated_ts=now)
+            _write_runs(directory, rows)
+            _append_event(directory, {
+                "ts": _iso(now), "event": "session", "attempt_id": attempt_id,
+                "member": run.get("member"), "session_id": session_id,
+            })
+        return dict(run)
+
+
+def mark_run_takeover(attempt_id: str, *, pid: int | None = None) -> dict[str, Any] | None:
+    """Claim the running worker once, under the same lock used for PID changes."""
+    with _lock() as directory:
+        rows = _load_runs(directory)
+        run = _find_run(rows, attempt_id)
+        if (not run or run.get("status") != "running" or run.get("takeover_requested")
+                or run.get("raw_status") == "queued_for_lock"):
+            return None
+        if pid is not None and (
+            type(pid) is not int or pid <= 1 or pid == run.get("launcher_pid")
+            or pid != run.get("pid") or pid != run.get("child_pid", pid)
+        ):
+            return None
+        now = _now()
+        run.update(takeover_requested=True, takeover_pid=pid, takeover_at=_iso(now),
+                   updated_at=_iso(now), updated_ts=now)
+        _write_runs(directory, rows)
+        summary = f"takeover_stop pid={pid} 请求停止后台并接管"
+        _append_event(directory, {
+            "ts": _iso(now), "event": "takeover_stop", "attempt_id": attempt_id,
+            "member": run.get("member"), "pid": pid, "summary": summary,
+        })
+        _append_live(directory, f"{run.get('member') or attempt_id} [{attempt_id}] {summary}")
+        return dict(run)
+
+
+def is_run_takeover(attempt_id: str) -> bool:
+    run = _find_run(_load_runs(_monitor_dir()), attempt_id)
+    return bool(run and run.get("takeover_requested") is True)
+
+
+def cancel_run_takeover(attempt_id: str, pid: int) -> None:
+    """A failed signal must not turn a future unrelated failure into a manual stop."""
+    with _lock() as directory:
+        rows = _load_runs(directory)
+        run = _find_run(rows, attempt_id)
+        if not run or run.get("status") != "running" or run.get("takeover_pid") != pid:
+            return
+        now = _now()
+        run.update(takeover_requested=False, takeover_pid=None, takeover_at=None,
+                   updated_at=_iso(now), updated_ts=now)
+        _write_runs(directory, rows)
+        _append_event(directory, {
+            "ts": _iso(now), "event": "takeover_failed", "attempt_id": attempt_id,
+            "pid": pid, "summary": "工作进程未停止，接管已取消",
+        })
 
 
 def record_run_progress(
@@ -581,36 +655,59 @@ def record_run_end(
         return dict(existing)
 
 
-def _darwin_pid_is_dead_or_zombie(pid: int) -> bool | None:
+def _darwin_process_info(pid: int) -> tuple[int, int] | None:
+    """Read parent PID and process status without reaping the worker."""
     if sys.platform != "darwin":
         return None
     try:
         libc = ctypes.CDLL(None, use_errno=True)
-        # PROC_PIDTBSDSHORTINFO = 13 (struct proc_bsdshortinfo = 64 bytes; pbsi_status at index 3, SZOMB = 5)
+        # proc_pidinfo flavor 13 returns 64 bytes, starting with pid, ppid, pgid, status.
         buf = (ctypes.c_uint32 * 16)()
         ctypes.set_errno(0)
         ret = libc.proc_pidinfo(int(pid), 13, ctypes.c_uint64(0), ctypes.byref(buf), ctypes.sizeof(buf))
-        if ret <= 0:
-            return True if ctypes.get_errno() == errno.ESRCH else None
-        return bool(buf[3] == 5)
+        if ret != ctypes.sizeof(buf) or buf[0] != pid:
+            if ctypes.get_errno() == errno.ESRCH:
+                raise ProcessLookupError(pid)
+            return None
+        return buf[1], buf[3]
+    except ProcessLookupError:
+        raise
     except Exception:
         return None
 
 
+def worker_parent_matches(pid: int, launcher_pid: int | None) -> bool:
+    """A live PID alone may belong to an unrelated process after a restart."""
+    if type(launcher_pid) is not int or launcher_pid <= 1:
+        return False
+    try:
+        if sys.platform == "darwin":
+            info = _darwin_process_info(pid)
+            return info is not None and info[0] == launcher_pid and info[1] != 5
+        if sys.platform.startswith("linux"):
+            # The parenthesized command can contain spaces and closing parentheses.
+            fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[-1].split()
+            return len(fields) >= 2 and fields[0] != b"Z" and int(fields[1]) == launcher_pid
+        parent = subprocess.check_output(["ps", "-o", "ppid=", "-p", str(pid)], timeout=2)
+        return int(parent) == launcher_pid
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
 def _pid_alive(pid: int) -> bool:
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+    if type(pid) is not int or not 0 < pid <= 2**31 - 1:
         return False
     try:
         os.kill(pid, 0)
+        info = _darwin_process_info(pid)
+        if info is not None:
+            return info[1] != 5  # SZOMB
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
     except OSError:
         return False
-    darwin_dead = _darwin_pid_is_dead_or_zombie(pid)
-    if darwin_dead is not None:
-        return not darwin_dead
     if shutil.which("ps"):
         try:
             proc = subprocess.run(
@@ -761,15 +858,49 @@ def inspect_agy_run_health(
 
 
 def list_runs(*, active_only: bool = False, limit: int = 20) -> list[dict[str, Any]]:
+    return find_matching_runs(active_only=active_only, limit=limit)
+
+
+def get_run(attempt_id: str) -> dict[str, Any] | None:
+    if not isinstance(attempt_id, str) or not attempt_id.strip():
+        return None
+    matches = find_matching_runs(attempt_id=attempt_id, limit=1)
+    return matches[0] if matches else None
+
+
+def find_matching_runs(
+    *, task_id: str | None = None, member: str | None = None, attempt_id: str | None = None,
+    active_only: bool = False, limit: int = 50,
+) -> list[dict[str, Any]]:
     if type(limit) is not int or limit < 1:
         raise ValueError("limit 必须是正整数")
     directory = _monitor_dir()
     if not directory.is_dir():
         return []
-    with _lock() as directory:
-        rows = _load_runs(directory)
+    # runs.json is atomically replaced. Readers (including watch) never create a lock.
+    rows = _load_runs(directory)
+    names = {member}
+    # A channel is more specific than its canonical member. Expand aliases only
+    # for member-level searches so a read-only selection cannot match a writer.
+    if member and not member.endswith(("_ro", "_rw")):
+        team = load_team()
+        try:
+            canonical = resolve_member_id(member, team)
+        except ValueError:
+            pass
+        else:
+            cfg = team["members"][canonical]
+            names.add(canonical)
+            names.update(cfg.get("aliases") or ())
+            names.update((cfg.get("cli") or {}).get("variants") or {})
     enriched: list[dict[str, Any]] = []
     for row in rows:
+        if attempt_id is not None and row.get("attempt_id") != attempt_id:
+            continue
+        if task_id is not None and row.get("task_id") != task_id:
+            continue
+        if member and not any(row.get(key) in names for key in ("member", "worker", "worker_member")):
+            continue
         item = dict(row)
         if item.get("status") in ACTIVE_RUN_STATUSES and type(item.get("pid")) is int:
             item["pid_alive"] = _pid_alive(item["pid"])
@@ -784,9 +915,9 @@ def list_runs(*, active_only: bool = False, limit: int = 20) -> list[dict[str, A
     for item in result:
         if health := inspect_agy_run_health(item):
             item["agy_health"] = health
-            if health["conversation_id"] and not item.get("session_id"):
+            if _valid_session_id(health.get("conversation_id")) and not _valid_session_id(item.get("session_id")):
                 item["session_id"] = health["conversation_id"]
-            if health["alert"]:
+            if health.get("alert"):
                 item["stall_alert"] = health["alert"]
         item["resume_command"] = _resume_command_for(item)
     return result

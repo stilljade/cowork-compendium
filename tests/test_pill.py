@@ -1771,6 +1771,8 @@ class PillSwiftSourceTests(unittest.TestCase):
             "runModelEffortCompactTag",
             "runEffortColor",
             "allExpandedUnclampedHeight",
+            "memberDetailUnclampedHeight",
+            "if active.count > limit {",
             "ScrollView(.vertical, showsIndicators: false)",
             ".frame(maxHeight: .infinity, alignment: .top)",
             "memberCardWidth: CGFloat = 372",
@@ -1816,6 +1818,29 @@ class PillSwiftSourceTests(unittest.TestCase):
         self.assertNotIn("memberOrderCategory(", self.source)
         for png in ("antigravity.png", "agy_worker.png", "chatgpt.png", "deepseek.png", "aws_quick.png", "grok.png", "doubao.png", "codebuddy.png", "claude.png"):
             self.assertTrue((assets_dir / png).is_file(), f"missing asset {png}")
+
+    def test_running_watch_and_confirmed_takeover(self):
+        model = self.source.split("final class PillModel:", 1)[1].split("// MARK: - Formatting helpers", 1)[0]
+        card = self.source.split("struct RunCardView:", 1)[1].split("private var summaryLine:", 1)[0]
+        for field in ("sessionId", "rawStatus"):
+            self.assertIn(f"var {field}: String?", self.source.split("struct PillRun:", 1)[1].split("var isActive:", 1)[0])
+        for token in (
+            "var watchingRunId: String?", "var pendingTakeoverRunId: String?", "func watch(run: PillRun)",
+            'path: "/api/watch"', 'path: "/api/resume"', 'body["attempt_id"] = attemptId',
+            '"stop_running": stopRunning', "Task.sleep(for: .seconds(6))", "takeoverTimeoutTask?.cancel()",
+            "if expandMode != oldValue { cancelTakeover() }", "self.bringTerminalToFront()",
+            "已打开实时围观 Terminal", "已停止后台并接管到 Terminal", "已打开并置顶 Terminal",
+        ):
+            self.assertIn(token, model)
+        for token in (
+            "if run.isActive && (hasTaskId ||", "围观 ↗", "model.watch(run: run)",
+            "model.pendingTakeoverRunId == run.runID", "model.requestTakeover(run: run)",
+            'Text("停并接管").foregroundStyle(PillTheme.amber)', 'Button("取消") { model.cancelTakeover() }',
+            "attemptId: run.attemptId, stopRunning: true", "attemptId: run.attemptId, stopRunning: false",
+            "else if !run.isActive", 'Text("看卡")', ".frame(height: PillMetrics.sessionRowHeight)",
+        ):
+            self.assertIn(token, card)
+        self.assertNotIn(".alert(", card)
 
     def test_swift_typecheck_when_toolchain_available(self):
         swiftc = shutil.which("swiftc")
@@ -1970,7 +1995,7 @@ class PillSwiftSourceTests(unittest.TestCase):
         def unclamped(member_count: int, active_run_count: int) -> float:
             height = header_h + 1 + (16 + max(1, member_count) * team_row_h)
             if active_run_count > 0:
-                height += 1 + (38 + min(3, active_run_count) * session_row_h)
+                height += 1 + (38 + active_run_count * session_row_h)
             height += 1 + chart_h + 1 + footer_h
             return height
 

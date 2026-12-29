@@ -10,11 +10,15 @@ import hashlib
 import json
 import os
 import re
+import shlex
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from collections import deque
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -1632,7 +1636,7 @@ def _resume_executable(protocol: str, record: dict[str, Any], team: dict[str, An
         return executable or spec["executable"]
     return {
         "codex": "codex", "claude": "claude", "pi": "pi",
-        "agy": "agy", "quick": "aws_quick", "grok": "grok",
+        "agy": "agy", "quick": "aws-quick", "grok": "grok",
         "doubao": "doubao", "codebuddy": "codebuddy",
     }.get(protocol)
 
@@ -1658,30 +1662,42 @@ def _record_matches_member(
     return False
 
 
-def resume_task(task_id: str, *, member: str | None = None, dry_run: bool = False) -> dict[str, Any]:
-    normalized = sessions.normalize_task_id(task_id)
-    if normalized is None:
-        raise ValueError("--task-id 不能为空")
-    rows = sessions.list_task_sessions(task_id=normalized)
-    if not rows:
-        raise ValueError(f"未找到任务会话: {normalized}")
-    team = load_team()
-    if member:
-        canonical = None
+def _run_protocol(run: dict[str, Any], team: dict[str, Any]) -> str | None:
+    if run.get("protocol"):
+        return run["protocol"]
+    for field in ("member", "worker", "worker_member"):
+        name = run.get(field)
+        if not name:
+            continue
         try:
-            canonical = resolve_member_id(member, team)
+            canonical = resolve_member_id(name, team)
         except ValueError:
-            canonical = None
-        names = {member}
-        if canonical:
-            names.add(canonical)
-        rows = [
-            row for row in rows
-            if _record_matches_member(row, names, canonical, team)
-        ]
-        if not rows:
-            raise ValueError(f"任务 {normalized} 未找到成员 {member} 的会话")
-    record = rows[0]
+            continue
+        if canonical == "deepseek":
+            return "deepseek"
+        cfg = team["members"][canonical].get("cli")
+        if protocol := sessions.protocol_for({"cli_cfg": cfg}):
+            return protocol
+    return None
+
+
+def _member_sessions(
+    rows: list[dict[str, Any]], member: str | None, team: dict[str, Any],
+) -> list[dict[str, Any]]:
+    if not member:
+        return rows
+    try:
+        canonical = resolve_member_id(member, team)
+    except ValueError:
+        canonical = None
+    if member.endswith(("_ro", "_rw")):
+        return [row for row in rows if member in (row.get("worker"), row.get("member"))]
+    return [row for row in rows if _record_matches_member(row, {member}, canonical, team)]
+
+
+def _resume_preview(
+    normalized: str, record: dict[str, Any], team: dict[str, Any], *, running: bool, dry_run: bool,
+) -> dict[str, Any]:
     target_member = None
     for candidate in (record.get("worker_member"), record.get("member"), record.get("worker")):
         if isinstance(candidate, str) and candidate.strip():
@@ -1715,13 +1731,17 @@ def resume_task(task_id: str, *, member: str | None = None, dry_run: bool = Fals
     session_id = record.get("session_id")
     if record.get("status") == "invalid":
         raise ValueError(f"任务 {normalized} 的会话已失效: {record.get('last_error') or '无有效 ID'}")
+    if protocol == "quick" and running:
+        raise ValueError(f"任务 {normalized} 的 quick 会话不支持交互终端接管；请点击「围观 ↗」查看进度")
     if not sessions.is_valid_session_id(session_id):
+        if running:
+            raise ValueError(f"任务 {normalized} 仍在初始化会话中，尚未拿到原生 session_id；请先点击「围观 ↗」查看实时进度或稍后重试")
         raise ValueError(f"任务 {normalized} 的会话 ID 无效: {session_id!r}")
     if protocol == "quick":
         raise ValueError(
             f'任务 {normalized} 的 quick 会话不支持交互终端接管；'
-            f'请直接使用 aws_quick --conversation-id {session_id} "..." '
-            f'或通过 dispatch_cli("aws_quick", ..., task_id=...) 续接'
+            f'请直接使用 aws-quick --conversation-id {session_id} "..." '
+            f'或通过 dispatch_cli("aws_quick", ..., task_id=...) 续接，也可点击「围观 ↗」'
         )
     cwd = record.get("cwd") or dispatch.DEFAULT_CWD
     if not isinstance(cwd, str) or not cwd:
@@ -1758,7 +1778,7 @@ def resume_task(task_id: str, *, member: str | None = None, dry_run: bool = Fals
         resume=True,
         resume_file=resume_file,
     )
-    result: dict[str, Any] = {
+    return {
         "ok": True,
         "task_id": normalized,
         "member": record.get("member") or record.get("worker"),
@@ -1769,11 +1789,474 @@ def resume_task(task_id: str, *, member: str | None = None, dry_run: bool = Fals
         "resume_file": str(resume_file) if resume_file is not None else record.get("session_file"),
         "dry_run": bool(dry_run),
     }
-    if dry_run:
-        return result
-    fields = terminal_io.open_new_terminal(command, activate=True)
-    result["terminal"] = fields
+
+
+def _legacy_worker_matches(pid: int, protocol: str) -> bool:
+    """A legacy pid may still be the launcher. Never match a prompt or an argument."""
+    try:
+        proc = subprocess.run(["ps", "-o", "command=", "-p", str(pid)],
+                              text=True, capture_output=True, timeout=2)
+        if proc.returncode:
+            return False
+        argv = proc.stdout.strip().split()
+        if not argv:
+            return False
+        executable = Path(argv[0]).name
+        if executable in ("node", "nodejs", "bun", "deno") and len(argv) > 1:
+            argv = argv[1:]
+            executable = Path(argv[0]).name.removesuffix(".js")
+        expected = {
+            "codex": {"codex"}, "agy": {"agy"}, "deepseek": {"ds", "deepseek", "deepseek-tui"},
+            "pi": {"pi", "gemini_pi"}, "claude": {"claude"}, "grok": {"grok"},
+            "doubao": {"doubao"}, "codebuddy": {"codebuddy"},
+        }
+        return executable in expected.get(protocol, ()) and not any(
+            token in ("mcp", "mcp-server", "mcp_server", "serve", "app-server") for token in argv[1:3]
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def _queued(run: dict[str, Any]) -> bool:
+    return "queued_for_lock" in (run.get("status"), run.get("raw_status"))
+
+
+def _takeover_pid(run: dict[str, Any]) -> int | None:
+    if _queued(run) or run.get("takeover_requested"):
+        return None
+    legacy = "child_pid" not in run
+    pid = run.get("pid" if legacy else "child_pid")
+    if (type(pid) is not int or pid <= 1 or pid in (os.getpid(), os.getppid(), run.get("launcher_pid"))
+            or (run.get("pid") is not None and run["pid"] != pid)
+            or not monitor._pid_alive(pid)):
+        return None
+    if legacy:
+        return pid if _legacy_worker_matches(pid, run["protocol"]) else None
+    if not monitor.worker_parent_matches(pid, run.get("launcher_pid")):
+        return None
+    return pid
+
+
+def _stop_worker(pid: int, run: dict[str, Any]) -> None:
+    try:
+        for sig, duration in ((signal.SIGTERM, 4.0), (signal.SIGKILL, 1.0)):
+            if not monitor._pid_alive(pid):
+                return
+            if _takeover_pid(run) != pid:
+                raise ValueError(f"工作进程 PID={pid} 归属已变化，已中止接管")
+            if os.getpgid(pid) == pid:
+                os.killpg(pid, sig)
+            else:
+                os.kill(pid, sig)
+            deadline = time.monotonic() + duration
+            while monitor._pid_alive(pid):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.05, remaining))
+            else:
+                return
+    except ProcessLookupError:
+        if not monitor._pid_alive(pid):
+            return
+    raise ValueError(f"后台工作进程 PID={pid} 仍未退出，已中止接管以避免双进程冲突")
+
+
+def _record_stopped_run(run: dict[str, Any], preview: dict[str, Any]) -> None:
+    member = preview["member"]
+    sid = preview["session_id"]
+    rows = sessions.list_task_sessions(task_id=preview["task_id"], worker=member)
+    if any(row.get("session_id") == sid and row.get("status") == "stopped"
+           and row.get("last_note") == "takeover_stopped" and not row.get("last_error") for row in rows):
+        return
+    sessions.record_task_session(
+        preview["task_id"], member=member, worker_member=run.get("worker_member") or run.get("worker"),
+        protocol=preview["protocol"], session_id=sid, session_file=preview["resume_file"],
+        mode=run.get("mode"), model=run.get("model"), effort=run.get("effort"),
+        cwd=preview["cwd"], status="stopped", error=None, note="takeover_stopped",
+    )
+
+
+def _legacy_session_matches(run: dict[str, Any], row: dict[str, Any]) -> bool:
+    # New dispatches publish resumed IDs before starting the worker. A missing ID
+    # on these runs means the native session is still initializing.
+    if "child_pid" in run or run.get("session_id"):
+        return False
+    if row.get("status") == "invalid" or not sessions.is_valid_session_id(row.get("session_id")):
+        return False
+    if any(run.get(key) and run[key] != row.get(key) for key in ("mode", "model", "effort")):
+        return False
+    if not run.get("cwd"):
+        return True
+    if not row.get("cwd"):
+        return False
+    try:
+        return sessions._canonical_cwd(run["cwd"]) == sessions._canonical_cwd(row["cwd"])
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return False
+
+
+def _check_resume_ready(result: dict[str, Any], stopped_pid: int | None = None) -> None:
+    task_id, member, sid = result["task_id"], result["member"], result["session_id"]
+    # Only an explicit stop can leave a parent dispatch finishing its writes.
+    deadline = time.monotonic() + 5.0 if stopped_pid is not None else None
+    if stopped_pid is not None:
+        time.sleep(0.05)
+    while True:
+        others = monitor.find_matching_runs(task_id=task_id, active_only=True)
+        conflict = any(
+            (other.get("member") or other.get("worker")) == member or other.get("session_id") == sid
+            for other in others
+        )
+        if (not conflict and (stopped_pid is None or not monitor._pid_alive(stopped_pid))
+                and not sessions.has_active_dispatch_lock(task_id=task_id, worker=member, session_id=sid)):
+            return
+        remaining = deadline - time.monotonic() if deadline is not None else 0
+        if remaining <= 0:
+            raise ValueError("任务仍有后台进程或派单锁，已中止接管，请先「围观 ↗」或稍后重试")
+        time.sleep(min(0.05, remaining))
+
+
+def resume_task(
+    task_id: str, *, member: str | None = None, attempt_id: str | None = None,
+    dry_run: bool = False, stop_running: bool = False,
+) -> dict[str, Any]:
+    normalized = sessions.normalize_task_id(task_id)
+    if normalized is None:
+        raise ValueError("--task-id 不能为空")
+    if member is not None and (not isinstance(member, str) or not member.strip()):
+        raise ValueError("成员名无效")
+    if type(stop_running) is not bool:
+        raise ValueError("stop_running 必须是布尔值")
+    if attempt_id is not None and (not isinstance(attempt_id, str) or not attempt_id.strip()):
+        raise ValueError("attempt_id 必须是非空字符串")
+    selection = dict(task_id=normalized, member=member, attempt_id=attempt_id)
+    active = monitor.find_matching_runs(**selection, active_only=True)
+    if len(active) > 1 and stop_running and not dry_run:
+        raise ValueError("匹配到多个运行中的派单，请用 --attempt-id 指定要停止的派单")
+    team = load_team()
+    rows = sessions.list_task_sessions(task_id=normalized)
+    matches = _member_sessions(rows, member, team)
+    # The task index is keyed by worker and scope, not attempt. Never use its
+    # latest entry in place of an explicitly selected run.
+    from_monitor = bool(active) or attempt_id is not None or not matches
+    if from_monitor:
+        if active:
+            record = next((run for run in active if member and run.get("member") == member), active[0])
+        else:
+            history = monitor.find_matching_runs(**selection)
+            record = next((run for run in history if sessions.is_valid_session_id(run.get("session_id"))), None)
+            if record is None:
+                if attempt_id:
+                    raise ValueError(f"任务 {normalized} 未找到派单 {attempt_id} 的有效会话，请核对成员和读写模式")
+                if rows and member:
+                    raise ValueError(f"任务 {normalized} 未找到成员 {member} 的会话")
+                raise ValueError(f"未找到任务会话: {normalized}")
+        record["protocol"] = _run_protocol(record, team)
+        if _queued(record) and stop_running and not dry_run:
+            raise ValueError("任务正在排队等待会话锁，尚未启动工作进程，请先「围观 ↗」或稍后再接管")
+        # Only adopt the original worker's session, never a sibling read/write variant.
+        worker = record.get("member") or record.get("worker")
+        if not worker:
+            raise ValueError("运行记录缺少成员，无法安全接管，请先「围观 ↗」")
+        if member and member.endswith(("_ro", "_rw")) and member != worker:
+            raise ValueError(f"派单成员 {worker} 与指定成员 {member} 读写模式不符，拒绝接管")
+        for row in _member_sessions(rows, worker, team):
+            if row.get("protocol") != record["protocol"]:
+                continue
+            if not sessions.is_valid_session_id(record.get("session_id")):
+                if not _legacy_session_matches(record, row):
+                    continue
+                record["session_id"] = row["session_id"]
+            if row.get("session_id") == record.get("session_id"):
+                if row.get("status") == "invalid":
+                    raise ValueError(f"任务 {normalized} 的会话已失效: {row.get('last_error') or '无有效 ID'}")
+                for key in ("session_file", "cwd", "mode", "model", "effort"):
+                    if not record.get(key):
+                        record[key] = row.get(key)
+                break
+    else:
+        record = matches[0]
+
+    if member and member.endswith("_ro") and (
+        str(record.get("member")).endswith("_rw") or record.get("mode") == "workspace-write"
+    ):
+        raise ValueError(f"任务 {normalized} 的成员 {member} 与读写模式冲突，拒绝接管")
+    result = _resume_preview(normalized, record, team, running=bool(active), dry_run=dry_run)
+    if from_monitor:
+        result.update(source="monitor", attempt_id=record["attempt_id"], running=bool(active))
+    if active:
+        pid = _takeover_pid(record)
+        result.update(pid=pid, can_stop_and_takeover=bool(pid))
+        if dry_run:
+            return result
+        if not stop_running:
+            raise ValueError(
+                f"任务 {normalized} 仍在后台运行中（PID={pid or record.get('pid') or '未知'}），"
+                "直接接管会引发双进程读写冲突，请传 --stop-running 或在胶囊确认「停并接管」"
+            )
+        if pid is None:
+            raise ValueError("无法安全确认后台工作进程 PID，拒绝停止或接管，请先「围观 ↗」或稍后重试")
+        aid = record["attempt_id"]
+        marked = monitor.mark_run_takeover(aid, pid=pid)
+        if not marked:
+            raise ValueError("任务进程已变化或正在接管，请刷新后重试")
+        try:
+            if sessions.is_valid_session_id(marked.get("session_id")):
+                if marked["session_id"] != result["session_id"]:
+                    raise ValueError("运行中的原生会话已变化，请刷新后重试")
+            else:
+                # AGY health loses the conversation ID when its PID exits.
+                monitor.record_run_session(aid, result["session_id"])
+            _stop_worker(pid, record)
+        except (OSError, ValueError):
+            if monitor._pid_alive(pid):
+                monitor.cancel_run_takeover(aid, pid)
+            raise
+        _check_resume_ready(result, stopped_pid=pid)
+        if record["protocol"] in ("pi", "agy"):
+            result.update(_resume_preview(normalized, record, team, running=True, dry_run=False))
+        result.update(running=False, stopped_running=True, stopped_pid=pid, can_stop_and_takeover=False)
+    if not dry_run:
+        if active:
+            _record_stopped_run(record, result)
+        else:
+            # A stale attempt ID must not bypass another active dispatch.
+            _check_resume_ready(result)
+        result["terminal"] = terminal_io.open_new_terminal(result["command"], activate=True)
     return result
+
+
+def _watch_target(task_id: str | None, member: str | None, attempt_id: str | None) -> dict[str, Any]:
+    task_id = sessions.normalize_task_id(task_id)
+    if member is not None and (not isinstance(member, str) or not member.strip()):
+        raise ValueError("成员名无效")
+    if attempt_id is not None and (not isinstance(attempt_id, str) or not attempt_id.strip()):
+        raise ValueError("attempt_id 必须是非空字符串")
+    if not (task_id or attempt_id):
+        raise ValueError("围观需要 --attempt-id 或 --task-id")
+    for active_only in (True, False):
+        runs = monitor.find_matching_runs(task_id=task_id, member=member, attempt_id=attempt_id,
+                                          active_only=active_only, limit=50 if member else 1)
+        if runs:
+            return next((run for run in runs if member and run.get("member") == member), runs[0])
+    raise ValueError(f"未找到可围观的运行记录: {attempt_id or task_id}")
+
+
+def _watch_source(run: dict[str, Any], protocol: str | None) -> tuple[str, Path | None]:
+    sid = run.get("session_id")
+    try:
+        if protocol == "codex" and sessions.is_valid_session_id(sid) and sid == sid.strip() and ".." not in sid:
+            root = Path(os.environ.get("COWORK_CODEX_SESSIONS_DIR") or Path.home() / ".codex" / "sessions").expanduser().resolve()
+            for path in root.rglob(f"rollout-*-{sid}.jsonl"):
+                if path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(root):
+                    return "codex_rollout", path
+        if protocol == "agy":
+            path = (run.get("agy_health") or {}).get("log_path")
+            if path and Path(path).is_file() and not Path(path).is_symlink():
+                return "agy_log", Path(path)
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return "monitor_events", None
+
+
+def watch_run(
+    task_id: str | None = None, *, member: str | None = None, attempt_id: str | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    run = _watch_target(task_id, member, attempt_id)
+    protocol = _run_protocol(run, load_team())
+    source, _ = _watch_source(run, protocol)
+    aid = run["attempt_id"]
+    args = [sys.executable, "-B", str(ROOT / "manage.py"), "watch", "--stream", "--attempt-id", aid]
+    command = f"cd -- {shlex.quote(str(ROOT))} && exec {shlex.join(args)}"
+    result = {
+        "ok": True, "attempt_id": aid, "task_id": run.get("task_id"),
+        "member": run.get("member") or run.get("worker"), "protocol": protocol,
+        "session_id": run.get("session_id"), "status": run.get("status"),
+        "log_source": source, "command": command, "dry_run": dry_run,
+    }
+    if not dry_run:
+        result["terminal"] = terminal_io.open_new_terminal(command, activate=True)
+    return result
+
+
+def _watch_text(value: Any) -> str:
+    # Treat logs as untrusted terminal input, including OSC clipboard/title escapes.
+    return " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f]", " ", str(value)).split())
+
+
+def _watch_line(stamp: Any, label: str, value: Any) -> str:
+    try:
+        clock = datetime.fromisoformat(str(stamp)).astimezone().strftime("%H:%M:%S")
+    except (ValueError, OSError, OverflowError):
+        clock = time.strftime("%H:%M:%S")
+    text = _watch_text(f"[{clock}] {label} {value}")
+    return text if len(text) <= 500 else text[:499] + "…"
+
+
+def _codex_watch_line(event: dict[str, Any]) -> str | None:
+    item = event.get("payload") or event.get("item") or event
+    if not isinstance(item, dict):
+        return None
+    kind = item.get("type")
+    stamp = event.get("timestamp") or event.get("ts")
+    if kind in ("agent_message", "assistant") or item.get("role") == "assistant":
+        text = monitor._extract_text(item)
+        return _watch_line(stamp, "助手", text) if text else None
+    if kind in ("reasoning", "agent_reasoning", "reasoning_summary_text"):
+        summary = monitor._extract_text(item.get("summary") or item.get("text"))
+        return _watch_line(stamp, "推理摘要", summary) if summary else None
+    if kind in ("function_call", "custom_tool_call"):
+        args = item.get("arguments") or item.get("input") or ""
+        if isinstance(args, str):
+            with contextlib.suppress(ValueError, RecursionError):
+                args = json.loads(args)
+        if isinstance(args, dict):
+            args = args.get("cmd") or args.get("command") or args
+        return _watch_line(stamp, f"工具 {item.get('name') or kind}", args)
+    if kind in ("command_execution", "exec_command_begin", "exec_command_end"):
+        command = item.get("command") or item.get("cmd") or ""
+        if isinstance(command, list):
+            command = shlex.join(map(str, command))
+        output = item.get("aggregated_output") or item.get("output") or item.get("stdout") or item.get("stderr")
+        return _watch_line(stamp, "命令", f"{command} → {output}" if output else command)
+    if kind in ("function_call_output", "custom_tool_call_output", "tool_result"):
+        output = item.get("output") or item.get("content") or item.get("result")
+        return _watch_line(stamp, "输出", monitor._extract_text(output) or output)
+    return None
+
+
+def _format_watch_line(source: str, line: str, aid: str) -> str | None:
+    if source == "agy_log":
+        lower = line.lower()
+        if (line.startswith(("E", "W")) or any(marker in lower for marker in
+                (*monitor._AGY_PROGRESS, *monitor._AGY_ERRORS, "error", "progress", "created conversation"))):
+            return _watch_line(None, "AGY", line)
+        return None
+    try:
+        event = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(event, dict):
+        return None
+    if source == "codex_rollout":
+        return _codex_watch_line(event)
+    if event.get("attempt_id") != aid:
+        return None
+    value = (event.get("summary") or event.get("error") or event.get("status")
+             or event.get("session_id") or event.get("message") or "")
+    return _watch_line(event.get("ts"), event.get("event", "进度"), value)
+
+
+class _WatchTail:
+    """Keep a byte offset, leaving partial UTF-8/JSON records for the next poll."""
+
+    def __init__(self, source: str, path: Path):
+        self.source = source
+        self.path = path
+        self.identity = None
+        self.offset = 0
+        self.recent: deque[str] = deque(maxlen=40)
+
+    def read(self, aid: str, *, final: bool = False) -> list[str]:
+        lines: list[str] = []
+        try:
+            if not self.path.is_file() or self.path.is_symlink():
+                return []
+            with self.path.open("rb") as stream:
+                stat = os.fstat(stream.fileno())
+                identity = (stat.st_dev, stat.st_ino)
+                reset = identity != self.identity or stat.st_size < self.offset
+                if reset:
+                    self.identity = identity
+                    cap = 32768 if self.source == "agy_log" else monitor.EVENTS_MAX_BYTES
+                    self.offset = max(0, stat.st_size - cap) if self.source != "monitor_events" else 0
+                stream.seek(self.offset)
+                if reset and self.offset:
+                    stream.readline()
+                    self.offset = stream.tell()
+                while raw := stream.readline():
+                    if not raw.endswith(b"\n") and not final:
+                        break
+                    self.offset = stream.tell()
+                    text = _format_watch_line(self.source, raw.decode("utf-8", "replace"), aid)
+                    if text:
+                        lines.append(text)
+        except OSError:
+            return []
+        if reset:
+            # monitor rotates by copying a suffix of the old events into the new file.
+            lines = lines[-40:]
+            previous = list(self.recent)
+            for size in range(min(len(lines), len(previous)), 0, -1):
+                if previous[-size:] == lines[:size]:
+                    lines = lines[size:]
+                    break
+        self.recent.extend(lines)
+        return lines
+
+
+def stream_run_output(
+    *, attempt_id: str | None = None, task_id: str | None = None, member: str | None = None,
+    once: bool = False, poll_interval: float = 0.4, out=None,
+) -> int:
+    run = _watch_target(task_id, member, attempt_id)
+    aid = run["attempt_id"]
+    protocol = _run_protocol(run, load_team())
+    source, path = _watch_source(run, protocol)
+    events = _WatchTail("monitor_events", monitor._monitor_dir() / "events.jsonl")
+    native = _WatchTail(source, path) if path else None
+
+    def emit(line: str) -> None:
+        print(_watch_text(line), file=out, flush=True)
+
+    emit(f"实时围观 · {run.get('task_id') or '-'} · {run.get('member') or run.get('worker') or '-'} "
+         f"· {run.get('model') or '-'} / {run.get('effort') or '-'} · {run.get('status')}")
+    emit(f"工作目录 {run.get('cwd') or '-'} · PID={run.get('pid') or '-'} · session_id={run.get('session_id') or '-'}")
+    emit(f"attempt_id={aid} · 日志源 {source} · Ctrl+C 退出围观")
+    last_sid = run.get("session_id")
+    draining = False
+    next_scan = time.monotonic() + 2
+    try:
+        while True:
+            active = run.get("status") in monitor.ACTIVE_RUN_STATUSES and run.get("pid_alive") is not False
+            child = run.get("child_pid")
+            done = not active and not (child and monitor._pid_alive(child))
+            # The PID can die one poll before dispatch appends its final event.
+            if done and not once and not draining and run.get("status") in monitor.ACTIVE_RUN_STATUSES:
+                draining = True
+                time.sleep(poll_interval)
+                run = monitor.get_run(aid) or run
+                continue
+            sid = run.get("session_id") or last_sid
+            if (sid != last_sid or (native is None and not once and (done or time.monotonic() >= next_scan))
+                    or (native is not None and not native.path.is_file())):
+                source, path = _watch_source(run, protocol)
+                if not native or native.path != path:
+                    native = _WatchTail(source, path) if path else None
+                if sid != last_sid or native:
+                    emit(f"日志源 {source} · session_id={sid or '-'}")
+                last_sid, next_scan = sid, time.monotonic() + 2
+            if source != "codex_rollout":
+                for line in events.read(aid, final=once or done):
+                    emit(line)
+            if native:
+                for line in native.read(aid, final=once or done):
+                    emit(line)
+            if once:
+                return 0
+            if done:
+                status = "进程已退出" if run.get("pid_alive") is False else run.get("status")
+                emit(f"围观结束 · {status}")
+                if run.get("resume_command") and protocol != "quick":
+                    emit(f"接管命令  {run['resume_command']} --attempt-id {shlex.quote(aid)}")
+                return 0
+            time.sleep(poll_interval)
+            run = monitor.get_run(aid) or {**run, "status": "已移出监控"}
+    except KeyboardInterrupt:
+        emit("已退出围观，后台任务不受影响")
+        return 0
 
 
 def cleanup_state(*, stale_hours: float = 2.0, dry_run: bool = True) -> dict[str, Any]:
@@ -1951,7 +2434,8 @@ _COWORK_EPILOG = """常用协作入口（Agent 进仓先跑 --help，子命令�
   9. 派单用量 : budget [--day YYYY-MM-DD] [--json]  # 当日用量账本与可选预算状态
  10. 路由推荐 : route --member <m> --task-kind <k> [--effort <lvl>] [--json]  # 只读诊断，成本统计用 route --report [--json]
  11. 实时监控 : monitor [--follow] [--open] [--active] [--limit 20] [--interval 1.0] [--dry-run] [--json]
- 12. 一键接管 : resume --task-id <id> [--member <m>] [--dry-run] [--json]
+ 12. 一键接管 : resume --task-id <id> [--member <m>] [--attempt-id <id>] [--stop-running] [--dry-run] [--json]
+     实时围观 : watch (--task-id <id> | --attempt-id <id>) [--member <m>] [--stream] [--once] [--dry-run] [--json]
  13. 任务记录 : pm export-thread --task-id <id> [--out <path>] [--json]
  14. 清理预览 : cleanup --dry-run [--json]
  15. 实时控制台 : ui [--open] [--json]
@@ -2180,8 +2664,18 @@ def main(argv: list[str] | None = None) -> int:
     resume_p = sub.add_parser("resume", help="校验原生会话并打开单个 Terminal 接管任务会话")
     resume_p.add_argument("--task-id", required=True)
     resume_p.add_argument("--member")
+    resume_p.add_argument("--attempt-id", help="精确指定派单编号")
+    resume_p.add_argument("--stop-running", action="store_true", help="确认停止后台工作进程后接管")
     resume_p.add_argument("--dry-run", action="store_true", help="只输出接管命令预览，不弹终端窗口")
     resume_p.add_argument("--json", action="store_true")
+    watch_p = sub.add_parser("watch", help="只读围观任务实时日志，不打断后台任务")
+    watch_p.add_argument("--task-id")
+    watch_p.add_argument("--member")
+    watch_p.add_argument("--attempt-id")
+    watch_p.add_argument("--dry-run", action="store_true", help="只预览围观命令")
+    watch_p.add_argument("--stream", action="store_true", help="在当前终端持续跟踪")
+    watch_p.add_argument("--once", action="store_true", help="在当前终端输出一次快照后退出")
+    watch_p.add_argument("--json", action="store_true")
     pack_p = sub.add_parser("pack-context", help="纯本地 0-token 打包精简派单上下文（git diff + 指定文件切片）")
     pack_p.add_argument("--goal", default="", help="简短任务目标说明")
     pack_p.add_argument("--files", nargs="*", default=[], help="目标文件或切片（path 或 path:start-end）")
@@ -2339,8 +2833,14 @@ def main(argv: list[str] | None = None) -> int:
                         f"reused={window.get('reused')} attached={window.get('attached')}"
                     )
             return 0 if result["ok"] else 1
-        elif args.command == "resume":
-            result = resume_task(args.task_id, member=args.member, dry_run=args.dry_run)
+        elif args.command in ("resume", "watch"):
+            target = dict(task_id=args.task_id, member=args.member, attempt_id=args.attempt_id)
+            if args.command == "resume":
+                result = resume_task(**target, dry_run=args.dry_run, stop_running=args.stop_running)
+            elif (args.stream or args.once) and not args.dry_run:
+                return stream_run_output(**target, once=args.once)
+            else:
+                result = watch_run(**target, dry_run=args.dry_run)
             if args.json:
                 print(json.dumps(result, ensure_ascii=False, indent=2))
             else:
@@ -2377,6 +2877,7 @@ def main(argv: list[str] | None = None) -> int:
             "cleanup": "核对 --stale-hours 参数以及 state 下账本与会话锁目录的权限。",
             "monitor": "先运行 status --json 或检查 state/monitor/ 权限；--limit 须为正整数、--interval 须为正数。",
             "resume": "先运行 sessions tasks --task-id <id> --json 核对任务会话与原生会话文件，再重试。",
+            "watch": "请用 monitor --json 核对任务或派单编号。",
             "pack-context": "核对 --files 路径是否在工作区内且为非软链常规文件，--max-chars 须 >= 500。",
         }
         result = {"ok": False, "reason": str(exc), "hint": hints[args.command]}

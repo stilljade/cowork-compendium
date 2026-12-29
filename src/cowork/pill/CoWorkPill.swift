@@ -56,6 +56,8 @@ struct PillUsage: Codable, Sendable {
 
 struct PillRun: Codable, Sendable {
     var attemptId: String?
+    var sessionId: String?
+    var rawStatus: String?
     var taskId: String?
     var member: String?
     var worker: String?
@@ -252,13 +254,13 @@ enum PillMetrics {
     }
 
     static func runsListHeight(runCount: Int) -> CGFloat {
-        let count = max(0, min(3, runCount))
+        let count = max(0, runCount)
         guard count > 0 else { return 0 }
         return 38 + CGFloat(count) * sessionRowHeight
     }
 
     static func memberRunsListHeight(runCount: Int) -> CGFloat {
-        let count = max(0, min(2, runCount))
+        let count = max(0, runCount)
         guard count > 0 else { return 0 }
         return 38 + CGFloat(count) * sessionRowHeight
     }
@@ -290,7 +292,7 @@ enum PillMetrics {
         min(maxExpandedHeight, allExpandedUnclampedHeight(memberCount: memberCount, activeRunCount: activeRunCount))
     }
 
-    static func memberDetailHeight(activeRunCount: Int, metricRows: Int = 2) -> CGFloat {
+    static func memberDetailUnclampedHeight(activeRunCount: Int, metricRows: Int = 2) -> CGFloat {
         var height = memberHeaderHeight
         height += 1 + metricsHeight(rows: metricRows)
         if activeRunCount > 0 {
@@ -299,6 +301,13 @@ enum PillMetrics {
         height += 1 + memberTokenChartHeight
         height += 1 + footerHeight
         return height
+    }
+
+    static func memberDetailHeight(activeRunCount: Int, metricRows: Int = 2) -> CGFloat {
+        min(
+            maxExpandedHeight,
+            memberDetailUnclampedHeight(activeRunCount: activeRunCount, metricRows: metricRows)
+        )
     }
 }
 
@@ -484,10 +493,17 @@ enum PillURLPolicy {
 final class PillModel: ObservableObject {
     @Published private(set) var overview: PillOverview?
     @Published private(set) var isConnected = false
-    @Published private(set) var expandMode: ExpandMode
+    @Published private(set) var expandMode: ExpandMode {
+        didSet {
+            // Member selection is part of ExpandMode.member(id).
+            if expandMode != oldValue { cancelTakeover() }
+        }
+    }
     @Published private(set) var toast: String?
     @Published private(set) var toastIsError = false
     @Published private(set) var resumingTaskId: String?
+    @Published private(set) var watchingRunId: String?
+    @Published private(set) var pendingTakeoverRunId: String?
     @Published private(set) var isOffsetFromCenter = false
     @Published private(set) var dockEdge: DockEdge
     @Published private(set) var edgeFraction: CGFloat
@@ -513,6 +529,7 @@ final class PillModel: ObservableObject {
     private let demoBotMember: String?
     private var streamTask: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
+    private var takeoverTimeoutTask: Task<Void, Never>?
     private var bubbleExpiryTask: Task<Void, Never>?
     private var hoverOverrideExpiryTask: Task<Void, Never>?
     private var hoverClearTask: Task<Void, Never>?
@@ -959,7 +976,6 @@ final class PillModel: ObservableObject {
         var seenRunIDs = Set<String>()
         var seenTaskKeys = Set<String>()
         for run in active {
-            if ordered.count >= 3 { break }
             if seenRunIDs.insert(run.runID).inserted {
                 ordered.append(run)
                 if let task = run.taskId, !task.isEmpty {
@@ -981,7 +997,12 @@ final class PillModel: ObservableObject {
     }
 
     func displayRunsForMember(_ raw: String, limit: Int = 2) -> [PillRun] {
-        Array(runs(forMember: raw).prefix(limit))
+        let all = runs(forMember: raw)
+        let active = all.filter(\.isActive)
+        if active.count > limit {
+            return active
+        }
+        return Array(all.prefix(limit))
     }
 
     func displayTeamRuns(limit: Int = 3) -> [PillRun] {
@@ -993,7 +1014,6 @@ final class PillModel: ObservableObject {
         var seenRunIDs = Set<String>()
         var seenMemberTasks = Set<String>()
         for run in active {
-            if ordered.count >= limit { break }
             if seenRunIDs.insert(run.runID).inserted {
                 ordered.append(run)
                 let key = "\(runMemberID(run) ?? "")::\(run.taskId ?? "")"
@@ -2263,6 +2283,9 @@ final class PillModel: ObservableObject {
         overview = payload
         let now = Date().timeIntervalSinceReferenceDate
         let newRuns = payload.runs ?? []
+        if let pendingTakeoverRunId, !newRuns.contains(where: { $0.runID == pendingTakeoverRunId && $0.isActive }) {
+            cancelTakeover()
+        }
         var activeIDs = Set<String>()
         for run in newRuns where run.isActive {
             let runID = run.runID
@@ -2553,22 +2576,57 @@ final class PillModel: ObservableObject {
         }
     }
 
-    func resume(taskId: String, member: String?) {
-        guard resumingTaskId == nil else { return }
-        guard let url = URL(string: serverBase + "/api/resume") else {
-            showToast("接管失败：服务地址无效", error: true)
-            return
+    func cancelTakeover() {
+        takeoverTimeoutTask?.cancel()
+        takeoverTimeoutTask = nil
+        if pendingTakeoverRunId != nil { pendingTakeoverRunId = nil }
+    }
+
+    func requestTakeover(run: PillRun) {
+        cancelTakeover()
+        let id = run.runID
+        pendingTakeoverRunId = id
+        takeoverTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(6))
+            guard !Task.isCancelled, self?.pendingTakeoverRunId == id else { return }
+            self?.cancelTakeover()
         }
-        resumingTaskId = taskId
-        var body: [String: Any] = ["task_id": taskId, "dry_run": false]
-        if let member, !member.isEmpty {
-            body["member"] = member
+    }
+
+    func watch(run: PillRun) {
+        guard watchingRunId == nil, resumingTaskId == nil else { return }
+        cancelTakeover()
+        var body: [String: Any] = ["dry_run": false]
+        if let attemptId = run.attemptId, !attemptId.isEmpty { body["attempt_id"] = attemptId }
+        if let taskId = run.taskId, !taskId.isEmpty { body["task_id"] = taskId }
+        if let member = run.member ?? run.worker, !member.isEmpty { body["member"] = member }
+        openTerminal(path: "/api/watch", body: body, watchId: run.runID, success: "已打开实时围观 Terminal")
+    }
+
+    func resume(taskId: String, member: String?, attemptId: String? = nil, stopRunning: Bool = false) {
+        guard resumingTaskId == nil, watchingRunId == nil else { return }
+        cancelTakeover()
+        var body: [String: Any] = ["task_id": taskId, "dry_run": false, "stop_running": stopRunning]
+        if let attemptId, !attemptId.isEmpty { body["attempt_id"] = attemptId }
+        if let member, !member.isEmpty { body["member"] = member }
+        openTerminal(
+            path: "/api/resume", body: body, watchId: nil,
+            success: stopRunning ? "已停止后台并接管到 Terminal" : "已打开并置顶 Terminal"
+        )
+    }
+
+    private func openTerminal(path: String, body: [String: Any], watchId: String?, success: String) {
+        let action = watchId == nil ? "接管" : "围观"
+        guard let url = URL(string: serverBase + path) else {
+            showToast("\(action)失败：服务地址无效", error: true)
+            return
         }
         guard let httpBody = try? JSONSerialization.data(withJSONObject: body) else {
-            resumingTaskId = nil
-            showToast("接管失败：请求编码错误", error: true)
+            showToast("\(action)失败：请求编码错误", error: true)
             return
         }
+        if let watchId { watchingRunId = watchId }
+        else { resumingTaskId = body["task_id"] as? String }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.httpBody = httpBody
@@ -2577,22 +2635,25 @@ final class PillModel: ObservableObject {
         request.setValue(serverBase, forHTTPHeaderField: "Origin")
         Task { [weak self] in
             guard let self else { return }
-            defer { self.resumingTaskId = nil }
+            defer {
+                self.resumingTaskId = nil
+                self.watchingRunId = nil
+            }
             do {
                 let (data, response) = try await URLSession.shared.data(for: request)
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
                 let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
                 let ok = json?["ok"] as? Bool ?? false
                 if ok && (200..<300).contains(status) {
-                    self.expandMode = .collapsed
+                    self.collapse()
                     self.bringTerminalToFront()
-                    self.showToast("已打开并置顶 Terminal", error: false)
+                    self.showToast(success, error: false)
                 } else {
-                    let reason = json?["reason"] as? String ?? "接管失败（HTTP \(status)）"
+                    let reason = json?["reason"] as? String ?? "\(action)失败（HTTP \(status)）"
                     self.showToast(reason, error: true)
                 }
             } catch {
-                self.showToast("接管失败：\(error.localizedDescription)", error: true)
+                self.showToast("\(action)失败：\(error.localizedDescription)", error: true)
             }
         }
     }
@@ -2865,7 +2926,7 @@ func memberWorkingText(_ memberID: String?) -> String {
     case "agy_worker":
         return "AGY 写码推进中…"
     case "claude":
-        return "休眠中，叫我再醒"
+        return "执行中…"
     default:
         return "推进处理中…"
     }
@@ -5033,7 +5094,8 @@ struct ExpandedPillView: View {
         let state = quotaStateValue(state: quota.state, member: member)
         let remainingRatio = quota.remainingRatio ?? (state == "available" ? 1.0 : 0.0)
         let isDepleted = state == "paused" || state == "cooldown" || state == "exhausted" || remainingRatio <= 0.001
-        let activeRun = model.activeRunsForMember(canonical).first
+        let memberActiveRuns = model.activeRunsForMember(canonical)
+        let activeRun = memberActiveRuns.first
         let isActive = activeRun != nil || model.isMemberActive(member)
         let isReviewer = model.isMemberReviewerActive(member)
         let isPm = member.isPm == true || canonical == model.activePMIdentifier
@@ -5048,7 +5110,9 @@ struct ExpandedPillView: View {
         let statusValue: String = {
             if state == "paused" { return "已停用" }
             if let activeRun {
-                return runElapsedText(activeRun, now: now)
+                return memberActiveRuns.count > 1
+                    ? "\(memberActiveRuns.count) 运行中"
+                    : runElapsedText(activeRun, now: now)
             }
             if state == "cooldown" {
                 let resetRaw = quota.cooldownResetAt ?? member.cooldown?.resetAt
@@ -5128,7 +5192,7 @@ struct ExpandedPillView: View {
     }
 
     private func activeRunsSection(runs: [PillRun], now: Date) -> some View {
-        let activeCount = runs.filter(\.isActive).count
+        let activeCount = model.activeRuns.count
         return VStack(spacing: 0) {
             HStack(spacing: 6) {
                 Text("任务动态")
@@ -5232,12 +5296,14 @@ struct MemberDetailView: View {
     private func content(now: Date) -> some View {
         let member = model.member(forID: memberID) ?? placeholderMember
         let memberRuns = model.displayRunsForMember(memberID, limit: 2)
-        let activeCount = memberRuns.filter(\.isActive).count
+        let activeCount = model.activeRunsForMember(memberID).count
         let metricRows = model.memberMetricRowCount(for: memberID)
-        return VStack(spacing: 0) {
-            summaryHeader(member: member, now: now)
-                .frame(height: PillMetrics.memberHeaderHeight)
-            sectionDivider
+        let unclampedHeight = PillMetrics.memberDetailUnclampedHeight(
+            activeRunCount: memberRuns.count,
+            metricRows: metricRows
+        )
+        let needsScroll = unclampedHeight > PillMetrics.maxExpandedHeight
+        let middleContent = VStack(spacing: 0) {
             metricsBlock(member: member, metricRows: metricRows, now: now)
                 .frame(height: PillMetrics.metricsHeight(rows: metricRows))
             if !memberRuns.isEmpty {
@@ -5272,6 +5338,19 @@ struct MemberDetailView: View {
                 barsHeight: PillMetrics.tokenBarsHeight
             )
             .frame(height: PillMetrics.memberTokenChartHeight)
+        }
+        return VStack(spacing: 0) {
+            summaryHeader(member: member, now: now)
+                .frame(height: PillMetrics.memberHeaderHeight)
+            sectionDivider
+            if needsScroll {
+                ScrollView(.vertical, showsIndicators: false) {
+                    middleContent
+                }
+                .frame(maxHeight: .infinity, alignment: .top)
+            } else {
+                middleContent
+            }
             sectionDivider
             footer(memberID: memberID)
                 .frame(height: PillMetrics.footerHeight)
@@ -5283,7 +5362,8 @@ struct MemberDetailView: View {
         let state = quotaStateValue(state: quota.state, member: member)
         let isPm = member.isPm == true
             || member.id.map(PillModel.canonicalMemberID) == model.activePMIdentifier
-        let activeRun = model.activeRunsForMember(memberID).first
+        let memberActiveRuns = model.activeRunsForMember(memberID)
+        let activeRun = memberActiveRuns.first
         let isActive = activeRun != nil || model.isMemberActive(member)
         let isReviewer = model.isMemberReviewerActive(member)
         let name = member.name ?? member.id ?? "成员"
@@ -5304,7 +5384,11 @@ struct MemberDetailView: View {
                     .foregroundStyle(PillTheme.crownGold)
             }
             if let activeRun {
-                Text("· 执行中 \(runElapsedText(activeRun, now: now))")
+                Text(
+                    memberActiveRuns.count > 1
+                        ? "· \(memberActiveRuns.count) 运行中 · \(runElapsedText(activeRun, now: now))"
+                        : "· 执行中 \(runElapsedText(activeRun, now: now))"
+                )
                     .font(.system(size: 11, weight: .medium).monospacedDigit())
                     .foregroundStyle(isReviewer ? PillTheme.accent : PillTheme.green)
             } else if isActive {
@@ -5527,8 +5611,44 @@ struct RunCardView: View {
             HStack(spacing: 6) {
                 modelBadge(parts: modelParts, tooltip: modelTooltip)
                 Spacer(minLength: 4)
-                if hasTaskId, let taskId = run.taskId {
-                    if !run.isActive && !run.isErrorState && run.status != "failed" {
+                if run.isActive && (hasTaskId || !(run.attemptId ?? "").isEmpty) {
+                    HStack(spacing: 5) {
+                        Button {
+                            model.watch(run: run)
+                        } label: {
+                            Text(model.watchingRunId == run.runID ? "打开中…" : "围观 ↗")
+                                .foregroundStyle(PillTheme.textSecondary)
+                        }
+                        .help("只读查看实时进度，不打断后台任务")
+                        if hasTaskId, let taskId = run.taskId {
+                            HStack(spacing: 6) {
+                                if model.pendingTakeoverRunId == run.runID {
+                                    Button {
+                                        model.resume(
+                                            taskId: taskId, member: run.member ?? run.worker,
+                                            attemptId: run.attemptId, stopRunning: true
+                                        )
+                                    } label: {
+                                        Text("停并接管").foregroundStyle(PillTheme.amber)
+                                    }
+                                    .help("停止后台工作进程，在 Terminal 中继续会话")
+                                    Button("取消") { model.cancelTakeover() }
+                                        .foregroundStyle(PillTheme.textSecondary)
+                                } else {
+                                    resumeButton(taskId: taskId)
+                                }
+                            }
+                            .frame(width: 73, alignment: .trailing)
+                        }
+                    }
+                    .font(.system(size: 10, weight: .medium))
+                    .lineLimit(1)
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .disabled(model.resumingTaskId != nil || model.watchingRunId != nil)
+                    .transaction { $0.animation = nil }
+                } else if !run.isActive, hasTaskId, let taskId = run.taskId {
+                    if !run.isErrorState && run.status != "failed" {
                         Button(action: {
                             model.openTaskDeliverable(taskId: taskId)
                         }) {
@@ -5545,39 +5665,39 @@ struct RunCardView: View {
                         .onHover { openCardHovering = $0 }
                         .help("一步打开任务卡 / 成果目录")
                     }
-                    Button(action: {
-                        model.resume(taskId: taskId, member: run.member ?? run.worker)
-                    }) {
-                        HStack(spacing: 2) {
-                            if model.resumingTaskId == taskId {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                    .scaleEffect(0.55)
-                            }
-                            Text("接管 ↗")
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(
-                                    model.resumingTaskId == taskId
-                                        ? PillTheme.textTertiary
-                                        : (resumeHovering ? PillTheme.textPrimary : PillTheme.textSecondary)
-                                )
-                                .lineLimit(1)
-                                .fixedSize()
-                        }
-                        .padding(.vertical, 2)
-                        .padding(.leading, 3)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(model.resumingTaskId != nil)
-                    .onHover { resumeHovering = $0 }
-                    .help("Terminal 接管")
+                    resumeButton(taskId: taskId)
                 }
             }
             .padding(.leading, 11.5)
         }
         .padding(.horizontal, PillMetrics.panelHorizontalPadding)
         .frame(height: PillMetrics.sessionRowHeight)
+    }
+
+    private func resumeButton(taskId: String) -> some View {
+        Button {
+            if run.isActive {
+                model.requestTakeover(run: run)
+            } else {
+                model.resume(
+                    taskId: taskId, member: run.member ?? run.worker,
+                    attemptId: run.attemptId, stopRunning: false
+                )
+            }
+        } label: {
+            Text(model.resumingTaskId == taskId ? "接管中…" : "接管 ↗")
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(resumeHovering ? PillTheme.textPrimary : PillTheme.textSecondary)
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.vertical, 2)
+                .padding(.leading, 3)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(model.resumingTaskId != nil || model.watchingRunId != nil)
+        .onHover { resumeHovering = $0 }
+        .help(run.rawStatus == "queued_for_lock" ? "正在排队等待会话锁，请先围观" : "Terminal 接管")
     }
 
     @ViewBuilder

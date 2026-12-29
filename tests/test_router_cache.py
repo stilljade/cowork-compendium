@@ -50,11 +50,16 @@ class ContractAcceptanceTests(unittest.TestCase):
                 author_log=root / "author.log",
                 review_file=root / "review.md",
             )
-            self.assertTrue(gate.check_delivery(**delivery, task_kind="writing")["ok"])
-            (root / "review.md").write_text("[ERROR] bad review\n", encoding="utf-8")
-            with self.assertRaises(ValueError):
-                gate.check_delivery(**delivery, task_kind="writing")
-        summary = budget.summarize()
+            with patch.object(budget, "ledger_path", return_value=root / "ledger.jsonl"):
+                self.assertTrue(gate.check_delivery(**delivery, task_kind="writing")["ok"])
+                verification = root / "verify.json"
+                verification.write_text('{"ok": false, "returncode": 1}', encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "must report ok=true"):
+                    gate.check_delivery(**delivery, task_kind="writing", verify_evidence=verification)
+                (root / "review.md").write_text("[ERROR] bad review\n", encoding="utf-8")
+                with self.assertRaises(gate.GateInputError):
+                    gate.check_delivery(**delivery, task_kind="writing")
+                summary = budget.summarize()
         self.assertEqual(summary["acceptance"]["passed"], 1)
         self.assertEqual(summary["acceptance"]["failed"], 1)
         self.assertEqual(summary["acceptance"]["by_member"]["codex"], {"passed": 1, "failed": 1})
@@ -357,7 +362,7 @@ class BoundCacheTests(unittest.TestCase):
         self.assertEqual(summary["totals"]["calls"], 3)
 
 
-class DshCacheTests(unittest.TestCase):
+class DeepSeekCacheTests(unittest.TestCase):
     def setUp(self):
         patch_unpaused_team(self, headless=True)
         self.team = config.load_team()

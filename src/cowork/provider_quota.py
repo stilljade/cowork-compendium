@@ -21,7 +21,6 @@ import sys
 import tempfile
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping
@@ -703,16 +702,25 @@ def refresh_all(
     if not targets:
         return get_cached_quotas(path=path)
 
-    results: dict[str, dict[str, Any]] = {}
-    with ThreadPoolExecutor(max_workers=len(targets)) as pool:
-        futures = {m: pool.submit(_PROBERS[m]) for m in targets}
-        for member, future in futures.items():
-            try:
-                entry = future.result()
-            except Exception:
-                entry = None
-            if isinstance(entry, dict):
-                results[member] = entry
+    # Join probes for this refresh only. Executor workers also get joined at interpreter exit.
+    entries: list[dict[str, Any] | None] = [None] * len(targets)
+
+    def probe(index: int, member: str) -> None:
+        try:
+            entries[index] = _PROBERS[member]()
+        except Exception:
+            entries[index] = None
+
+    threads = [
+        threading.Thread(target=probe, args=(i, member), name=f"cowork-provider-quota-{member}", daemon=True)
+        for i, member in enumerate(targets)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    results = {m: entry for m, entry in zip(targets, entries) if isinstance(entry, dict)}
 
     if results:
         if path is not None:

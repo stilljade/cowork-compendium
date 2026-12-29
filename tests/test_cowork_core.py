@@ -60,7 +60,7 @@ sys.exit(cli.main(['status', '--json']))
         with self.assertRaises(ValueError):
             config.resolve_member_id("nonexistent", team)
 
-    def test_dst_alias_and_family(self):
+    def test_ds_alias_and_family(self):
         self.assertEqual(config.resolve_member_id("ds"), "deepseek")
         self.assertEqual(gate.check_role("gemini_pi", "ds")["reviewer"], "deepseek")
         for author, reviewer in [("antigravity", "gemini_pi"), ("ds", "deepseek")]:
@@ -105,7 +105,7 @@ sys.exit(cli.main(['status', '--json']))
         dispatch.validate_deepseek_dispatch("task", task_kind="code", task_profile="development", author="codex")
         dispatch.validate_deepseek_dispatch("task", task_kind="research", task_profile="research")
 
-    def test_dst_and_legacy_commands(self):
+    def test_ds_and_deepseek_commands(self):
         for name in ("ds", "deepseek"):
             exe = "/usr/local/bin/" + name
             command, _ = dispatch.build_deepseek_command(exe, "low")

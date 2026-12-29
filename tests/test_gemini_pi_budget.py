@@ -1,5 +1,6 @@
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from textwrap import dedent
@@ -25,7 +26,7 @@ class PiDispatchBudgetTests(unittest.TestCase):
         self.team["dispatch_prompts"]["member_prefixes"] = {}
         self.script = self.root / "fake_pi.py"
 
-    def _write_worker(self, steps, input_tokens, final_delay=0):
+    def _write_worker(self, steps, input_tokens, final_delay=0, *, ready_file=None):
         self.script.write_text(
             "#!/usr/bin/env python3\n"
             + dedent(f"""
@@ -43,9 +44,13 @@ class PiDispatchBudgetTests(unittest.TestCase):
 
                 session_id = sys.argv[sys.argv.index("--session-id") + 1]
                 print(json.dumps({{"type": "session", "id": session_id}}), flush=True)
+                ready_file = {str(ready_file) if ready_file else None!r}
                 for index in range({steps}):
                     reply(f"PART_{{index}}", {input_tokens})
-                    time.sleep(0.05)
+                    if ready_file is None:
+                        time.sleep(0.05)
+                if ready_file is not None:
+                    open(ready_file, "x").close()
                 time.sleep({final_delay})
                 reply("FINISHED", 100)
             """),
@@ -92,8 +97,23 @@ class PiDispatchBudgetTests(unittest.TestCase):
 
     def test_explicit_timeout_still_stops_worker_and_preserves_session_id(self):
         self.team["policies"]["forbid_caller_timeout_sec"] = False
-        self._write_worker(3, 100, final_delay=5)
-        result = self._dispatch(task_id="task-timeout", timeout_sec=1)
+        ready = self.root / "messages-flushed"
+        self._write_worker(3, 100, final_delay=5, ready_file=ready)
+        run_command = dispatch._run_command
+
+        # Start the real timed wait only after all three small replies are in the pipe.
+        def run_when_ready(*args, on_process_start, **kwargs):
+            def wait_for_worker(pid):
+                on_process_start(pid)
+                deadline = time.monotonic() + 3
+                while not ready.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+
+            return run_command(*args, on_process_start=wait_for_worker, **kwargs)
+
+        with patch.object(dispatch, "_run_command", run_when_ready):
+            result = self._dispatch(task_id="task-timeout", timeout_sec=1)
+        self.assertTrue(ready.exists(), result)
         record = sessions.get_task_session("task-timeout")
         self.assertIn("执行超时（>1s）", result)
         self.assertIsNotNone(record, result)

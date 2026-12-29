@@ -28,7 +28,7 @@ def _final(text: str = "OK") -> str:
     return json.dumps({"type": "final", "reason": {"kind": "completed"}, "text": text})
 
 
-class DshModeConfigAndCommandTests(unittest.TestCase):
+class DeepSeekModeConfigAndCommandTests(unittest.TestCase):
     def setUp(self) -> None:
         patch_unpaused_team(self)
 
@@ -64,7 +64,7 @@ class DshModeConfigAndCommandTests(unittest.TestCase):
             dispatch.build_deepseek_command("/fake/deepseek", permission_mode="danger-full-access")
 
 
-class DshHeadlessSessionTests(unittest.TestCase):
+class DeepSeekHeadlessSessionTests(unittest.TestCase):
     def setUp(self):
         patch_unpaused_team(self, headless=True)
         workspace = tempfile.TemporaryDirectory()
@@ -181,7 +181,7 @@ class DshHeadlessSessionTests(unittest.TestCase):
         self.assertEqual(sessions.get_task_session("headless")["session_id"], "session-old")
 
 
-class DshSyncModeTests(unittest.TestCase):
+class DeepSeekSyncModeTests(unittest.TestCase):
     def setUp(self) -> None:
         patch_unpaused_team(self, headless=True)
         env_patch = patch.dict(os.environ, {"COWORK_ACTIVE_PM": "claude"})
@@ -318,7 +318,7 @@ class DshSyncModeTests(unittest.TestCase):
             run.assert_not_called()
 
 
-class DshAsyncModeTests(unittest.TestCase):
+class DeepSeekAsyncModeTests(unittest.TestCase):
     def setUp(self) -> None:
         patch_unpaused_team(self)
         env_patch = patch.dict(os.environ, {"COWORK_ACTIVE_PM": "claude"})

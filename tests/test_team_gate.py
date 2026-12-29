@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 import manage
-from cowork import gate as team_gate
+from cowork import budget, gate as team_gate, pm
 from cowork.cli import gate_main
 from tests._helpers import patch_unpaused_team
 
@@ -28,6 +28,11 @@ class TeamGateTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        ledger_env = mock.patch.dict(os.environ, COWORK_USAGE_FILE=str(self.root / "ledger.jsonl"))
+        ledger_env.start()
+        self.addCleanup(ledger_env.stop)
+        # Use the isolated main session even when the test runner inherited a PM override.
+        os.environ.pop("COWORK_ACTIVE_PM", None)
         for name in ('brief.md', 'thread.md', 'author.log', 'review.md'):
             (self.root / name).write_text('evidence', encoding='utf-8')
         self.delivery = dict(task_dir=self.root, author='codex', reviewer='deepseek', author_log=self.root / 'author.log', review_file=self.root / 'review.md')
@@ -64,6 +69,121 @@ class TeamGateTests(unittest.TestCase):
             team_gate.check_delivery(**self.delivery, task_kind="code")
         review.write_text("PASS\n[ERROR] quoted example")
         self.assertTrue(team_gate.check_delivery(**self.delivery, task_kind="code")["ok"])
+
+    def _delivery_attempt(self):
+        task_id = self.root.name
+        attempt_id = budget.begin_dispatch(
+            member="codex", task_kind="code", task_id=task_id, role="author"
+        )
+        budget.finish_dispatch(attempt_id)
+        return dict(self.delivery, task_kind="code", task_id=task_id, attempt_id=attempt_id)
+
+    def _assert_delivery_status(self, delivery, status, failed_reviews):
+        task_id = delivery["task_id"]
+        snapshot = budget.ledger_snapshot(task_id=task_id)
+        (row,) = pm.board(snapshot, task_id=task_id)
+        self.assertEqual(row["attempt_id"], delivery["attempt_id"])
+        self.assertEqual((row["status"], row["failed_reviews"]), (status, failed_reviews))
+        self.assertEqual(len(snapshot["acceptances"]), int(status != "needs_review"))
+
+    def test_invalid_verification_evidence_preserves_attempt_for_retry(self):
+        delivery = self._delivery_attempt()
+        delivery["review_file"].write_text("VERDICT: APPROVE\n")
+        verification = self.root / "verify.txt"
+        verification.write_text("tests passed")
+        with self.assertRaisesRegex(ValueError, "JSON object file") as caught:
+            team_gate.check_delivery(**delivery, verify_evidence=verification)
+        self._assert_delivery_status(delivery, "needs_review", 0)
+        self.assertIsInstance(caught.exception, team_gate.GateInputError)
+        verification.write_text(json.dumps({"ok": True, "returncode": 0}))
+        self.assertTrue(team_gate.check_delivery(**delivery, verify_evidence=verification)["ok"])
+        self._assert_delivery_status(delivery, "review_passed", 0)
+
+    def test_reject_review_preserves_attempt_for_approving_review(self):
+        delivery = self._delivery_attempt()
+        delivery["review_file"].write_text("  ## **Verdict: reject**\nVERDICT: APPROVE\n")
+        with self.assertRaisesRegex(ValueError, "review file verdict is REJECT") as caught:
+            team_gate.check_delivery(**delivery)
+        self._assert_delivery_status(delivery, "needs_review", 0)
+        self.assertIsInstance(caught.exception, team_gate.GateInputError)
+        delivery["review_file"].write_text("**VERDICT: APPROVE**\nVERDICT: REJECT\n")
+        self.assertTrue(team_gate.check_delivery(**delivery)["ok"])
+        self._assert_delivery_status(delivery, "review_passed", 0)
+
+    def test_bad_paths_and_missing_fingerprint_do_not_consume_attempt(self):
+        delivery = self._delivery_attempt()
+        for args in ({"review_file": None}, {"author_log": self.root / "missing"},
+                     {"require_matching_fingerprint": True}, {"verify_evidence": 42}):
+            with self.subTest(args=args), self.assertRaises(team_gate.GateInputError):
+                team_gate.check_delivery(**{**delivery, **args})
+            self._assert_delivery_status(delivery, "needs_review", 0)
+        self.assertTrue(team_gate.check_delivery(**delivery)["ok"])
+        self._assert_delivery_status(delivery, "review_passed", 0)
+
+    def test_review_verdict_variants_and_scan_windows(self):
+        delivery = self._delivery_attempt()
+        review = delivery["review_file"]
+        window = 32 * 1024
+        for report in (
+            "VERDICT: FAIL", "- `VERDICT: FAIL`", "**VERDICT**: REJECT",
+            "VERDICT: REJECTED", "> _Verdict: fAiLeD_", "`VERDICT: REJECT`",
+            "正文" * 1000 + "\nVERDICT: REJECT",
+            ("x" * window + "\nVERDICT: FAIL\n").ljust(2 * window),
+            "x" * 70000 + "\nVERDICT: REJECT",
+            "x" * 70000 + "\n" + "VERDICT: FAIL\n".ljust(window),
+        ):
+            with self.subTest(prefix=report[:32], length=len(report)):
+                review.write_text(report)
+                with self.assertRaises(team_gate.GateInputError):
+                    team_gate.check_delivery(**delivery)
+                self._assert_delivery_status(delivery, "needs_review", 0)
+        review.write_text("VERDICT: PASS\n" + "x" * 70000 + "\nVERDICT: REJECT")
+        self.assertTrue(team_gate.check_delivery(**delivery)["ok"])
+        self._assert_delivery_status(delivery, "review_passed", 0)
+
+    def test_tail_window_ignores_partial_line(self):
+        delivery = self._delivery_attempt()
+        delivery["review_file"].write_text("x" * 70000 + "VERDICT: FAIL\n".ljust(32 * 1024))
+        self.assertTrue(team_gate.check_delivery(**delivery)["ok"])
+        self._assert_delivery_status(delivery, "review_passed", 0)
+
+    def test_invalid_status_fields_preserve_attempt(self):
+        delivery = self._delivery_attempt()
+        verification = self.root / "verify.json"
+        for data in (
+            {"all_ok": True}, {}, {"returncode": "0"}, {"returncode": False},
+            {"ok": 1}, {"ok": False, "returncode": None},
+            {"ok": True, "tests": {"returncode": 0.0}},
+        ):
+            with self.subTest(data=data):
+                verification.write_text(json.dumps(data))
+                with self.assertRaises(team_gate.GateInputError):
+                    team_gate.check_delivery(**delivery, verify_evidence=verification)
+                self._assert_delivery_status(delivery, "needs_review", 0)
+        verification.write_text(json.dumps({"tests": {"returncode": 0}}))
+        self.assertTrue(team_gate.check_delivery(**delivery, verify_evidence=verification)["ok"])
+        self._assert_delivery_status(delivery, "review_passed", 0)
+
+    def test_legacy_review_without_verdict_passes(self):
+        delivery = self._delivery_attempt()
+        delivery["review_file"].write_text("Reviewed and approved.\n")
+        self.assertTrue(team_gate.check_delivery(**delivery)["ok"])
+        self._assert_delivery_status(delivery, "review_passed", 0)
+
+    def test_failed_verification_records_failed_acceptance(self):
+        delivery = self._delivery_attempt()
+        verification = self.root / "verify.json"
+        verification.write_text(json.dumps({"ok": False, "returncode": 1}))
+        with self.assertRaisesRegex(ValueError, "must report ok=true") as caught:
+            team_gate.check_delivery(**delivery, verify_evidence=verification)
+        self.assertIs(type(caught.exception), ValueError)
+        self._assert_delivery_status(delivery, "rework", 1)
+
+    def test_same_family_review_records_failed_acceptance(self):
+        delivery = dict(self._delivery_attempt(), reviewer="claude")
+        with self.assertRaisesRegex(ValueError, "same-family review forbidden"):
+            team_gate.check_delivery(**delivery)
+        self._assert_delivery_status(delivery, "rework", 1)
 
     def test_delivery_files(self):
         self.assertTrue(team_gate.check_delivery(**self.delivery, task_kind="code")['ok'])

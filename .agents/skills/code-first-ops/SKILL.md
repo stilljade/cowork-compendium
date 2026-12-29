@@ -12,13 +12,13 @@ description: >-
 
 ## 0. 开工路由（任何任务先做，30 秒）
 
-1. **先判模式**：仅「目标做法明确 + 确定性动作 + 低返工 + 无对外影响」可单兵；视频/图像/公域内容/付费额度/跨文件改动一律走团队（1 写 + 1 跨家族只读审）。
+1. **先判模式**：目标和改法明确、可独立验证的单页面或单功能点局部修改，可由单人完成，包括同一功能所需的 2–4 个配套文件。涉及核心链路、公共基类、跨模块复杂实现、视频、图像、公开内容或付费额度时，安排写者和跨家族只读审者协作。
 2. **团队开工三步**：`python3 -B manage.py status --json` 查实时可用性 → `python3 -B manage.py sessions claim --main-cli <cli> --session-id <id>` 绑定当前主会话 → 用 `python3 -B manage.py pm start --help` 所列字段建目标卡，后续派单沿用同一 `task_id`。
 3. **PM 对交付负责**：PM 随主会话入口按 `config/team.json` 的 `pm_by_main_cli`（或 `COWORK_ACTIVE_PM`）动态确定，无静态默认 PM 兜底（桌面端主会话对应 `antigravity`，独立 CLI 执行位对应 `agy_worker`；当前成员启停与路由以第 1 节自动同步区块及 `manage.py guide --json` / `config/team.json` 为准）。低风险确定性工作由 PM 直接处理；团队任务由 PM 负责拆单、监活、跨家族复核、验收与返修。`deepseek` 在非 PM 角色时调研与复核走 `deepseek_ro`，实施走过门禁的 `deepseek_rw`（默认仅放行 `code` / `script`，限工作区内）。一切以 `config/team.json` 和运行时门禁为准，历史口头授权不构成豁免。
 4. **视频/图像默认路由**：以第 1 节受管 `TEAM_ROUTING` 区块与 `config/team.json` 的 `image` / `video` 路由为准，由实时可用成员按通道执行并配跨家族只读复核；派单前用 `pack-context` 打包最小上下文切片。
 5. **派单落地**：走 `dispatch_cli` / `start_cli_job`（或 MCP 等价接口），不得只在对话里口头声称已派单。
 6. **监活、排障与返修**：用 `python3 -B manage.py pm board --task-id <id>` 对照原始目标检查进度与全部尝试。**遵循 `fix_on_error` 遇错先修原则**：成员遇脚本、超时或工具故障必须先定位根因并修复，严禁绕开成员直接换人；仅当成员已停用（`paused`）或额度耗尽冷却中（`cooldown`）时，经 `python3 -B manage.py gate check-skip --member <成员>` 校验后才可不调度（低额度预警通过 `manage.py quota low/clear-low` 维护，不阻断派单但实时联动看板与胶囊配色）。PM 须亲自核验产物（复算数据、实跑代码、审看成片或渲染图），未达标用 `pm reject` 指明具体缺口并保留原 `task_id`。通过时 `gate check-delivery` 须传入原 `task_id` 与精确 `attempt_id`（PM 直接接手单可省 `attempt_id`）。机器检查、PM 验收与用户认可分开表述；严禁因主会话或默认 PM 身份另起同 CLI 自调。
-7. **监控与接管**：默认原生非交互流（`terminal=False`）实时写入 `state/monitor/`，用 `python3 -B manage.py monitor [--follow] [--open] [--active] [--limit 20] [--interval 1.0] [--dry-run] [--json]` 查看真实 token、缓存率与最新进度；`--open` 复用单个固定 `cowork-monitor` 窗口。需人工接手原生会话时运行 `python3 -B manage.py resume --task-id <id> [--member <m>] [--dry-run] [--json]`，校验原生会话文件/ID 后前置打开单个 Terminal 接管。
+7. **监控、围观与接管**：默认非交互派单将进度写入 `state/monitor/`。用 `python3 -B manage.py monitor --active --json` 查派单编号、用量和进度。`monitor --follow` 持续刷新，`monitor --open` 复用固定的 `cowork-monitor` 窗口。用 `python3 -B manage.py watch --attempt-id <id>` 打开只读终端，追加 `--stream` 在当前终端跟踪，`--once` 只看一次。退出围观不影响任务。接管前先用 `python3 -B manage.py resume --task-id <id> --attempt-id <id> --dry-run --json` 核对成员和会话。确认接管后去掉 `--dry-run`，运行中的任务还须显式加 `--stop-running` 或在胶囊内确认“停并接管”。排队中、尚未取得原生会话 ID 或不支持交互接管时先用围观。
 8. **任务记录与成本**：`pm start` 建卡默认仅写 `brief.md`，按需用 `python3 -B manage.py pm export-thread --task-id <id> [--out <path>] [--json]` 导出尝试记录、用量与验收意见。用 `python3 -B manage.py route --report --json` 查看首过率、平均返修轮次与每项交付净输入（历史统计仅供诊断，不自动改写推荐档位）。用 `python3 -B manage.py cleanup --dry-run` 预览失效派单与过期锁清理范围。
 
 ## 1. 团队协作硬门禁（机器真源：`config/team.json`）

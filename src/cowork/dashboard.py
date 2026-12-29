@@ -1048,11 +1048,12 @@ async def _events(request):
         await asyncio.sleep(1.0)
 
 
-def register_routes(mcp_server) -> None:
+def register_routes(mcp_server, *, start_poller: bool = False) -> None:
     from starlette.requests import Request
     from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 
-    provider_quota.ensure_poller_started()
+    if start_poller:
+        provider_quota.ensure_poller_started()
     no_store = {"Cache-Control": "no-store"}
 
     @mcp_server.custom_route("/", methods=["GET"])
@@ -1142,6 +1143,7 @@ def register_routes(mcp_server) -> None:
         return JSONResponse(data, headers=no_store)
 
     @mcp_server.custom_route("/api/resume", methods=["POST"])
+    @mcp_server.custom_route("/api/watch", methods=["POST"])
     @mcp_server.custom_route("/api/cleanup", methods=["POST"])
     async def write(request: Request):
         try:
@@ -1163,8 +1165,21 @@ def register_routes(mcp_server) -> None:
                 member = body.get("member")
                 if member is not None and (not isinstance(member, str) or not member.strip()):
                     raise ValueError("成员名无效")
-                data = await asyncio.to_thread(cli.resume_task, _task_id(body.get("task_id")),
-                                               member=member, dry_run=dry_run)
+                attempt_id = body.get("attempt_id")
+                if "attempt_id" in body and (not isinstance(attempt_id, str) or not attempt_id.strip()):
+                    raise ValueError("attempt_id 必须是非空字符串")
+                options = dict(member=member, attempt_id=attempt_id, dry_run=dry_run)
+                if request.url.path.endswith("/watch"):
+                    task_id = _task_id(body["task_id"]) if "task_id" in body else None
+                    if not (task_id or attempt_id):
+                        raise ValueError("请提供 task_id 或 attempt_id")
+                    data = await asyncio.to_thread(cli.watch_run, task_id, **options)
+                else:
+                    stop_running = body.get("stop_running", False)
+                    if not isinstance(stop_running, bool):
+                        raise ValueError("stop_running 必须是布尔值")
+                    data = await asyncio.to_thread(cli.resume_task, _task_id(body.get("task_id")),
+                                                   stop_running=stop_running, **options)
         except (ValueError, OSError, RuntimeError) as exc:
             return JSONResponse({"ok": False, "reason": str(exc)}, status_code=400)
         return JSONResponse(data, headers=no_store)

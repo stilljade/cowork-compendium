@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -198,6 +200,81 @@ class DashboardOfficialQuotaIntegrationTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"COWORK_DISABLE_PROVIDER_QUOTA": "1"}):
             self.assertEqual(provider_quota.get_cached_quotas(), {})
             self.assertFalse(provider_quota.ensure_poller_started())
+
+
+class ProviderQuotaLifecycleTests(unittest.TestCase):
+    def test_register_routes_starts_poller_only_when_requested(self) -> None:
+        with mock.patch.object(provider_quota, "ensure_poller_started") as start:
+            dashboard.register_routes(mock.Mock())
+            start.assert_not_called()
+            dashboard.register_routes(mock.Mock(), start_poller=True)
+            start.assert_called_once_with()
+
+    def test_probe_never_starts_poller(self) -> None:
+        from cowork import mcp_server
+
+        with mock.patch.object(provider_quota, "ensure_poller_started") as start, \
+             mock.patch.object(mcp_server, "probe_http_mcp", return_value={"ok": True}) as probe, \
+             mock.patch.object(mcp_server.mcp, "run") as run, mock.patch("builtins.print"):
+            with self.assertRaises(SystemExit) as caught:
+                mcp_server.run(["--probe", "--transport", "streamable-http"])
+            self.assertEqual(caught.exception.code, 0)
+            probe.assert_called_once()
+            run.assert_not_called()
+            start.assert_not_called()
+
+    def test_only_http_and_sse_start_poller_before_serving(self) -> None:
+        from cowork import mcp_server
+
+        for transport in ("stdio", "streamable-http", "sse"):
+            with self.subTest(transport=transport), \
+                 mock.patch.object(provider_quota, "ensure_poller_started") as start, \
+                 mock.patch.object(mcp_server.mcp, "run") as run:
+                if transport != "stdio":
+                    run.side_effect = lambda **kwargs: start.assert_called_once_with()
+                mcp_server.run(["--transport", transport])
+                run.assert_called_once()
+                self.assertEqual(run.call_args.kwargs["transport"], transport)
+                if transport == "stdio":
+                    start.assert_not_called()
+
+    def test_refresh_all_joins_parallel_daemon_probes_and_isolates_errors(self) -> None:
+        barrier = threading.Barrier(3, timeout=5)
+        workers = {}
+        now = time.time()
+
+        def probe(member):
+            workers[member] = threading.current_thread()
+            barrier.wait()
+            if member == "deepseek":
+                raise RuntimeError("probe failed")
+            return {"member": member, "remaining_ratio": 0.5, "fetched_ts": now}
+
+        probes = {m: (lambda member=m: probe(member)) for m in ("codex", "deepseek", "grok")}
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.dict(os.environ, {"COWORK_DISABLE_PROVIDER_QUOTA": "0", "COWORK_PROVIDER_QUOTA_CACHE": ""}), \
+             mock.patch.dict(provider_quota._PROBERS, probes), \
+             mock.patch("cowork.quota.is_member_paused", return_value=(False, "")), \
+             mock.patch("threading.excepthook") as unhandled:
+            path = Path(tmp) / "cache.json"
+            results = provider_quota.refresh_all(members=probes, path=path)
+            unhandled.assert_not_called()
+            self.assertEqual(set(workers), set(probes))
+            self.assertTrue(all(t.daemon and not t.is_alive() for t in workers.values()))
+            self.assertEqual(set(results), {"codex", "grok"})
+            self.assertEqual(provider_quota.get_cached_quotas(path=path), results)
+
+    def test_import_mcp_server_in_clean_process_does_not_start_poller(self) -> None:
+        env = dict(os.environ, PYTHONPATH=str(ROOT / "src"))
+        env.pop("COWORK_DISABLE_PROVIDER_QUOTA", None)
+        env.pop("COWORK_ENABLE_PROVIDER_QUOTA_IN_TESTS", None)
+        code = "import cowork.mcp_server, threading; print([t.name for t in threading.enumerate()])"
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", code], cwd=ROOT, env=env,
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("cowork-provider-quota-poller", proc.stdout)
 
 
 if __name__ == "__main__":

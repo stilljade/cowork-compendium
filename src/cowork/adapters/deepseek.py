@@ -311,11 +311,16 @@ class DeepSeekAdapter(ProviderAdapter):
     def build_interactive_command(
         self, *, executable, meta, cwd, session_id, resume=False, resume_file=None,
     ) -> str:
-        # 2026-12-20 用户确认：交互终端模式接受全权限（不强制降为只读）。
         meta = meta or {}
+        member = meta.get("member") or meta.get("worker")
+        mode = meta.get("mode") or meta.get("permission_mode")
+        permission = DEEPSEEK_CHANNEL_MODES.get(member, "read-only")
+        if mode in DEEPSEEK_CHANNEL_MODES.values() and mode != permission:
+            raise ValueError(f"DeepSeek 交互接管成员与读写模式冲突，拒绝接管: member={member!r}, mode={mode!r}")
         deepseek_bin = executable or "ds"
         effort = meta.get("effective_effort")
-        args = [str(deepseek_bin)]
+        # The interactive profile reads its permission from the environment.
+        args = ["env", "DEEPSEEK_TUI_BACKEND=deepseek", f"DEEPSEEK_PERMISSION_MODE={permission}", str(deepseek_bin)]
         if Path(deepseek_bin).name == "deepseek":
             args.extend(["--profile", "deepseek-tui"])
         if effort:

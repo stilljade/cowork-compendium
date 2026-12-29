@@ -717,8 +717,9 @@ def _stream_monitor_handler(
         if not protocol:
             return
         summary, session_id = monitor.summarize_stream_line(protocol, line)
-        if session_id:
+        if session_id and discovered.get("session_id") != session_id:
             discovered["session_id"] = session_id
+            _monitor_call(monitor.record_run_session, attempt_id, session_id)
         if summary:
             _monitor_call(
                 monitor.record_run_progress,
@@ -1292,6 +1293,7 @@ def _dispatch_bound_cli(
         monitor_attempt,
         task_id=normalized_task,
         member=member,
+        protocol=protocol,
         worker=spec.get("member_id") or member,
         role=role,
         model=meta.get("model"),
@@ -1305,6 +1307,19 @@ def _dispatch_bound_cli(
     )
     def _record_bound_pid(child_pid: int) -> None:
         _monitor_call(monitor.record_run_pid, monitor_attempt, child_pid)
+
+    def _record_bound_session(sid: str) -> None:
+        if discovered.get("session_id") == sid:
+            return
+        discovered["session_id"] = sid
+        _monitor_call(monitor.record_run_session, monitor_attempt, sid)
+
+    def _takeover_session() -> tuple[bool, str | None]:
+        if not _monitor_call(monitor.is_run_takeover, monitor_attempt):
+            return False, None
+        # AGY can expose the conversation only through the PID-specific log.
+        sid = discovered.get("session_id") or (monitor.get_run(monitor_attempt) or {}).get("session_id")
+        return True, sid
 
     def _record_lock_wait(details: dict[str, Any]) -> None:
         _monitor_call(monitor.record_run_queued, monitor_attempt, **details)
@@ -1347,6 +1362,8 @@ def _dispatch_bound_cli(
             reviewer=reviewer,
             on_stdout_line=handler,
             on_process_start=_record_bound_pid,
+            on_session=_record_bound_session,
+            takeover_session=_takeover_session,
             on_lock_wait=_record_lock_wait,
             on_lock_acquired=_record_lock_acquired,
         )
@@ -1361,16 +1378,9 @@ def _dispatch_bound_cli(
         )
         raise
     session_id = discovered.get("session_id")
-    if session_id is None and normalized_task is not None:
-        try:
-            rows = sessions.list_task_sessions(task_id=normalized_task, worker=member)
-            if rows:
-                session_id = rows[0].get("session_id")
-        except (ValueError, OSError):
-            pass
     outcome = _outcome_from_text(result)
     error = None
-    if outcome != "ok" and isinstance(result, str):
+    if outcome not in ("ok", "stopped") and isinstance(result, str):
         error = result[:500]
     _monitor_call(
         monitor.record_run_end,
@@ -1440,6 +1450,8 @@ def _dispatch_bound_cli_impl(
     reviewer: str | None = None,
     on_stdout_line: Callable[[str], None] | None = None,
     on_process_start: Callable[[int], None] | None = None,
+    on_session: Callable[[str], None] | None = None,
+    takeover_session: Callable[[], tuple[bool, str | None]] | None = None,
     on_lock_wait: Callable[[dict[str, Any]], None] | None = None,
     on_lock_acquired: Callable[[], None] | None = None,
 ) -> tuple[str, dict[str, Any] | None]:
@@ -1485,6 +1497,8 @@ def _dispatch_bound_cli_impl(
                     rebuilt_reason = f"task_id_changed:{bound_task or 'unset'}->{normalized_task_id or 'unset'}"
                     resume_id = None
             current_resume = resume_id if sessions.is_valid_session_id(resume_id) else None
+            if current_resume and on_session:
+                on_session(current_resume)
             if current_resume is not None and task_record is None:
                 locks.enter_context(sessions.dispatch_session_lock(
                     protocol, current_resume, task_id=normalized_task_id, member=member,
@@ -1499,6 +1513,8 @@ def _dispatch_bound_cli_impl(
             ) -> None:
                 parsed = parsed or {}
                 usage = parsed.get("usage")
+                if on_session:
+                    on_session(session_id)
                 measured_context = parsed.get("context_tokens")
                 if not adapter.uses_parsed_context_tokens:
                     measured_context = sessions.explicit_context_tokens(usage)
@@ -1514,6 +1530,8 @@ def _dispatch_bound_cli_impl(
                         note = "adopted" if adopted and status == "completed" else "resumed"
                     if recovery_code:
                         note = f"{note}; auto_resume:{recovery_code}" if note else f"auto_resume:{recovery_code}"
+                    if status == "stopped":
+                        note = "takeover_stopped"
                     sessions.record_task_session(
                         normalized_task_id, member=member, worker_member=worker_member,
                         protocol=protocol, mode=mode, cwd=cwd, session_id=session_id,
@@ -1544,6 +1562,8 @@ def _dispatch_bound_cli_impl(
             deadline = time.monotonic() + timeout_sec if recover_pi and timeout_sec is not None else None
             for attempt in range(2):
                 fresh_id = str(uuid.uuid4()) if adapter.needs_fresh_session_id and not current_resume else None
+                if fresh_id and on_session:
+                    on_session(fresh_id)
                 with tempfile.TemporaryDirectory(prefix="cowork-session-") as tmpdir:
                     output_file = str(Path(tmpdir) / "output.txt") if adapter.uses_output_file else None
                     session_spec = {
@@ -1613,6 +1633,14 @@ def _dispatch_bound_cli_impl(
                         if task_record is not None or recovery_code:
                             return failed_resume(f"启动 {member} 失败: {exc!r}", {"usage": failed_pi_usage})
                         return f"[ERROR] 启动 {member} 失败: {exc!r}", None
+                    # A worker may handle SIGTERM gracefully and return zero.
+                    if takeover_session is not None:
+                        stopped, sid = takeover_session()
+                        if stopped:
+                            sid = sid or current_resume or fresh_id
+                            if sessions.is_valid_session_id(sid):
+                                persist(sid, status="stopped")
+                            return f"[STOPPED] {member} 已停止后台，交由 Terminal 接管", failed_pi_usage
                     if recover_pi:
                         parsed = adapter.parse_headless_output(
                             res.stdout, output_file=output_file, sessions=sessions,
@@ -1994,6 +2022,7 @@ def _dispatch_deepseek_headless(
                 task_id=task_id,
                 member=member,
                 worker="deepseek",
+                protocol="deepseek",
                 role=_attempt_role(member, task_kind=task_kind, source=source),
                 model=meta.get("model"),
                 effort=meta.get("effective_effort"),
@@ -2021,9 +2050,13 @@ def _dispatch_deepseek_headless(
                     on_process_start=_record_deepseek_pid,
                 )
                 stdout = result.stdout
-                _, final_text = _extract_deepseek_final_text(stdout, result.returncode)
-                outcome = _outcome_from_text(final_text) if result.returncode == 0 else "error"
-                error = None if outcome == "ok" else final_text
+                if _monitor_call(monitor.is_run_takeover, attempt_id):
+                    outcome, error = "stopped", None
+                    final_text = f"[STOPPED] {member} 已停止后台，交由 Terminal 接管"
+                else:
+                    _, final_text = _extract_deepseek_final_text(stdout, result.returncode)
+                    outcome = _outcome_from_text(final_text) if result.returncode == 0 else "error"
+                    error = None if outcome == "ok" else final_text
                 if resume_id and error and (stderr := (result.stderr or "").strip()):
                     error = f"{error} {stderr[:300]}"
                     unknown_session = sessions.is_resume_failure(result.returncode, None, stderr)
@@ -2044,7 +2077,9 @@ def _dispatch_deepseek_headless(
                 monitor_session_id = next(iter(ids))
             if task_id is not None:
                 session_id = resume_id
-                if len(ids) > 1 or (resume_id and ids and ids != {resume_id}):
+                if outcome == "stopped":
+                    session_id = resume_id or monitor_session_id
+                elif len(ids) > 1 or (resume_id and ids and ids != {resume_id}):
                     outcome, error = "error", "DeepSeek 返回的 sessionId 不一致"
                     final_text = f"[ERROR] {error}"
                     usage = {}
@@ -2053,7 +2088,7 @@ def _dispatch_deepseek_headless(
                 elif outcome == "ok":
                     outcome, error = "error", "DeepSeek 未返回可核验的 sessionId，无法登记任务会话"
                     final_text = f"[ERROR] {error}"
-                if resume_id and outcome != "ok":
+                if resume_id and outcome not in ("ok", "stopped"):
                     final_text = f"[ERROR] {_strict_resume_error(resume_id, error or final_text)}"
                 if session_id is not None:
                     try:
@@ -2067,7 +2102,9 @@ def _dispatch_deepseek_headless(
                             model=meta["model"], effort=meta["effective_effort"],
                             session_file=str(path) if path else None, prompt_chars=len(instruction),
                             usage=usage or None, context_tokens=sessions.explicit_context_tokens(usage),
-                            error=error, note="resumed" if resume_id else rebuilt_reason,
+                            error=error, note="takeover_stopped" if outcome == "stopped" else (
+                                "resumed" if resume_id else rebuilt_reason
+                            ),
                             owner_main=main_identity,
                         )
                         monitor_session_id = session_id
@@ -2479,6 +2516,7 @@ def dispatch_cli(
         attempt_id,
         task_id=sessions.normalize_task_id(task_id),
         member=member,
+        protocol=one_shot_protocol,
         worker=spec.get("member_id") or member,
         role=_attempt_role(member, task_kind=task_kind, source="dispatch_cli"),
         model=meta.get("model"),

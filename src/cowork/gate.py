@@ -41,6 +41,15 @@ VISUAL_CHANNELS = WEB_CHANNELS
 ALL_DISPATCH_CHANNELS = sorted(WEB_CHANNELS | {"local_cli"})
 PLATFORMS = ("generic", "blog", "social")
 FALLBACK_REASONS = ("quota_exhausted", "web_unavailable", "auth_or_captcha")
+_REVIEW_WINDOW = 32 * 1024
+_REVIEW_VERDICT = re.compile(
+    r"^[#*_>`\s-]*VERDICT[*_`\s]*:[*_`\s]*(APPROVED?|PASS(?:ED)?|REJECT(?:ED)?|FAIL(?:ED)?)(?=\b|_)",
+    re.IGNORECASE,
+)
+
+
+class GateInputError(ValueError):
+    """A delivery input the caller can correct without consuming the attempt."""
 
 
 def evidence(path: str | Path | None) -> bool:
@@ -273,8 +282,39 @@ def check_review(
             raise ValueError(f"{task_kind} does not permit fallback")
         receipt = json_evidence(web_receipt_path)
         if not _valid_receipt(receipt, author, task_kind, expected_task_id, expected_frozen_file):
-            raise ValueError("Web-first review requires a valid Web JSON receipt matching the author")
+            raise GateInputError("Web-first review requires a valid Web JSON receipt matching the author")
     return {"ok": True}
+
+
+def _first_verdict(chunk: bytes) -> str | None:
+    for line in chunk.decode("utf-8-sig", errors="replace").splitlines():
+        match = _REVIEW_VERDICT.match(line)
+        if match:
+            return match[1].upper()
+    return None
+
+
+def _review_verdict(path: Path) -> str | None:
+    try:
+        with path.open("rb") as review:
+            size = review.seek(0, 2)
+            review.seek(0)
+            head = review.read(size if size <= 2 * _REVIEW_WINDOW else _REVIEW_WINDOW)
+            if head.startswith(b"[ERROR]"):
+                raise GateInputError("review file appears to be an error log, not a review")
+            verdict = _first_verdict(head)
+            if verdict or size <= 2 * _REVIEW_WINDOW:
+                return verdict
+            # Check the preceding byte so a complete first line is retained.
+            review.seek(size - _REVIEW_WINDOW - 1)
+            preceding = review.read(1)
+            tail = review.read(_REVIEW_WINDOW)
+            if preceding not in (b"\n", b"\r"):
+                boundary = re.search(rb"[\r\n]", tail)
+                tail = tail[boundary.end():] if boundary else b""
+            return _first_verdict(tail)
+    except OSError as exc:
+        raise GateInputError("could not read review file") from exc
 
 
 def _check_delivery_impl(
@@ -302,29 +342,35 @@ def _check_delivery_impl(
 ) -> dict[str, Any]:
     team = load_team() if team is None else team
     if not nonempty(task_kind) or task_kind not in get_kinds():
-        raise ValueError("unknown task kind")
+        raise GateInputError("unknown task kind")
     result = check_role(author, reviewer, pm, fallback_reason, fallback_evidence, team,
                         main_cli=main_cli, main_session_id=main_session_id)
     author, reviewer = result["author"], result["reviewer"]
-    files = (
-        ("brief", Path(task_dir) / "brief.md"),
-        ("author log", Path(author_log)),
-        ("review file", Path(review_file)),
-    )
+    try:
+        files = (
+            ("brief", Path(task_dir) / "brief.md"),
+            ("author log", Path(author_log)),
+            ("review file", Path(review_file)),
+        )
+    except TypeError as exc:
+        raise GateInputError("task directory, author log and review file must be paths") from exc
     thread = Path(task_dir) / "thread.md"
     if thread.is_symlink() or thread.exists():
         files += (("thread", thread),)
     for label, path in files:
         if not evidence(path):
-            raise ValueError(label + " must be a nonempty regular non-symlink file")
+            raise GateInputError(label + " must be a nonempty regular non-symlink file")
     for idx, (label, path) in enumerate(files):
         for other_label, other_path in files[idx + 1 :]:
-            if path.samefile(other_path):
-                raise ValueError(label + " and " + other_label + " must be different files")
-    with Path(review_file).open("rb") as review:
-        error_prefix = b"[ERROR]"
-        if review.readline(len(error_prefix)) == error_prefix:
-            raise ValueError("review file appears to be an error log, not a review")
+            try:
+                same_file = path.samefile(other_path)
+            except OSError as exc:
+                raise GateInputError(f"could not compare {label} and {other_label}") from exc
+            if same_file:
+                raise GateInputError(label + " and " + other_label + " must be different files")
+    verdict = _review_verdict(Path(review_file))
+    if verdict and verdict.startswith(("REJECT", "FAIL")):
+        raise GateInputError(f"review file verdict is {verdict}; pass the approving review for this attempt")
     if task_kind in get_kinds(TaskGroup.WEB_FIRST.value):
         check_review(
             task_kind=task_kind,
@@ -339,14 +385,14 @@ def _check_delivery_impl(
             chatgpt_web_evidence=chatgpt_web_evidence,
         )
     if require_matching_fingerprint and verify_evidence is None:
-        raise ValueError("verification evidence with workspace fingerprint is required")
+        raise GateInputError("verification evidence with workspace fingerprint is required")
     if verify_evidence is not None:
         try:
             data = json_evidence(verify_evidence)
-        except RecursionError:
+        except (RecursionError, TypeError):
             data = None
         if data is None:
-            raise ValueError("verification evidence must be a nonempty regular non-symlink JSON object file")
+            raise GateInputError("verification evidence must be a nonempty regular non-symlink JSON object file")
         if require_matching_fingerprint:
             from .cli import workspace_fingerprint
             recorded = data.get("workspace_fingerprint")
@@ -358,13 +404,17 @@ def _check_delivery_impl(
                 or re.fullmatch(r"[0-9a-f]{64}", recorded["dirty_sha256"]) is None
                 or type(recorded.get("dirty_files")) is not int or recorded["dirty_files"] < 0
                 or type(current.get("dirty_files")) is not int or current["dirty_files"] < 0
-                or any(recorded[k] != current[k] for k in ("git_head", "dirty_sha256", "dirty_files"))):
-                raise ValueError("verification evidence workspace fingerprint is missing, invalid or mismatched")
+                or any(recorded[k] != current.get(k) for k in ("git_head", "dirty_sha256", "dirty_files"))):
+                raise GateInputError("verification evidence workspace fingerprint is missing, invalid or mismatched")
         tests = data.get("tests")
-        top_rc = data.get("returncode")
-        tests_rc = tests.get("returncode") if isinstance(tests, dict) else None
-        is_zero_rc = lambda rc: isinstance(rc, int) and not isinstance(rc, bool) and rc == 0
-        if not (data.get("ok") is True or is_zero_rc(top_rc) or is_zero_rc(tests_rc)):
+        codes = [obj["returncode"] for obj in (data, tests) if isinstance(obj, dict) and "returncode" in obj]
+        if "ok" not in data and not codes:
+            raise GateInputError("verification evidence requires ok, returncode or tests.returncode")
+        if "ok" in data and type(data["ok"]) is not bool:
+            raise GateInputError("verification evidence ok must be a boolean")
+        if any(type(code) is not int for code in codes):
+            raise GateInputError("verification evidence returncode must be an integer (top-level or in tests)")
+        if data.get("ok") is not True and 0 not in codes:
             raise ValueError("verification evidence must report ok=true or returncode=0 (top-level or in tests)")
     return result
 
@@ -406,6 +456,8 @@ def _record_acceptance(args, kwargs, outcome: str, reason: str | None) -> None:
 def check_delivery(*args, **kwargs):
     try:
         result = _check_delivery_impl(*args, **kwargs)
+    except (GateInputError, TypeError):
+        raise
     except Exception as exc:
         _record_acceptance(args, kwargs, "failed", str(exc))
         raise

@@ -32,24 +32,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 TEXT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
-        "private_nickname",
-        re.compile(r"小笼包|小汉堡|大米饭|大豆包|小豆包|码伴|克劳德|可乐"),
-    ),
-    (
-        "pinyin_member_id",
-        re.compile(
-            r"(xiaolongbao|xiaohanbao|damifan|kele|dadoubao|xiaodoubao|maban|kelaode)",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "legacy_identity_or_path",
-        re.compile(r"HelloJiada|/Users/jade|com\.jade\.", re.IGNORECASE),
-    ),
-    (
         "private_domain_term",
         re.compile(
-            r"workspace_cli|6 personal projects|个人项目运维手册|双端工程|toutiao|xiaohongshu|feishu|~/.codex|ds deepseek|省着用",
+            r"workspace_cli|6 personal projects|个人项目运维手册|双端工程|toutiao|xiaohongshu|feishu|~/.codex|ds deepseek",
             re.IGNORECASE,
         ),
     ),
@@ -61,6 +46,60 @@ TEXT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
 )
+
+# Keep private labels out of the published source and fixtures. Values are
+# SHA-256 digests of case-folded literals. Index by first character and length
+# to check substrings (including file names) without hashing every suffix.
+_PRIVATE_LABELS = {
+    ("小", 3, "cba7c9df1efc2f15630fb3581a6693d7fd828b69356ef00b25b6db7fb0f321fe"): "private_nickname",
+    ("小", 3, "ac43510c83a07f0ba4d7e65ea1af4784b5ecfe484e3c24fd98b2995c3776780e"): "private_nickname",
+    ("大", 3, "c65f4be0264f8cc508ce16cd45ff74b2af3c7977da4eaee81d3da514f37c62e1"): "private_nickname",
+    ("大", 3, "013837988a56f66bf93c8fc9e9f39aef08f930b397c4ebf35751153ff7ce4f70"): "private_nickname",
+    ("小", 3, "86bab955b0d6c2015c15c2610bd1400773d78072a2d681dcf6d0e9459d2079cc"): "private_nickname",
+    ("码", 2, "e18bb393c1766c2704cf190ad18dbbce4caea0d1f1c80445c794844b26038b69"): "private_nickname",
+    ("克", 3, "1ecf2a7d1debfc446052f82bae68341478a1921587d9f2b21a0f7f4085a67265"): "private_nickname",
+    ("可", 2, "dbe286d922bc4d3103523de25a69c0716b5fe1ef21ff1945fa6572b988ea4cf7"): "private_nickname",
+    ("x", 11, "46ae5fdcfc9b5b9bde14f34fde67897d1734b5589dfb0c7fcfcc5ba337ccb485"): "pinyin_member_id",
+    ("x", 10, "4749c94dad5217739bd505eaadd4716cccd1f754e923a246da2ef353a1b93548"): "pinyin_member_id",
+    ("d", 7, "bf1750ed925cc58280a393bfe05a1c1b79d8198fdd591d726ea59357334a1057"): "pinyin_member_id",
+    ("k", 4, "609c84dbdbe0e411088316dd4045468024c80822381184ca73d12b32e2791a4e"): "pinyin_member_id",
+    ("d", 8, "2ac6a3346b7799c1062dffe92e7f36bfb7fdf4dd63c167253d2e37ba28d4bd3d"): "pinyin_member_id",
+    ("x", 10, "5f7f42b85595f308e22eeb59059ea75a7807c5f6f0b78e5b9d54d62164130171"): "pinyin_member_id",
+    ("m", 5, "c95d1480d690595ef56bb7d5e437a8988d6055c57df19bdbfe983c4d94bf0de8"): "pinyin_member_id",
+    ("k", 7, "8a4972e3b53cab7388816d2064813f5a6828beed73eea21f32927f832679e7c3"): "pinyin_member_id",
+    ("h", 10, "abd839cd3cdd8a7f700b9042906c17d7f01572eff45ad880f71c2810f5489f38"): "legacy_identity_or_path",
+    ("/", 11, "327804138ecb60f82280ad7f4608713623eeb261c41abb40dbcbeae1bfa466c9"): "legacy_identity_or_path",
+    ("c", 9, "f9c7dbb5af471d914f6d47bf309ce8b89c0373f8d0fab4dc79f6c575586808b3"): "legacy_identity_or_path",
+    ("省", 3, "ab57574c25a30dfc88a0329aa79749f176d93c71a5e681d49b2799a3b158f5b1"): "private_domain_term",
+}
+
+
+def _literal_index(labels):
+    index = {}
+    for (initial, length, digest), category in labels.items():
+        index.setdefault(initial, {}).setdefault(length, {})[digest] = category
+    return index
+
+
+_LITERAL_INDEX = _literal_index(_PRIVATE_LABELS)
+
+
+def _blocked_terms(text: str):
+    for category, pattern in TEXT_RULES:
+        for match in pattern.finditer(text):
+            yield category, match.group(0)
+    for start, char in enumerate(text):
+        candidates = _LITERAL_INDEX.get(char.casefold())
+        if not candidates:
+            continue
+        for length, digests in candidates.items():
+            value = text[start:start + length]
+            if len(value) != length:
+                continue
+            digest = hashlib.sha256(value.casefold().encode("utf-8", "surrogatepass")).hexdigest()
+            if category := digests.get(digest):
+                yield category, value
+
 
 # The auditor contains the blocklist literals themselves; only that exact file
 # is exempt from its own content scan. Negative-test fixture lines in the two
@@ -235,18 +274,17 @@ def _read_text(path: Path) -> str | None:
 
 def _scan_line(rel_path: str, line_no: int, line: str) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
-    for category, pattern in TEXT_RULES:
-        for match in pattern.finditer(line):
-            findings.append(
-                {
-                    "kind": "blocked_term",
-                    "category": category,
-                    "path": rel_path,
-                    "line": line_no,
-                    "match": match.group(0),
-                    "message": f"blocked {category}: {match.group(0)!r}",
-                }
-            )
+    for category, value in _blocked_terms(line):
+        findings.append(
+            {
+                "kind": "blocked_term",
+                "category": category,
+                "path": rel_path,
+                "line": line_no,
+                "match": value,
+                "message": f"blocked {category}: {value!r}",
+            }
+        )
     return findings
 
 
@@ -267,18 +305,17 @@ def _scan_content(rel_path: str, path: Path) -> list[dict[str, Any]]:
 
 def _scan_path(rel_path: str) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
-    for category, pattern in TEXT_RULES:
-        for match in pattern.finditer(rel_path):
-            findings.append(
-                {
-                    "kind": "blocked_path",
-                    "category": category,
-                    "path": rel_path,
-                    "line": None,
-                    "match": match.group(0),
-                    "message": f"blocked {category} in path: {match.group(0)!r}",
-                }
-            )
+    for category, value in _blocked_terms(rel_path):
+        findings.append(
+            {
+                "kind": "blocked_path",
+                "category": category,
+                "path": rel_path,
+                "line": None,
+                "match": value,
+                "message": f"blocked {category} in path: {value!r}",
+            }
+        )
     return findings
 
 

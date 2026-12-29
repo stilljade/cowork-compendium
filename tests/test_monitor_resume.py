@@ -7,11 +7,13 @@ import io
 import json
 import os
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -501,6 +503,538 @@ class MonitorCliTests(unittest.TestCase):
             opened.assert_called_once()
             self.assertIn(f"resume {codex_sid}", opened.call_args.args[0])
             self.assertTrue(opened.call_args.kwargs.get("activate"))
+
+
+class RunningTakeoverTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(patch.dict(os.environ, {
+            "COWORK_ACTIVE_PM": "antigravity",
+            "COWORK_CODEX_SESSIONS_DIR": str(self.root / "rollouts"),
+            "COWORK_AGY_LOG_DIR": str(self.root / "agy"),
+            "COWORK_SESSIONS_FILE": str(self.root / "bindings.json"),
+            "COWORK_TASK_SESSIONS_FILE": str(self.root / "tasks.json"),
+            "COWORK_QUOTA_FILE": str(self.root / "quota.json"),
+            "COWORK_USAGE_FILE": str(self.root / "usage.jsonl"),
+        }))
+        patch_unpaused_team(self)
+        self.logs = monitor._monitor_dir()
+        self.opened = self.enterContext(patch.object(cli.terminal_io, "open_new_terminal", return_value={}))
+        self.enterContext(patch.object(dispatch, "resolve_bin", side_effect=lambda name, **kw: f"/fake/{name}"))
+
+    def start(self, aid="a", member="codex_ro", sid="first-sid", **overrides):
+        options = dict(task_id="task", member=member, session_id=sid, cwd=str(self.root), pid=os.getpid())
+        return monitor.record_run_start(aid, **{**options, **overrides})
+
+    def child(self, *, group=True):
+        proc = subprocess.Popen([sys.executable, "-B", "-c", "import time; time.sleep(30)"],
+                                start_new_session=group, cwd=self.root)
+        def cleanup():
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=5)
+        self.addCleanup(cleanup)
+        return proc
+
+    def test_initial_session_and_takeover_events_are_idempotent(self):
+        row = self.start(sid=None, protocol="codex")
+        self.assertEqual(row["launcher_pid"], os.getpid())
+        self.assertIsNone(row["child_pid"])
+        self.assertIsNone(monitor.record_run_session("a", "../bad"))
+        handler = dispatch._stream_monitor_handler("a", "codex", {})
+        with patch.object(monitor, "summarize_stream_line", return_value=(None, "stream-id")):
+            handler("empty summary")
+        self.assertEqual(monitor.get_run("a")["session_id"], "stream-id")
+        with patch.object(monitor, "_write_runs") as write:
+            monitor.record_run_session("a", "stream-id")
+            write.assert_not_called()
+        self.assertEqual(monitor.find_matching_runs(member="codex", task_id="task")[0]["protocol"], "codex")
+        self.assertFalse(monitor.find_matching_runs(member="agy_worker", attempt_id="a"))
+        self.assertIsNone(monitor.get_run("missing"))
+        self.assertFalse(monitor.is_run_takeover("a"))
+        self.assertIsNotNone(monitor.mark_run_takeover("a")["takeover_at"])
+        self.assertTrue(monitor.is_run_takeover("a"))
+        self.assertIsNone(monitor.mark_run_takeover("a"))
+        events = [json.loads(line)["event"] for line in (self.logs / "events.jsonl").read_text().splitlines()]
+        self.assertEqual(events, ["start", "session", "takeover_stop"])
+        self.assertIn("takeover_stop", (self.logs / "live.log").read_text())
+
+    def test_first_live_preview_refusal_then_real_child_group_exit_and_index(self):
+        proc = self.child()
+        self.start(mode="read-only")
+        row = monitor.record_run_pid("a", proc.pid)
+        self.assertEqual(row["pid"], row["child_pid"])
+        self.assertEqual(row["launcher_pid"], os.getpid())
+        preview = cli.resume_task("task", member="codex", attempt_id="a", dry_run=True, stop_running=True)
+        self.assertTrue(preview["running"] and preview["can_stop_and_takeover"])
+        self.assertEqual((preview["source"], preview["attempt_id"], preview["pid"]), ("monitor", "a", proc.pid))
+        self.assertIn("-s read-only", preview["command"])
+        self.assertNotIn("workspace-write", preview["command"])
+        with self.assertRaisesRegex(ValueError, "--stop-running"):
+            cli.resume_task("task")
+        self.opened.assert_not_called()
+        self.assertIsNone(proc.poll())
+        self.assertFalse(monitor.is_run_takeover("a"))
+        def assert_exited(*args, **kwargs):
+            self.assertFalse(monitor._pid_alive(proc.pid))
+            return {}
+        self.opened.side_effect = assert_exited
+        with redirect_stdout(io.StringIO()) as out:
+            code = cli.main(["resume", "--task-id", "task", "--attempt-id", "a", "--stop-running", "--json"])
+        self.assertEqual(code, 0, out.getvalue())
+        result = json.loads(out.getvalue())
+        self.assertEqual(proc.wait(timeout=2), -signal.SIGTERM)
+        self.assertTrue(result["stopped_running"])
+        self.assertEqual(result["stopped_pid"], proc.pid)
+        self.assertEqual(monitor.get_run("a")["takeover_pid"], proc.pid)
+        self.opened.assert_called_once_with(preview["command"], activate=True)
+        [saved] = sessions.list_task_sessions(task_id="task")
+        self.assertEqual((saved["status"], saved["last_note"], saved["last_error"], saved["session_id"]),
+                         ("stopped", "takeover_stopped", None, "first-sid"))
+
+    def test_legacy_pid_requires_matching_executable_before_signalling(self):
+        proc = self.child(group=False)
+        self.start(pid=proc.pid)
+        path = self.logs / "runs.json"
+        raw = json.loads(path.read_text())
+        for key in ("child_pid", "launcher_pid", "protocol"):
+            raw["runs"][0].pop(key)
+        path.write_text(json.dumps(raw))
+        real_run = subprocess.run
+        def command_probe(command):
+            def probe(argv, **kw):
+                if argv == ["ps", "-o", "command=", "-p", str(proc.pid)]:
+                    return subprocess.CompletedProcess(argv, 0, command, "")
+                return real_run(argv, **kw)  # Preserve real ps stat= zombie checks on Linux.
+            return patch.object(cli.subprocess, "run", side_effect=probe)
+        with command_probe("/usr/bin/python3 manage.py mcp-server --member codex"), \
+             patch.object(cli, "_stop_worker") as stop:
+            self.assertFalse(cli.resume_task("task", dry_run=True)["can_stop_and_takeover"])
+            with self.assertRaisesRegex(ValueError, "PID"):
+                cli.resume_task("task", stop_running=True)
+            stop.assert_not_called()
+        self.assertIsNone(proc.poll())
+        self.assertFalse(monitor.is_run_takeover("a"))
+        with command_probe("/usr/local/bin/node /usr/local/bin/codex exec --json"):
+            self.assertEqual(cli.resume_task("task", stop_running=True)["stopped_pid"], proc.pid)
+        self.assertEqual(proc.wait(timeout=2), -signal.SIGTERM)
+
+    def test_launcher_current_parent_queue_and_missing_session_are_never_stopped(self):
+        self.start()
+        with patch.object(cli, "_stop_worker") as stop, patch.object(monitor, "_pid_alive", return_value=True):
+            for pid in (None, os.getpid(), os.getppid()):
+                if pid:
+                    monitor.record_run_pid("a", pid)
+                with self.assertRaisesRegex(ValueError, "PID"):
+                    cli.resume_task("task", stop_running=True)
+            monitor.record_run_queued("a", holder_pid=os.getpid())
+            self.assertFalse(cli.resume_task("task", dry_run=True)["can_stop_and_takeover"])
+            with self.assertRaisesRegex(ValueError, "排队"):
+                cli.resume_task("task", stop_running=True)
+            self.start(sid=None)
+            with self.assertRaisesRegex(ValueError, "初始化会话.*围观"):
+                cli.resume_task("task", stop_running=True)
+            stop.assert_not_called()
+        self.assertFalse(monitor.is_run_takeover("a"))
+        self.opened.assert_not_called()
+
+    def test_force_kill_timeout_does_not_open_terminal(self):
+        proc = self.child()
+        self.start()
+        monitor.record_run_pid("a", proc.pid)
+        with patch.object(cli.os, "killpg") as signal_group, \
+             patch.object(cli.time, "monotonic", side_effect=[0, 4, 5, 6]):
+            with self.assertRaisesRegex(ValueError, "未退出"):
+                cli.resume_task("task", stop_running=True)
+        self.assertEqual([c.args for c in signal_group.call_args_list],
+                         [(proc.pid, signal.SIGTERM), (proc.pid, signal.SIGKILL)])
+        self.assertFalse(monitor.is_run_takeover("a"))
+        self.opened.assert_not_called()
+
+    def test_reused_pid_or_parent_change_is_never_signalled(self):
+        proc = self.child()
+        self.start(pid=os.getppid())
+        monitor.record_run_pid("a", proc.pid)
+        with self.assertRaisesRegex(ValueError, "PID"):
+            cli.resume_task("task", stop_running=True)
+        self.start()
+        monitor.record_run_pid("a", proc.pid)
+        with patch.object(monitor, "worker_parent_matches", side_effect=[True, False]), \
+             patch.object(cli.os, "killpg") as signal_group:
+            with self.assertRaisesRegex(ValueError, "归属"):
+                cli.resume_task("task", stop_running=True)
+            signal_group.assert_not_called()
+        self.assertFalse(monitor.is_run_takeover("a"))
+        self.assertIsNone(proc.poll())
+        self.opened.assert_not_called()
+
+    def start_legacy_without_session(self, **options):
+        self.start("b", sid=None, **options)
+        path = self.logs / "runs.json"
+        data = json.loads(path.read_text())
+        run = next(row for row in data["runs"] if row["attempt_id"] == "b")
+        for key in ("child_pid", "launcher_pid", "protocol"):
+            run.pop(key)
+        path.write_text(json.dumps(data))
+
+    def test_history_crash_and_same_member_session_fallback(self):
+        self.start()
+        monitor.record_run_end("a", outcome="aborted")
+        preview = cli.resume_task("task", attempt_id="a")
+        self.assertFalse(preview["running"])
+        self.assertEqual(preview["source"], "monitor")
+        self.assertIn("resume first-sid", preview["command"])
+        self.opened.assert_called_once_with(preview["command"], activate=True)
+        sessions.record_task_session("task", member="codex_ro", protocol="codex",
+                                     session_id="from-index", cwd=str(self.root))
+        self.start_legacy_without_session(cwd=str(self.root / "subdir" / ".."))
+        self.assertEqual(cli.resume_task("task", dry_run=True)["session_id"], "from-index")
+        with self.assertRaisesRegex(ValueError, "后台进程"):
+            cli.resume_task("task", attempt_id="a")
+        self.opened.assert_called_once()
+
+    def test_legacy_missing_session_rejects_each_scope_mismatch(self):
+        scope = dict(cwd=str(self.root), mode="read-only", model="model-a", effort="low")
+        sessions.record_task_session("task", member="codex_ro", protocol="codex", session_id="old-sid", **scope)
+        for key, value in (("cwd", str(self.root / "other")), ("mode", "workspace-write"),
+                           ("model", "model-b"), ("effort", "high")):
+            with self.subTest(field=key):
+                self.start_legacy_without_session(**{**scope, key: value})
+                with self.assertRaisesRegex(ValueError, "仍在初始化会话中"):
+                    cli.resume_task("task", dry_run=True)
+        self.opened.assert_not_called()
+
+    def test_fresh_or_escalated_run_never_adopts_old_session_or_stops_child(self):
+        sessions.record_task_session("task", member="codex_ro", protocol="codex", session_id="old-sid",
+                                     cwd=str(self.root), mode="read-only", model="model-a", effort="low")
+        proc = self.child()
+        for effort in ("low", "high"):
+            with self.subTest(effort=effort), patch.object(cli, "_stop_worker") as stop:
+                self.start("b", sid=None, mode="read-only", model="model-a", effort=effort)
+                with self.assertRaisesRegex(ValueError, "仍在初始化会话中"):
+                    cli.resume_task("task", dry_run=True)
+                monitor.record_run_pid("b", proc.pid)
+                for options in ({"dry_run": True}, {"stop_running": True}):
+                    with self.assertRaisesRegex(ValueError, "仍在初始化会话中"):
+                        cli.resume_task("task", **options)
+                stop.assert_not_called()
+                self.assertIsNone(proc.poll())
+                self.assertIsNone(monitor.get_run("b")["session_id"])
+                self.assertFalse(monitor.is_run_takeover("b"))
+        self.opened.assert_not_called()
+
+    def test_paused_quick_and_native_permission_file_checks_before_stop(self):
+        self.start()
+        with patch.object(cli.quota, "is_member_paused", return_value=(True, "test")):
+            with self.assertRaisesRegex(ValueError, "已暂停"):
+                cli.resume_task("task", stop_running=True)
+        self.start(member="aws_quick", sid=None)
+        with self.assertRaisesRegex(ValueError, "quick.*围观"):
+            cli.resume_task("task", dry_run=True)
+        self.start(member="deepseek_ro")
+        command = cli.resume_task("task", dry_run=True)["command"]
+        self.assertIn("DEEPSEEK_PERMISSION_MODE=read-only", command)
+        for member in ("codex_ro", "deepseek_ro", "agy_ro"):
+            self.start(member=member, mode="workspace-write")
+            with patch.object(dispatch, "_agy_resume_file", return_value=self.root / "test.db"):
+                with self.assertRaisesRegex(ValueError, "读写模式冲突"):
+                    cli.resume_task("task", stop_running=True)
+        self.start(member="agy_ro", sid=None)
+        with patch.object(monitor, "inspect_agy_run_health", return_value={
+            "conversation_id": "agy-id", "alert": None,
+        }), patch.object(dispatch, "_agy_resume_file", return_value=self.root / "test.db") as db:
+            self.assertIn("--mode plan --sandbox", cli.resume_task("task", dry_run=True)["command"])
+            db.assert_called_once_with("agy-id")
+        self.start(member="gemini_pi")
+        with patch.object(dispatch, "_pi_resume_file", side_effect=ValueError("找不到 Pi 文件")):
+            with self.assertRaisesRegex(ValueError, "Pi 文件"):
+                cli.resume_task("task", stop_running=True)
+        self.assertFalse(monitor.is_run_takeover("a"))
+        self.opened.assert_not_called()
+
+    def test_recheck_native_files_after_exit_before_open(self):
+        for member, validator in (("agy_ro", "_agy_resume_file"), ("gemini_pi", "_pi_resume_file")):
+            proc = self.child()
+            self.start(member=member)
+            monitor.record_run_pid("a", proc.pid)
+            with self.subTest(member=member), patch.object(
+                dispatch, validator, side_effect=[self.root / "session", ValueError("文件已丢失")],
+            ) as check:
+                with self.assertRaisesRegex(ValueError, "文件已丢失"):
+                    cli.resume_task("task", stop_running=True)
+                self.assertEqual(check.call_count, 2)
+                self.assertEqual(proc.wait(timeout=2), -signal.SIGTERM)
+                self.opened.assert_not_called()
+
+    def test_exact_attempt_watch_and_takeover_keep_variants_separate(self):
+        self.start("read", member="codex_ro", sid="one")
+        self.start("write", member="codex_rw", sid="two")
+        self.assertEqual([row["attempt_id"] for row in monitor.find_matching_runs(member="codex_ro")], ["read"])
+        with self.assertRaisesRegex(ValueError, "--attempt-id"):
+            cli.resume_task("task", member="codex", stop_running=True)
+        with self.assertRaisesRegex(ValueError, "成员名"):
+            cli.resume_task("task", member="", stop_running=True)
+        self.assertEqual(cli.resume_task("task", member="codex_ro", dry_run=True)["session_id"], "one")
+        self.assertEqual(cli.resume_task("task", attempt_id="write", dry_run=True)["session_id"], "two")
+        with self.assertRaisesRegex(ValueError, "读写模式"):
+            cli.resume_task("task", member="codex_ro", attempt_id="write", stop_running=True)
+        with redirect_stdout(io.StringIO()) as out:
+            rc = cli.main(["watch", "--attempt-id", "read", "--dry-run", "--json"])
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertEqual(json.loads(out.getvalue())["session_id"], "one")
+        with self.assertRaises(ValueError):
+            cli.watch_run("task", member="codex_ro", attempt_id="write")
+        self.opened.assert_not_called()
+
+    def test_history_never_substitutes_latest_index_for_exact_attempt(self):
+        self.start("old", sid="first")
+        monitor.record_run_end("old", outcome="ok")
+        sessions.record_task_session("task", member="codex_ro", protocol="codex",
+                                     session_id="second", cwd=str(self.root))
+        self.assertEqual(cli.resume_task("task", dry_run=True)["session_id"], "second")
+        preview = cli.resume_task("task", attempt_id="old", dry_run=True)
+        self.assertEqual((preview["session_id"], preview["attempt_id"]), ("first", "old"))
+        with self.assertRaises(ValueError):
+            cli.resume_task("task", attempt_id="missing", stop_running=True)
+        sessions.record_task_session("task", member="codex_ro", protocol="codex",
+                                     session_id="first", cwd=str(self.root), status="invalid")
+        with self.assertRaisesRegex(ValueError, "已失效"):
+            cli.resume_task("task", attempt_id="old")
+        self.opened.assert_not_called()
+
+    def test_failed_fresh_dispatch_does_not_publish_previous_session(self):
+        sessions.record_task_session("task", member="codex_ro", protocol="codex",
+                                     session_id="previous", cwd=str(self.root))
+        with patch.object(dispatch, "_run_command", side_effect=OSError("launch failed")):
+            reply = dispatch.dispatch_cli("codex_ro", "test", cwd=str(self.root), task_id="task",
+                                          task_kind="research", task_profile="research", fresh_session=True)
+        self.assertIn("launch failed", reply)
+        [failed] = monitor.find_matching_runs(task_id="task")
+        self.assertIsNone(failed["session_id"])
+        with self.assertRaises(ValueError):
+            cli.resume_task("task", attempt_id=failed["attempt_id"])
+        self.opened.assert_not_called()
+
+    def test_deepseek_launchers_preserve_channel_permissions(self):
+        for member, permission in (("deepseek_ro", "read-only"), ("deepseek_rw", "workspace-write")):
+            self.start(member=member, mode=permission)
+            with self.subTest(member=member):
+                command = cli.resume_task("task", member="ds", dry_run=True)["command"]
+                self.assertIn(f"DEEPSEEK_PERMISSION_MODE={permission} /fake/ds --resume", command)
+                self.assertIn("DEEPSEEK_TUI_BACKEND=deepseek", command)
+                self.assertNotIn("--permission-mode", command)
+                with patch.object(dispatch, "resolve_bin", side_effect=[None, "/fake/deepseek"]):
+                    fallback = cli.resume_task("task", dry_run=True)["command"]
+                self.assertIn(f"DEEPSEEK_PERMISSION_MODE={permission} /fake/deepseek --profile deepseek-tui", fallback)
+        self.opened.assert_not_called()
+
+    def test_dispatch_stopped_preserves_native_session_and_skips_failure_paths(self):
+        for member, protocol, exit_code in (
+            ("codex_ro", "codex", -15), ("deepseek_ro", "deepseek", -15),
+            ("codex_ro", "codex", 0), ("deepseek_ro", "deepseek", 0),
+        ):
+            task = f"{member}-{exit_code}"
+            sid = protocol + "-session"
+            line = json.dumps({"type": "thread.started", "thread_id": sid} if protocol == "codex"
+                              else {"type": "session", "sessionId": sid})
+            def fake_run(cmd, **kwargs):
+                kwargs["on_stdout_line"](line)
+                [run] = monitor.find_matching_runs(task_id=task, active_only=True)
+                self.assertEqual((run["session_id"], run["protocol"]), (sid, protocol))
+                monitor.mark_run_takeover(run["attempt_id"])
+                return subprocess.CompletedProcess(cmd, exit_code, line, "quota exhausted session not found")
+            with self.subTest(member=member, exit_code=exit_code), patch.object(dispatch, "_run_command", side_effect=fake_run), \
+                 patch.object(dispatch, "_maybe_auto_cooldown") as cooldown, \
+                 patch.object(sessions, "mark_invalid") as invalid, \
+                 patch.object(dispatch, "_find_task_session_file", return_value=None):
+                reply = dispatch.dispatch_cli(member, "check", cwd=str(self.root), task_kind="research",
+                                              task_profile="research", task_id=task)
+                self.assertTrue(reply.startswith("[STOPPED]"), reply)
+                cooldown.assert_not_called()
+                invalid.assert_not_called()
+                [saved] = sessions.list_task_sessions(task_id=task)
+                self.assertEqual((saved["session_id"], saved["status"], saved["last_error"], saved["last_note"]),
+                                 (sid, "stopped", None, "takeover_stopped"))
+                [run] = monitor.find_matching_runs(task_id=task)
+                self.assertEqual((run["status"], run["outcome"], run["error"]), ("stopped", "stopped", None))
+
+    def test_live_dispatch_stream_to_stop_and_takeover_records_only_once(self):
+        run_command = dispatch._run_command
+        record_session = sessions.record_task_session
+
+        def slow_record_session(*args, **kwargs):
+            time.sleep(0.25)  # Parent dispatch still holds the task lock during persistence.
+            return record_session(*args, **kwargs)
+
+        script = (
+            "import time\n"
+            "print('{\"type\":\"thread.started\",\"thread_id\":\"actual-sid\"}', flush=True)\n"
+            "time.sleep(6)\n"
+        )
+        def launch_fixture(cmd, **kwargs):
+            return run_command([sys.executable, "-B", "-c", script], **kwargs)
+        with patch.object(dispatch, "_run_command", side_effect=launch_fixture), \
+             patch.object(sessions, "record_task_session", side_effect=slow_record_session) as save, \
+             patch.object(dispatch, "_maybe_auto_cooldown") as cooldown, \
+             ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(dispatch.dispatch_cli, "codex_ro", "test", cwd=str(self.root),
+                                 task_kind="research", task_profile="research", task_id="task")
+            end = time.monotonic() + 4
+            while time.monotonic() < end and not future.done():
+                live = monitor.find_matching_runs(task_id="task", active_only=True)
+                if live and live[0].get("session_id") == "actual-sid":
+                    break
+                time.sleep(0.02)
+            else:
+                self.fail("worker did not stream a session")
+            self.assertEqual(sessions.list_task_sessions(task_id="task"), [])
+            result = cli.resume_task("task", attempt_id=live[0]["attempt_id"], stop_running=True)
+            self.assertTrue(future.result(timeout=3).startswith("[STOPPED]"))
+            save.assert_called_once()
+            cooldown.assert_not_called()
+        [saved] = sessions.list_task_sessions(task_id="task")
+        self.assertEqual((saved["session_id"], saved["attempt_count"], saved["status"]), ("actual-sid", 1, "stopped"))
+        self.assertEqual(monitor.get_run(result["attempt_id"])["outcome"], "stopped")
+        self.opened.assert_called_once_with(result["command"], activate=True)
+
+    def test_takeover_wait_times_out_if_any_conflict_persists(self):
+        preview = dict(task_id="task", member="codex_ro", session_id="sid")
+        for blocker in ("pid", "member", "session_id", "lock"):
+            others = [{blocker: preview[blocker]}] if blocker in ("member", "session_id") else []
+            with self.subTest(blocker=blocker), patch.object(cli, "time") as clock, \
+                 patch.object(monitor, "_pid_alive", return_value=blocker == "pid"), \
+                 patch.object(monitor, "find_matching_runs", return_value=others), \
+                 patch.object(sessions, "has_active_dispatch_lock", return_value=blocker == "lock"):
+                clock.monotonic.side_effect = [10.0, 10.05, 14.99, 15.0]
+                with self.assertRaisesRegex(ValueError, "任务仍有后台进程或派单锁"):
+                    cli._check_resume_ready(preview, stopped_pid=123)
+                self.assertEqual(clock.monotonic.call_count, 4)
+                self.assertEqual(clock.sleep.call_count, 3)
+                self.assertTrue(all(0 < c.args[0] <= 0.05 for c in clock.sleep.call_args_list))
+
+    def test_early_session_id_visible_before_claude_emits_output_on_both_rounds(self):
+        seen = []
+        def fake_run(cmd, **kwargs):
+            [run] = monitor.find_matching_runs(task_id="task", active_only=True)
+            seen.append(run.get("session_id"))
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({
+                "type": "result", "result": "ok", "session_id": seen[-1],
+            }), "")
+        with patch.object(dispatch, "_run_command", side_effect=fake_run):
+            for _ in range(2):
+                reply = dispatch.dispatch_cli("claude", "test", cwd=str(self.root), task_kind="research",
+                                              task_profile="research", task_id="task")
+                self.assertFalse(reply.startswith("[ERROR]"), reply)
+        self.assertEqual(len(seen), 2)
+        self.assertTrue(sessions.is_valid_session_id(seen[0]))
+        self.assertEqual(seen[0], seen[1])
+
+    def test_watch_agy_log_and_monitor_events_together(self):
+        log_dir = self.root / "agy"
+        log_dir.mkdir()
+        log = log_dir / "cli-fixture.log"
+        log.write_text(f"I1229 16:01:00.000000 Starting language server process with pid {os.getpid()}\n"
+                       "I1229 16:01:01.000000 Created conversation 01234567-89ab-cdef-0123-456789abcdef\n"
+                       "I1229 16:01:02.000000 streamGenerateContent?alt=sse\n"
+                       "W1229 16:01:03.000000 HTTP 503 retry=1/3\n")
+        self.start(member="agy_ro", sid=None)
+        monitor.record_run_progress("a", summary="from-events")
+        out = io.StringIO()
+        self.assertEqual(cli.stream_run_output(task_id="task", once=True, out=out), 0)
+        for token in ("agy_log", "from-events", "streamGenerateContent", "HTTP 503", "01234567-89ab"):
+            self.assertIn(token, out.getvalue())
+        self.opened.assert_not_called()
+
+    def test_watch_follows_new_rollout_partial_json_and_ctrl_c(self):
+        self.start(sid=None)
+        monitor.record_run_progress("a", summary="starting")
+        rollout = self.root / "rollouts/rollout-t-new.jsonl"
+        def advance(_):
+            if not rollout.exists():
+                rollout.parent.mkdir()
+                rollout.write_bytes(b'{"type":"agent_message","message":"fr')
+                monitor.record_run_session("a", "new")
+            elif not rollout.read_bytes().endswith(b"\n"):
+                with rollout.open("ab") as stream:
+                    stream.write(b'agment"}\n')
+            else:
+                raise KeyboardInterrupt
+        with patch.object(cli.time, "sleep", side_effect=advance):
+            out = io.StringIO()
+            self.assertEqual(cli.stream_run_output(attempt_id="a", out=out), 0)
+        self.assertIn("starting", out.getvalue())
+        self.assertEqual(out.getvalue().count("fragment"), 1)
+        self.assertIn("退出围观", out.getvalue())
+        self.assertFalse(monitor.is_run_takeover("a"))
+        self.opened.assert_not_called()
+
+    def test_watch_rollout_once_and_shell_escaping(self):
+        aid = "id'$(false)"
+        self.start(aid, model="example-model", effort="low")
+        path = self.root / "rollouts/2026/12/29/rollout-2026-12-29-first-sid.jsonl"
+        path.parent.mkdir(parents=True)
+        items = [
+            {"type": "agent_message", "message": "working"},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hello"}]},
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "short summary"}]},
+            {"type": "function_call", "name": "exec", "arguments": '{"cmd":"echo test"}'},
+            {"type": "custom_tool_call", "name": "apply_patch", "input": "patch preview"},
+            {"type": "command_execution", "command": ["ls", "-l"], "aggregated_output": "example.txt"},
+            {"type": "function_call_output", "output": "done\x1b]52;" + "X" * 800},
+            {"type": "message", "role": "user", "content": "PRIVATE"},
+        ]
+        path.write_text("bad json\n" + "\n".join(json.dumps({
+            "timestamp": "2026-12-29T01:02:03Z", "type": "response_item", "payload": item,
+        }) for item in items))
+        preview = cli.watch_run("task", dry_run=True)
+        self.assertEqual(preview["log_source"], "codex_rollout")
+        self.assertEqual(shlex.split(preview["command"])[-4:], ["watch", "--stream", "--attempt-id", aid])
+        self.opened.assert_not_called()
+        result = cli.watch_run(attempt_id=aid)
+        self.opened.assert_called_once_with(result["command"], activate=True)
+        out = io.StringIO()
+        self.assertEqual(cli.stream_run_output(attempt_id=aid, once=True, out=out), 0)
+        text = out.getvalue()
+        for token in ("working", "hello", "short summary", "echo test", "apply_patch", "ls -l",
+                      "example.txt", "done", "example-model", "low", "first-sid", "codex_rollout"):
+            self.assertIn(token, text)
+        self.assertNotIn("PRIVATE", text)
+        self.assertNotIn("\x1b", text)
+        self.assertRegex(text, r"\[\d\d:\d\d:\d\d\]")
+        self.assertLessEqual(max(map(len, text.splitlines())), 500)
+
+    def test_watch_event_tail_is_read_only_and_follow_drains_final_lines(self):
+        self.start(sid="../no-glob")
+        for n in range(45):
+            monitor.record_run_progress("a", summary=f"row-{n:02d}")
+        self.start("other")
+        monitor.record_run_progress("other", summary="other-attempt")
+        monitor.record_run_end("other", outcome="ok")
+        before = {p: p.read_bytes() for p in self.logs.iterdir()}
+        with patch.object(Path, "rglob", side_effect=AssertionError("unsafe glob")), \
+             redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(cli.main(["watch", "--task-id", "task", "--stream", "--once"]), 0)
+        self.assertEqual(before, {p: p.read_bytes() for p in self.logs.iterdir()})
+        text = output.getvalue()
+        self.assertIn("monitor_events", text)
+        self.assertEqual(text.count("row-"), 40)
+        self.assertIn("row-44", text)
+        self.assertNotIn("row-04", text)
+        self.assertNotIn("other-attempt", text)
+        with self.assertRaises(ValueError):
+            cli.watch_run()
+        with self.assertRaises(ValueError):
+            cli.watch_run(attempt_id="missing")
+        def finish(_):
+            monitor.record_run_progress("a", summary="last fragment")
+            monitor.record_run_end("a", outcome="ok")
+        with patch.object(cli.time, "sleep", side_effect=finish):
+            out = io.StringIO()
+            self.assertEqual(cli.stream_run_output(attempt_id="a", out=out), 0)
+        self.assertEqual(out.getvalue().count("last fragment"), 1)
+        self.assertIn("围观结束 · completed", out.getvalue())
+        self.assertIn("resume --task-id task", out.getvalue())
+        self.opened.assert_not_called()
 
 
 class DefaultHeadlessSandboxTests(unittest.TestCase):

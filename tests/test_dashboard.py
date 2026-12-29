@@ -343,6 +343,33 @@ class DashboardTests(unittest.TestCase):
         with patch.object(terminal, "open_new_terminal", return_value={}) as launch:
             self.assertFalse(request("/api/resume", body={"task_id": "demo"})["dry_run"])
             launch.assert_called_once()
+        with patch.object(cli, "resume_task", return_value={"ok": True}) as resume, \
+             patch.object(cli, "watch_run", return_value={"ok": True}) as watch:
+            args = {"task_id": "demo", "member": "codex_rw", "attempt_id": "a1", "dry_run": True}
+            request("/api/resume", body={**args, "stop_running": True})
+            resume.assert_called_once_with("demo", member="codex_rw", attempt_id="a1",
+                                           dry_run=True, stop_running=True)
+            request("/api/watch", body=args)
+            watch.assert_called_once_with("demo", member="codex_rw", attempt_id="a1", dry_run=True)
+            request("/api/watch", body={"attempt_id": "a1"})
+            watch.assert_called_with(None, member=None, attempt_id="a1", dry_run=False)
+            request("/api/watch", body={"task_id": "demo"})
+            watch.assert_called_with("demo", member=None, attempt_id=None, dry_run=False)
+            resume.reset_mock()
+            watch.reset_mock()
+            for path in ("/api/watch", "/api/resume"):
+                for bad in ("", " ", None, 1, []):
+                    request(path, 400, {**args, "attempt_id": bad})
+                request(path, 400, {**args, "member": 1})
+                request(path, 400, {**args, "dry_run": 0})
+                request(path, 400, {**args, "task_id": "../bad"})
+                request(path, 403, args, origin="https://evil.example")
+                request(path, 403, args, **{"sec-fetch-site": "cross-site"})
+            request("/api/watch", 400, {})
+            for bad in (None, 1, "true", []):
+                request("/api/resume", 400, {**args, "stop_running": bad})
+            resume.assert_not_called()
+            watch.assert_not_called()
         before = budget.ledger_path().read_bytes()
         for body in ({}, {"dry_run": True, "stale_hours": 1}):
             self.assertTrue(request("/api/cleanup", body=body)["dry_run"])

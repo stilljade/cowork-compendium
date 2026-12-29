@@ -22,6 +22,7 @@ from . import budget as _budget
 from . import dispatch as _dispatch
 from . import gate as _gate
 from . import monitor as _monitor
+from . import provider_quota as _provider_quota
 from . import quota as _quota
 from . import reviews as _reviews
 from . import router as _router
@@ -966,6 +967,9 @@ def run(argv: list[str] | None = None) -> None:
                     time.sleep(max(0.05, args.probe_interval))
         print(json.dumps({"ok": False, "url": url, "error": last_error or "probe failed"}, ensure_ascii=False))
         raise SystemExit(1)
+
+    if args.transport in ("streamable-http", "sse"):
+        _provider_quota.ensure_poller_started()
 
     if args.transport == "stdio":
         mcp.run(transport="stdio")
