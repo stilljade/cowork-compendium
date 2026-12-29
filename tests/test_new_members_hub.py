@@ -16,10 +16,12 @@ if str(ROOT / "src") not in sys.path:
 
 from cowork import config, dispatch, gate, monitor, quota, sessions
 from cowork.adapters import CodeBuddyAdapter, DoubaoAdapter, get_adapter
+from tests._helpers import patch_unpaused_team
 
 
 class NewMembersHubTests(unittest.TestCase):
     def test_team_registration_and_cross_family_gates(self) -> None:
+        patch_unpaused_team(self)
         team = config.load_team()
         expected = {
             "doubao": ("Doubao", "doubao", "doubao", "doubao-1.5-pro", True),
@@ -142,6 +144,7 @@ class AutoCooldownCrossSessionTests(unittest.TestCase):
         self.assertEqual(fallback, now + timedelta(minutes=60))
 
     def test_session_a_429_auto_blocks_session_b_and_ok_output_never_false_triggers(self) -> None:
+        patch_unpaused_team(self)
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             env_patch = {

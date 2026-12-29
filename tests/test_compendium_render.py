@@ -35,8 +35,12 @@ class CompendiumTest(unittest.TestCase):
 
     def test_offline_page(self):
         page = self.render()
+        visible_clis = sum(
+            1 for cfg in self.team['members'].values()
+            if cfg.get('cli') and cfg.get('hidden') is not True
+        )
         self.assertEqual(re.findall('src="assets/members/(.*?).svg"', page), list(report.ORDER))
-        self.assertEqual(page.count('aria-controls="shared" aria-expanded="false"'), 9)
+        self.assertEqual(page.count('aria-controls="shared" aria-expanded="false"'), visible_clis)
         self.assertEqual(page.count('<details>'), 3)
         self.assertEqual(page.count('role="tab"'), 13)
         self.assertEqual(page.count('role="tabpanel"'), 13)
@@ -158,7 +162,11 @@ class CompendiumTest(unittest.TestCase):
 
     def test_five_worker_budgets(self):
         page = self.render()
-        self.assertEqual(page.count('<details class="profiles">'), 18)
+        visible_clis = sum(
+            1 for cfg in self.team['members'].values()
+            if cfg.get('cli') and cfg.get('hidden') is not True
+        )
+        self.assertEqual(page.count('<details class="profiles">'), visible_clis * 2)
         self.assertIn('gemini-flash · 不支持独立思考参数', page)
         self.assertIn('固定模型 deepseek-reasoner', page)
         self.assertIn('无可信授权，中台拒绝', page)

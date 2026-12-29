@@ -208,6 +208,48 @@ def check_budget(effort: Any) -> None:
         raise ValueError("中台不支持 xhigh/max 授权验证，请由用户在主会话手动选择")
 
 
+_CODEX_MAX_MODELS = frozenset({"gpt-5-pro", "gpt-5-pro[1M]"})
+
+
+def _is_codex_max_preset_effort(
+    *,
+    member_id: str | None,
+    member_mode: str | None,
+    cli_cfg: dict[str, Any],
+    task_profile: str | None,
+    task_kind: str | None,
+    model_id: str | None,
+    effort: Any,
+    model_explicit: bool,
+    effort_explicit: bool,
+) -> bool:
+    if (
+        member_id != "codex"
+        or member_mode != "max"
+        or model_explicit
+        or effort_explicit
+        or not isinstance(effort, str)
+        or effort.strip().lower() != "max"
+        or model_id not in _CODEX_MAX_MODELS
+    ):
+        return False
+    profiles = cli_cfg.get("task_profiles") or {}
+    if task_profile is not None:
+        preset = profiles.get(task_profile)
+        return (
+            isinstance(preset, dict)
+            and preset.get("model") in _CODEX_MAX_MODELS
+            and preset.get("effort") == "max"
+        )
+    if not isinstance(task_kind, str):
+        return False
+    preset_model = (cli_cfg.get("model_by_task_kind") or {}).get(task_kind, cli_cfg.get("default_model"))
+    return (
+        preset_model in _CODEX_MAX_MODELS
+        and (cli_cfg.get("effort_by_task_kind") or {}).get(task_kind) == "max"
+    )
+
+
 def route_reason(
     *,
     explicit_effort: str | None,
@@ -257,6 +299,7 @@ def _next_ladder_step(ladder, model, effort, task_kind):
 
 def worker_route(
     cfg, task_kind, model, options, *, explicit_effort=None, adaptive_effort=None, is_pm=False,
+    allow_preset_max=False,
 ):
     """Resolve worker model/effort from code-declared model capabilities."""
     profile = options["task_profile"]
@@ -327,6 +370,14 @@ def worker_route(
     ]
     requested = max(candidates, key=effort_rank) if candidates else None
     allowed = tuple(cfg.get("worker_effort_levels", cfg["effort_levels"]))
+    base_effort = profile_effort if profile is not None else task_effort
+    preset_authorizes_max = (
+        allow_preset_max
+        and base_effort == "max"
+        and selected_model in _CODEX_MAX_MODELS
+    )
+    if not preset_authorizes_max:
+        allowed = tuple(level for level in allowed if level != "max")
     effective, clamped_from = resolve_effort_with_clamp(cap, requested, allowed)
     if ladder:
         selected_model, effective = _next_ladder_step(ladder, selected_model, effective, task_kind)
@@ -579,9 +630,14 @@ def build_cli_command_pipeline(
         check_budget(effort)
     clamp_info = None
     worker_effort = None
+    allow_preset_max = (
+        spec.get("member_id") == "codex"
+        and spec.get("member_mode") == "max"
+    )
     if worker_route_enabled:
         model, worker_effort, clamp_info = worker_route(
             cli_cfg, task_kind, model, options, explicit_effort=effort,
+            allow_preset_max=allow_preset_max,
         )
     elif any(v is not None for v in (task_profile, difficulty, risk)) or long_context or reasoning_insufficient or same_hypothesis_failures:
         raise ValueError("细分路由参数仅适用于非 PM 成员")
@@ -648,7 +704,18 @@ def build_cli_command_pipeline(
         if worker_route_enabled and effort is None:
             routed = worker_effort
         selected = norm_effort or routed or default_effort
-        check_budget(selected)
+        if not _is_codex_max_preset_effort(
+            member_id=spec.get("member_id"),
+            member_mode=spec.get("member_mode"),
+            cli_cfg=cli_cfg,
+            task_profile=options["task_profile"],
+            task_kind=task_kind,
+            model_id=selected_model_id,
+            effort=selected,
+            model_explicit=model_explicit,
+            effort_explicit=norm_effort is not None,
+        ):
+            check_budget(selected)
         if selected not in cli_cfg.get("worker_effort_levels", effort_levels):
             raise ValueError(f"不支持的中台思考等级: {selected!r}")
         if adapter.uses_model_suffix_effort(spec):

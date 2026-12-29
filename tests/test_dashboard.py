@@ -93,7 +93,11 @@ class DashboardTests(unittest.TestCase):
         data = dashboard.build_overview_payload(day=budget.today(), runs_limit=1, live_lines=2)
         self.assertTrue(data["ok"] and data["generated_at"])
         self.assertEqual(data["active_pm"], cli.status()["pm"])
-        self.assertEqual({m["id"] for m in data["members"]}, set(config.load_team()["members"]))
+        visible_members = {
+            mid for mid, cfg in config.load_team()["members"].items()
+            if cfg.get("hidden") is not True
+        }
+        self.assertEqual({m["id"] for m in data["members"]}, visible_members)
         self.assertEqual(data["runs"][0]["tokens"]["input_tokens"], 20)
         self.assertEqual(data["live_tail"], ["进度", "结束"])
         self.assertEqual(data["board"][0]["status"], "rework")
@@ -121,7 +125,11 @@ class DashboardTests(unittest.TestCase):
     def test_member_incremental_fields_and_today_stats(self):
         data = dashboard.build_overview_payload(day=budget.today())
         members = {member["id"]: member for member in data["members"]}
-        self.assertEqual(set(members), set(config.load_team()["members"]))
+        visible_members = {
+            mid for mid, cfg in config.load_team()["members"].items()
+            if cfg.get("hidden") is not True
+        }
+        self.assertEqual(set(members), visible_members)
         legacy_keys = ("id", "name", "family", "paused", "paused_reason", "cooldown")
         for member in members.values():
             for key in legacy_keys:

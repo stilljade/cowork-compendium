@@ -1690,7 +1690,8 @@ def _dispatch_bound_cli_impl(
                                 member,
                                 f"[ERROR] {member} {reason}\n[session_id: {expected_sid}]",
                                 team=team,
-                                raw_texts=(pi_error, res.stdout, res.stderr),
+                                raw_texts=_pi_cooldown_texts(res.stdout, res.stderr, pi_error=pi_error),
+                                include_error_output=False,
                                 task_kind=task_kind,
                                 reviewer=reviewer,
                             )
@@ -1741,7 +1742,15 @@ def _dispatch_bound_cli_impl(
                         reason = ((res.stderr or "") + "\n" + (res.stdout or "")).strip()[:300]
                         err_msg, err_usage = failed_resume(f"exit={res.returncode} {reason}".strip(), parsed if recovery_code else None)
                         err_msg = _maybe_auto_cooldown(
-                            member, err_msg, team=team, raw_texts=(res.stdout, res.stderr),
+                            member,
+                            err_msg,
+                            team=team,
+                            raw_texts=(
+                                _pi_cooldown_texts(res.stdout, res.stderr, pi_error=pi_error)
+                                if recover_pi
+                                else (res.stdout, res.stderr)
+                            ),
+                            include_error_output=not recover_pi,
                             task_kind=task_kind,
                             reviewer=reviewer,
                         )
@@ -1786,7 +1795,15 @@ def _dispatch_bound_cli_impl(
                         log_dir=log_dir,
                     )
                     spilled = _maybe_auto_cooldown(
-                        member, spilled, team=team, raw_texts=(res.stdout, res.stderr),
+                        member,
+                        spilled,
+                        team=team,
+                        raw_texts=(
+                            _pi_cooldown_texts(res.stdout, res.stderr, pi_error=pi_error)
+                            if recover_pi
+                            else (res.stdout, res.stderr)
+                        ),
+                        include_error_output=not recover_pi,
                         task_kind=task_kind,
                         reviewer=reviewer,
                     )
@@ -1829,18 +1846,122 @@ def _fallback_hint_for_dispatch(
     )
 
 
+_PI_RESET_AT_RE = re.compile(
+    r"^(?:20\d{2}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?"
+    r"|\d{1,2}:\d{2}(?:\s*(?:am|pm))?)$",
+    re.IGNORECASE,
+)
+_PI_RETRY_DURATION_RE = re.compile(
+    r"^(?:\d+\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\s*)+$",
+    re.IGNORECASE,
+)
+
+
+_PI_RESET_KEYS = ("reset_at", "resetAt", "resets_at", "resetsAt", "reset")
+_PI_RETRY_KEYS = ("retry_after", "retryAfter", "retry_after_seconds", "retryAfterSeconds", "retryDelay")
+
+
+def _pi_trusted_reset_hint(mapping: dict[str, Any], *, _allow_details: bool = True) -> str | None:
+    for key in (*_PI_RESET_KEYS, *_PI_RETRY_KEYS):
+        val = mapping.get(key)
+        if key in _PI_RETRY_KEYS and isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            return f"Try again in {int(val)} seconds"
+        if isinstance(val, str) and (raw := val.strip()):
+            if key in _PI_RETRY_KEYS and raw.isdigit() and int(raw) > 0:
+                return f"Try again in {raw} seconds"
+            if _PI_RESET_AT_RE.fullmatch(raw):
+                return f"Resets at {raw}"
+            if _PI_RETRY_DURATION_RE.fullmatch(raw):
+                return f"Try again in {raw}"
+    if _allow_details and isinstance(details := mapping.get("details"), list):
+        for item in details:
+            if isinstance(item, dict) and (hint := _pi_trusted_reset_hint(item, _allow_details=False)):
+                return hint
+    return None
+
+
+def _pi_terminal_error_text(event: dict[str, Any]) -> str | None:
+    if event.get("type") != "error":
+        return None
+    status_parts: list[str] = []
+    messages: list[str] = []
+    reset_hint: str | None = None
+    raw_error = event.get("error")
+    if isinstance(raw_error, str) and raw_error.strip():
+        messages.append(raw_error.strip())
+    elif isinstance(raw_error, dict):
+        nested = raw_error.get("error")
+        dicts = [raw_error, nested] if isinstance(nested, dict) else [raw_error]
+        for obj in dicts:
+            status_val = next(
+                (obj.get(k) for k in ("status", "code", "statusCode") if obj.get(k) is not None),
+                None,
+            )
+            if not isinstance(status_val, bool) and status_val in (429, "429") and "status=429" not in status_parts:
+                status_parts.append("status=429")
+            elif (
+                isinstance(status_val, str)
+                and status_val.strip().upper() == "RESOURCE_EXHAUSTED"
+                and "RESOURCE_EXHAUSTED" not in status_parts
+            ):
+                status_parts.append("RESOURCE_EXHAUSTED")
+            for key in ("errorMessage", "message"):
+                val = obj.get(key)
+                if isinstance(val, str) and val.strip() and val.strip() not in messages:
+                    messages.append(val.strip())
+            reset_hint = reset_hint or _pi_trusted_reset_hint(obj)
+        if isinstance(nested, str) and nested.strip() and nested.strip() not in messages:
+            messages.append(nested.strip())
+    if not messages:
+        for key in ("errorMessage", "message"):
+            val = event.get(key)
+            if isinstance(val, str) and val.strip():
+                messages.append(val.strip())
+                break
+    parts = [*status_parts, *messages]
+    if not parts:
+        return None
+    reset_hint = reset_hint or _pi_trusted_reset_hint(event)
+    if reset_hint:
+        parts.append(reset_hint)
+    return " ".join(parts)
+
+
+def _pi_cooldown_texts(
+    stdout: str | None,
+    stderr: str | None,
+    *,
+    pi_error: str | None = None,
+) -> tuple[str | None, ...]:
+    """Return only trusted provider error texts for Pi/gemini_pi cooldown checks."""
+    if pi_error and pi_error not in ("error", "aborted"):
+        return (pi_error, stderr)
+    stdout_text = stdout or ""
+    if not stdout_text:
+        return (pi_error, stderr) if pi_error else (stderr,)
+    events = sessions._parse_json_events(stdout_text)
+    if not events:
+        return (pi_error, stdout_text, stderr) if pi_error else (stdout_text, stderr)
+    terminal_error = _pi_terminal_error_text(events[-1])
+    if terminal_error:
+        return (terminal_error, stderr)
+    return (pi_error, stderr) if pi_error else (stderr,)
+
+
 def _maybe_auto_cooldown(
     member: str,
     error_output: str,
     *,
     team: dict[str, Any] | None,
     raw_texts: Sequence[str | None] = (),
+    include_error_output: bool = True,
     task_kind: str | None = None,
     reviewer: str | None = None,
     author: str | None = None,
 ) -> str:
     """Auto-record a cross-session cooldown when a failed dispatch hits 429 / usage limit."""
-    parts = [part for part in (error_output, *raw_texts) if isinstance(part, str) and part.strip()]
+    candidates = (error_output, *raw_texts) if include_error_output else raw_texts
+    parts = [part for part in candidates if isinstance(part, str) and part.strip()]
     if not parts:
         return error_output
     combined = "\n".join(parts)
@@ -2594,9 +2715,23 @@ def dispatch_cli(
     )
     finish_monitor("error", error=f"exit={res.returncode}")
     spilled = _spill_long_output(err_out, label=f"{member}-err", max_chars=effective_max_chars, log_dir=log_dir)
+    one_shot_pi_err = (
+        sessions.parse_pi_output(res.stdout).get("error")
+        if one_shot_protocol == "pi"
+        else None
+    )
     return _maybe_auto_cooldown(
-        member, spilled, team=team, raw_texts=(res.stdout, res.stderr),
-        task_kind=task_kind, reviewer=reviewer,
+        member,
+        spilled,
+        team=team,
+        raw_texts=(
+            _pi_cooldown_texts(res.stdout, res.stderr, pi_error=one_shot_pi_err)
+            if one_shot_protocol == "pi"
+            else (res.stdout, res.stderr)
+        ),
+        include_error_output=one_shot_protocol != "pi",
+        task_kind=task_kind,
+        reviewer=reviewer,
     )
 
 

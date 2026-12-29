@@ -1013,6 +1013,112 @@ class QuotaCooldownTests(unittest.TestCase):
             self.assertEqual(active_ds_flat["mode"], "high_quality")
             self.assertNotIn("modes", active_ds_flat)
 
+    def test_pi_dispatch_auto_cooldown_uses_only_trusted_provider_errors(self):
+        import subprocess
+        from cowork import sessions as sessions_mod
+
+        sid = "11111111-1111-4111-8111-111111111111"
+        session_ev = json.dumps({"type": "session", "id": sid})
+        tool_jsonl = "\n".join([
+            session_ev,
+            json.dumps({"type": "tool_execution_end", "toolName": "read",
+                        "result": "HTTP 429 Too Many Requests. Resets at 2026-12-10T15:00:00+08:00"}),
+            json.dumps({"type": "message_end", "message": {
+                "role": "toolResult",
+                "content": [{"type": "text", "text": "OpenAI usage limit reached. Resets at 2026-12-10T15:00:00+08:00"}],
+            }}),
+        ])
+        echo_and_fields_jsonl = "\n".join([
+            tool_jsonl,
+            json.dumps({"type": "message_end", "message": {
+                "role": "assistant", "stopReason": "stop",
+                "content": [{"type": "text", "text": "只读回显: HTTP 429 Too Many Requests. Try again in 17 minutes."}],
+            }}),
+            json.dumps({"type": "error", "text": "HTTP 429 Too Many Requests", "error": {
+                "message": "Socket hang up",
+                "content": "HTTP 429 Too Many Requests. Try again in 17 minutes.",
+                "history": "OpenAI usage limit reached",
+            }}),
+        ])
+        historical_jsonl = "\n".join([
+            session_ev,
+            json.dumps({"type": "error", "error": "HTTP 429 Too Many Requests. Try again in 17 minutes."}),
+            json.dumps({"type": "auto_retry_start", "error": "HTTP 429 Too Many Requests. Try again in 17 minutes."}),
+            json.dumps({"type": "message_end", "message": {
+                "role": "assistant", "stopReason": "error",
+                "errorMessage": "HTTP 429 Too Many Requests. Try again in 17 minutes.", "content": [],
+            }}),
+            json.dumps({"type": "message_end", "message": {
+                "role": "assistant", "stopReason": "stop", "content": [{"type": "text", "text": "retried ok"}],
+            }}),
+            json.dumps({"type": "error", "error": "Command exited with code 2"}),
+        ])
+        resume_cwd = str(Path(self.temp.name).resolve())
+        resume_file = Path(self.temp.name) / f"sess_{sid}.jsonl"
+        resume_file.write_text(json.dumps({"type": "session", "id": sid, "cwd": resume_cwd}) + "\n", encoding="utf-8")
+        _, seed_meta = dispatch.build_cli_command(
+            "gemini_pi", "seed", "/fake/gemini_pi", task_kind="research", task_profile="research",
+        )
+
+        cases = (
+            ("neg-downgrade", tool_jsonl + "\n" + json.dumps({"type": "message_end", "message": {
+                "role": "assistant", "stopReason": "error",
+                "errorMessage": "Requested model (gemini-flash) unavailable [MODEL_DOWNGRADE_REJECTED]", "content": [],
+            }}), "", "[MODEL_DOWNGRADE_REJECTED]", None, False),
+            ("neg-tool-spilled", tool_jsonl, "", "exit=1", None, False),
+            ("neg-resume-tool", tool_jsonl, "", "续接失败", None, True),
+            ("neg-body-echo-and-fields", echo_and_fields_jsonl, "", "exit=1", None, False),
+            ("neg-historical-errors", historical_jsonl, "", "exit=1", None, False),
+            ("pos-assistant-errmsg", tool_jsonl + "\n" + json.dumps({"type": "message_end", "message": {
+                "role": "assistant", "stopReason": "error",
+                "errorMessage": "HTTP 429 Too Many Requests. Resets at 2026-12-10T11:30:00+08:00", "content": [],
+            }}), "", "429", "2026-12-10T11:30:00+08:00", False),
+            ("pos-top-error-str", tool_jsonl + "\n" + json.dumps({
+                "type": "error", "error": "HTTP 429 Too Many Requests. Try again in 17 minutes.",
+            }), "", "exit=1", "2026-12-10T10:17:00+08:00", False),
+            ("pos-top-error-dict-message", tool_jsonl + "\n" + json.dumps({
+                "type": "error", "error": {"message": "HTTP 429 Too Many Requests. Try again in 17 minutes."},
+            }), "", "exit=1", "2026-12-10T10:17:00+08:00", False),
+            ("pos-resume-top-error-errmsg-reset", tool_jsonl + "\n" + json.dumps({
+                "type": "error", "error": {"errorMessage": "HTTP 429 Too Many Requests", "resetAt": "2026-12-10T11:45:00+08:00"},
+            }), "", "续接失败", "2026-12-10T11:45:00+08:00", True),
+            ("pos-stderr", tool_jsonl, "Error: HTTP 429 Too Many Requests. Resets at 2026-12-10T12:00:00+08:00",
+             "exit=1", "2026-12-10T12:00:00+08:00", False),
+            ("pos-plaintext", "Error: You've hit your usage limit. Resets at 2026-12-10T13:15:00+08:00", "",
+             "exit=1", "2026-12-10T13:15:00+08:00", False),
+        )
+
+        with patch.object(quota, "COOLDOWN_FILE", self.path), \
+             patch.object(quota, "_now", side_effect=lambda value: value or self.now), \
+             patch.object(dispatch, "resolve_bin", return_value="/fake/gemini_pi"), \
+             patch.object(dispatch, "_run_command") as run_cmd:
+            for name, stdout, stderr, snippet, expected_reset, resume in cases:
+                with self.subTest(case=name):
+                    task_id = f"test-pi-{name}"
+                    if resume:
+                        sessions_mod.record_task_session(
+                            task_id, member="gemini_pi", worker_member="gemini_pi",
+                            protocol="pi", mode="default", cwd=resume_cwd, session_id=sid,
+                            model=seed_meta["model"], effort=seed_meta["effective_effort"],
+                            status="completed", session_file=str(resume_file),
+                        )
+                    run_cmd.return_value = subprocess.CompletedProcess(
+                        args=["gemini_pi"], returncode=1, stdout=stdout, stderr=stderr,
+                    )
+                    out = dispatch.dispatch_cli(
+                        "gemini_pi", "run", cwd=resume_cwd,
+                        task_id=task_id, task_kind="research", task_profile="research",
+                    )
+                    self.assertIn(snippet, out)
+                    active = quota.list_cooldowns(path=self.path, now=self.now, prune=False)["active"]
+                    if expected_reset is None:
+                        self.assertNotIn("[auto-cooldown:", out)
+                        self.assertEqual(active, {})
+                    else:
+                        self.assertIn("[auto-cooldown:", out)
+                        self.assertEqual(active["gemini_pi"]["reset_at"], expected_reset)
+                        quota.clear_cooldown("gemini_pi", path=self.path)
+
 
 if __name__ == "__main__":
     unittest.main()

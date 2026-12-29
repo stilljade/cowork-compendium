@@ -148,6 +148,38 @@ _ECONOMY_PROFILES = {
     },
 }
 
+def _codex_reasoning_mode_preset(effort: str) -> dict[str, Any]:
+    return {
+        "default_model": "gpt-5-pro",
+        "default_effort": effort,
+        "effort_levels": ["low", "medium", "high", "xhigh", "max", "ultra"],
+        "worker_effort_levels": ["low", "medium", "high", effort],
+        "model_by_task_kind": {
+            **dict.fromkeys((
+                "code", "planning", "novel_writing", "doc_review", "second_opinion", "research", "writing",
+            ), "gpt-5-pro"),
+            "script": "gpt-5",
+        },
+        "effort_by_task_kind": {
+            **dict.fromkeys(("code", "planning", "novel_writing", "doc_review", "second_opinion"), effort),
+            "research": "high",
+            "writing": "high",
+            "script": "medium",
+        },
+        "task_profiles": _cli_preset_profiles(
+            "gpt-5-pro",
+            effort,
+            {
+                **dict.fromkeys(("document", "simple_fix", "research"), ("gpt-5-pro", "high")),
+                "script": ("gpt-5", "medium"),
+                **dict.fromkeys(("copy", "extract", "classify", "organize"), ("gpt-5-mini", "low")),
+                "screenshot": ("gpt-5-vision", "medium"),
+                **dict.fromkeys(("reconstruction", "design", "visual_acceptance"), ("gpt-5-vision", "high")),
+            },
+        ),
+    }
+
+
 MEMBER_MODE_PRESETS: dict[str, dict[str, dict[str, Any]]] = {
     "agy_worker": {
         "cost_effective": {},
@@ -203,35 +235,8 @@ MEMBER_MODE_PRESETS: dict[str, dict[str, dict[str, Any]]] = {
     "codex": {
         "cost_effective": {},
         "high_quality": copy.deepcopy(_GPT_HIGH_QUALITY_PRESET),
-        "ultra": {
-            "default_model": "gpt-5-pro",
-            "default_effort": "ultra",
-            "effort_levels": ["low", "medium", "high", "xhigh", "max", "ultra"],
-            "worker_effort_levels": ["low", "medium", "high", "ultra"],
-            "model_by_task_kind": {
-                **dict.fromkeys((
-                    "code", "planning", "novel_writing", "doc_review", "second_opinion", "research", "writing",
-                ), "gpt-5-pro"),
-                "script": "gpt-5",
-            },
-            "effort_by_task_kind": {
-                **dict.fromkeys(("code", "planning", "novel_writing", "doc_review", "second_opinion"), "ultra"),
-                "research": "high",
-                "writing": "high",
-                "script": "medium",
-            },
-            "task_profiles": _cli_preset_profiles(
-                "gpt-5-pro",
-                "ultra",
-                {
-                    **dict.fromkeys(("document", "simple_fix", "research"), ("gpt-5-pro", "high")),
-                    "script": ("gpt-5", "medium"),
-                    **dict.fromkeys(("copy", "extract", "classify", "organize"), ("gpt-5-mini", "low")),
-                    "screenshot": ("gpt-5-vision", "medium"),
-                    **dict.fromkeys(("reconstruction", "design", "visual_acceptance"), ("gpt-5-vision", "high")),
-                },
-            ),
-        },
+        "max": _codex_reasoning_mode_preset("max"),
+        "ultra": _codex_reasoning_mode_preset("ultra"),
     },
     "deepseek": {
         "cost_effective": {},
@@ -471,7 +476,7 @@ for _member, _modes in MEMBER_MODE_PRESETS.items():
 
 AGY_MODE_PRESETS: dict[str, dict[str, Any]] = MEMBER_MODE_PRESETS["agy_worker"]
 
-QUALITY_MODES: tuple[str, ...] = ("cost_effective", "high_quality", "ultra")
+QUALITY_MODES: tuple[str, ...] = ("cost_effective", "high_quality", "max", "ultra")
 ACTIVE_QUALITY_MODES = QUALITY_MODES[1:]
 PM_DIRECT_AUTHOR_MODES: tuple[str, ...] = ("pm_only", "direct_author")
 

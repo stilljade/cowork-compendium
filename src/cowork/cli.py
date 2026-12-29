@@ -1263,7 +1263,7 @@ def _build_quota_parser() -> Parser:
     clear_low_parser.add_argument("--member", required=True)
     mode_parser = sub.add_parser("mode")
     mode_parser.add_argument("--member", required=True, help="成员 ID（或 all 一键回退全部品质模式至 cost_effective）")
-    mode_parser.add_argument("--mode", required=True, help="目标模式：cost_effective / high_quality / ultra（仅 codex）/ pm_only / direct_author")
+    mode_parser.add_argument("--mode", required=True, help="目标模式：cost_effective / high_quality / max（仅 codex）/ ultra（仅 codex）/ pm_only / direct_author")
     mode_parser.add_argument("--reset-at", default=None)
     mode_parser.add_argument("--duration", default=None)
     mode_parser.add_argument("--reason", default="")

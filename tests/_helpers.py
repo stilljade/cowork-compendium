@@ -12,7 +12,7 @@ from cowork import budget, cli, config, dispatch, gate, monitor, pm as pm_mod, q
 
 
 def patch_unpaused_team(testcase: unittest.TestCase, *, pm=None, headless=False) -> None:
-    """Strip operational `paused` flags when loading the default config/team.json.
+    """Strip operational `paused`/`hidden` flags when loading the default config/team.json.
 
     Explicit `load_team(custom_path)` calls are left untouched so schema and
     custom-config tests continue to validate exact file contents.
@@ -28,6 +28,7 @@ def patch_unpaused_team(testcase: unittest.TestCase, *, pm=None, headless=False)
             if pm is not None:
                 data["pm"] = pm
             for cfg in data["members"].values():
+                cfg.pop("hidden", None)
                 cfg.pop("paused", None)
                 cfg.pop("paused_reason", None)
         return data
