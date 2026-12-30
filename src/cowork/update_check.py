@@ -5,6 +5,7 @@ import os
 import re
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from http.client import HTTPException
 from pathlib import Path
@@ -13,12 +14,35 @@ from typing import Any
 from . import __version__, config
 
 REPO = "stilljade/cowork-compendium"
-RELEASES_API_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
+RELEASE_TAG_PREFIX = f"https://github.com/{REPO}/releases/tag/"
 RELEASES_PAGE_URL = f"https://github.com/{REPO}/releases/latest"
 CACHE_TTL_SECONDS = 24 * 3600
 ERROR_TTL_SECONDS = 3600
-DEFAULT_TIMEOUT_SECONDS = 1.5
+DEFAULT_TIMEOUT_SECONDS = 2.5
 MAX_RESPONSE_BYTES = 65536
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl) -> None:
+        return None
+
+
+def _release_target(current_version: str, timeout: float, opener) -> str | None:
+    req = urllib.request.Request(
+        RELEASES_PAGE_URL, method="HEAD", headers={"User-Agent": f"cowork-compendium/{current_version}"},
+    )
+    if opener is None:
+        opener = urllib.request.build_opener(_NoRedirect()).open
+    try:
+        with opener(req, timeout=timeout) as response:
+            return response.geturl()
+    except urllib.error.HTTPError as exc:
+        try:
+            if exc.code in (301, 302, 303, 307, 308) and exc.headers:
+                return exc.headers.get("Location")
+            return None
+        finally:
+            exc.close()
 
 
 def parse_semver(raw: str) -> tuple[int, int, int] | None:
@@ -105,16 +129,12 @@ def check_for_update(
     data = _read_cache(path, now_ts)
     if data is None:
         data = {"checked_at": now_ts, "latest_version": None, "release_url": None}
-        req = urllib.request.Request(RELEASES_API_URL, headers={
-            "Accept": "application/vnd.github+json",
-            "User-Agent": f"cowork-compendium/{current_version}",
-        })
         try:
-            with (opener or urllib.request.urlopen)(req, timeout=timeout) as response:
-                payload = json.loads(response.read(MAX_RESPONSE_BYTES))
-            tag = payload.get("tag_name") if isinstance(payload, dict) else None
-            if parse_semver(tag) is not None:
-                data.update(latest_version=tag.removeprefix("v"), release_url=_release_url(payload.get("html_url")))
+            url = _release_target(current_version, timeout, opener)
+            if isinstance(url, str) and url.startswith(RELEASE_TAG_PREFIX) and url.isprintable():
+                tag = url.removeprefix(RELEASE_TAG_PREFIX).partition("?")[0].partition("#")[0]
+                if parse_semver(tag) is not None:
+                    data.update(latest_version=tag.removeprefix("v"), release_url=f"{RELEASE_TAG_PREFIX}{tag}")
         except (OSError, HTTPException, ValueError, RecursionError):
             pass
         _write_cache(path, data)
