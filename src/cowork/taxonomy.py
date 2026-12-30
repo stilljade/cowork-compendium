@@ -175,7 +175,7 @@ TASK_GROUPS: dict[TaskGroup, tuple[TaskKind, ...]] = {
     TaskGroup.WEB_FIRST: (TaskKind.IMAGE, TaskKind.VIDEO),
 }
 
-EFFORT_ORDER: tuple[str, ...] = ("off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+EFFORT_ORDER: tuple[str, ...] = ("off", "minimal", "low", "medium", "high", "xhigh", "max")
 
 
 def effort_rank(level: str) -> int:
@@ -253,10 +253,10 @@ MODEL_CAPABILITIES: dict[str, ModelCapability] = {
     "gpt-5": _gpt("gpt-5", "GPT-5（日常）", 262144),
     "gpt-5[1M]": _gpt("gpt-5[1M]", "GPT-5 1M（日常长文）", 1000000),
     "gpt-5-pro": _gpt(
-        "gpt-5-pro", "GPT-5 Pro（复杂）", 262144, effort_levels=(*_GPT_EFFORTS, "ultra"),
+        "gpt-5-pro", "GPT-5 Pro（复杂）", 262144, effort_levels=_GPT_EFFORTS,
     ),
     "gpt-5-pro[1M]": _gpt(
-        "gpt-5-pro[1M]", "GPT-5 Pro 1M（复杂长文）", 1000000, effort_levels=(*_GPT_EFFORTS, "ultra"),
+        "gpt-5-pro[1M]", "GPT-5 Pro 1M（复杂长文）", 1000000, effort_levels=_GPT_EFFORTS,
     ),
     "gemini-2.5-flash-lite-low": _antigravity("gemini-2.5-flash-lite-low", "Gemini 2.5 Flash-Lite（低）", "low"),
     "gemini-2.5-flash-lite-medium": _antigravity("gemini-2.5-flash-lite-medium", "Gemini 2.5 Flash-Lite（中）", "medium"),
@@ -267,6 +267,7 @@ MODEL_CAPABILITIES: dict[str, ModelCapability] = {
     "gemini-2.5-pro-high": _antigravity("gemini-2.5-pro-high", "Gemini 2.5 Pro（高）", "high"),
     "gemini-2.5-ultra-medium": _antigravity("gemini-2.5-ultra-medium", "Gemini 2.5 Ultra（中）", "medium"),
     "gemini-2.5-ultra-high": _antigravity("gemini-2.5-ultra-high", "Gemini 2.5 Ultra（高）", "high"),
+    "gemini-2.5-ultra-xhigh": _antigravity("gemini-2.5-ultra-xhigh", "Gemini 2.5 Ultra（极高）", "xhigh"),
     "gemini-pro": ModelCapability(
         model_id="gemini-pro",
         label="Gemini 2.5 Pro",
@@ -291,11 +292,11 @@ MODEL_CAPABILITIES: dict[str, ModelCapability] = {
         model_id="deepseek-reasoner",
         label="DeepSeek Reasoner",
         reasoning=True,
-        supported_effort_levels=("off", "low", "high"),
+        supported_effort_levels=("off", "low", "high", "max"),
         context_window=1000000,
         max_output_tokens=None,
         supported_task_kinds=LLM_TASK_KINDS,
-        source="config/deepseek_patches/{off,low,high}.yml + DeepSeek contextTimeline (deepseek-reasoner 1000000)",
+        source="config/deepseek_patches/{off,low,high,max}.yml + DeepSeek contextTimeline (deepseek-reasoner 1000000)",
     ),
     "quick-fast": ModelCapability(
         model_id="quick-fast",

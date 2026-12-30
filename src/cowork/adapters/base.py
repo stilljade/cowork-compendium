@@ -14,6 +14,7 @@ from typing import Any, Callable, Sequence
 
 from .. import sessions as sessions_module
 from ..config import expand_path
+from ..quota import TOP_PROFILES
 from ..taxonomy import (
     EFFORT_ORDER,
     TaskKind,
@@ -203,15 +204,21 @@ def strict_resume_error(session_id: str, reason: str) -> str:
     return f"任务会话 {session_id} 续接失败：{reason}；如需另起，请传 fresh_session=True"
 
 
+_TOP_EFFORTS = ("max", "xhigh")
+_TOP_ROUTES = {
+    "codex": ("gpt-5-pro", "max"),
+    "claude": ("gpt-5-pro", "xhigh"),
+    "deepseek": ("deepseek-reasoner", "max"),
+    "agy_worker": ("gemini-2.5-ultra-xhigh", "xhigh"),
+}
+
+
 def check_budget(effort: Any) -> None:
-    if isinstance(effort, str) and effort.strip().lower() in ("xhigh", "max"):
-        raise ValueError("中台不支持 xhigh/max 授权验证，请由用户在主会话手动选择")
+    if isinstance(effort, str) and effort.strip().lower() in _TOP_EFFORTS:
+        raise ValueError("禁止手动指定 xhigh/max，仅允许 high_quality 顶档预设")
 
 
-_CODEX_MAX_MODELS = frozenset({"gpt-5-pro", "gpt-5-pro[1M]"})
-
-
-def _is_codex_max_preset_effort(
+def _is_high_quality_preset_top_effort(
     *,
     member_id: str | None,
     member_mode: str | None,
@@ -223,30 +230,21 @@ def _is_codex_max_preset_effort(
     model_explicit: bool,
     effort_explicit: bool,
 ) -> bool:
-    if (
-        member_id != "codex"
-        or member_mode != "max"
-        or model_explicit
-        or effort_explicit
-        or not isinstance(effort, str)
-        or effort.strip().lower() != "max"
-        or model_id not in _CODEX_MAX_MODELS
-    ):
+    if member_mode != "high_quality" or model_explicit or effort_explicit or task_profile not in TOP_PROFILES:
         return False
-    profiles = cli_cfg.get("task_profiles") or {}
-    if task_profile is not None:
-        preset = profiles.get(task_profile)
-        return (
-            isinstance(preset, dict)
-            and preset.get("model") in _CODEX_MAX_MODELS
-            and preset.get("effort") == "max"
-        )
-    if not isinstance(task_kind, str):
+    route = _TOP_ROUTES.get(member_id)
+    if route is None or effort != route[1]:
         return False
-    preset_model = (cli_cfg.get("model_by_task_kind") or {}).get(task_kind, cli_cfg.get("default_model"))
-    return (
-        preset_model in _CODEX_MAX_MODELS
-        and (cli_cfg.get("effort_by_task_kind") or {}).get(task_kind) == "max"
+    preset = (cli_cfg.get("task_profiles") or {}).get(task_profile)
+    if not isinstance(preset, dict):
+        return False
+    preset_model = preset.get("model")
+    preset_effort = preset.get("effort")
+    if (preset_model, preset_effort) != route:
+        return False
+    return model_id == preset_model or (
+        model_id == preset_model + "[1M]"
+        and (cli_cfg.get("long_context_models") or {}).get(preset_model) == model_id
     )
 
 
@@ -299,12 +297,13 @@ def _next_ladder_step(ladder, model, effort, task_kind):
 
 def worker_route(
     cfg, task_kind, model, options, *, explicit_effort=None, adaptive_effort=None, is_pm=False,
-    allow_preset_max=False,
+    member_id=None, member_mode=None,
 ):
     """Resolve worker model/effort from code-declared model capabilities."""
     profile = options["task_profile"]
     if task_kind == TaskKind.DETERMINISTIC.value or profile == "local":
         raise ValueError("固定工作请使用本地脚本 local_script，不派模型")
+    check_budget(explicit_effort)
     profiles = cfg.get("task_profiles", {})
     if "task_profiles" in cfg and not (is_pm and profile is None):
         if not isinstance(profile, str) or not profile.strip() or profile not in profiles:
@@ -312,7 +311,6 @@ def worker_route(
                 f"必须显式传入有效的 task_profile，收到 {profile!r}。"
                 f"该成员支持的 task_profiles: {', '.join(profiles)}"
             )
-        check_budget(explicit_effort)
         if model is not None or explicit_effort is not None:
             raise ValueError("禁止手动指定 model / effort，请通过 task_profile 使用 team.json 中的配方")
     elif profile is not None:
@@ -351,6 +349,16 @@ def worker_route(
     ladder = cfg.get("escalation_ladder") if escalate else None
     if ladder and options["long_context"]:
         ladder = [dict(step, model=variants[step["model"]]) for step in ladder if step["model"] in variants]
+    profile_effort = defaults.get("effort") if profile is not None else None
+    task_effort = cfg.get("effort_by_task_kind", {}).get(task_kind) if profile is None else None
+    base_effort = profile_effort if profile is not None else task_effort
+    allow_preset_top_effort = _is_high_quality_preset_top_effort(
+        member_id=member_id, member_mode=member_mode, cli_cfg=cfg, task_profile=profile,
+        task_kind=task_kind, model_id=selected_model, effort=base_effort,
+        model_explicit=model is not None, effort_explicit=explicit_effort is not None,
+    )
+    if ladder and not allow_preset_top_effort:
+        ladder = [step for step in ladder if step["effort"] not in _TOP_EFFORTS]
     if not cap.reasoning or not cap.supported_effort_levels:
         if options["difficulty"] is not None or options["risk"] is not None:
             raise ValueError(f"模型 {selected_model} 为非推理模型，不支持思考深度参数")
@@ -359,9 +367,6 @@ def worker_route(
         if ladder:
             return (*_next_ladder_step(ladder, selected_model, None, task_kind), None)
         return selected_model, None, None
-    profile_effort = defaults.get("effort") if profile is not None else None
-    # A task kind must never silently raise the selected profile's effort.
-    task_effort = cfg.get("effort_by_task_kind", {}).get(task_kind) if profile is None else None
     if adaptive_effort is not None and profile is None:
         task_effort = adaptive_effort
     candidates = [
@@ -370,14 +375,8 @@ def worker_route(
     ]
     requested = max(candidates, key=effort_rank) if candidates else None
     allowed = tuple(cfg.get("worker_effort_levels", cfg["effort_levels"]))
-    base_effort = profile_effort if profile is not None else task_effort
-    preset_authorizes_max = (
-        allow_preset_max
-        and base_effort == "max"
-        and selected_model in _CODEX_MAX_MODELS
-    )
-    if not preset_authorizes_max:
-        allowed = tuple(level for level in allowed if level != "max")
+    allowed = tuple(level for level in allowed if level not in _TOP_EFFORTS
+                    or (allow_preset_top_effort and level == base_effort))
     effective, clamped_from = resolve_effort_with_clamp(cap, requested, allowed)
     if ladder:
         selected_model, effective = _next_ladder_step(ladder, selected_model, effective, task_kind)
@@ -630,14 +629,10 @@ def build_cli_command_pipeline(
         check_budget(effort)
     clamp_info = None
     worker_effort = None
-    allow_preset_max = (
-        spec.get("member_id") == "codex"
-        and spec.get("member_mode") == "max"
-    )
     if worker_route_enabled:
         model, worker_effort, clamp_info = worker_route(
             cli_cfg, task_kind, model, options, explicit_effort=effort,
-            allow_preset_max=allow_preset_max,
+            member_id=spec.get("member_id"), member_mode=spec.get("member_mode"),
         )
     elif any(v is not None for v in (task_profile, difficulty, risk)) or long_context or reasoning_insufficient or same_hypothesis_failures:
         raise ValueError("细分路由参数仅适用于非 PM 成员")
@@ -704,7 +699,15 @@ def build_cli_command_pipeline(
         if worker_route_enabled and effort is None:
             routed = worker_effort
         selected = norm_effort or routed or default_effort
-        if not _is_codex_max_preset_effort(
+        if selected not in cli_cfg.get("worker_effort_levels", effort_levels):
+            raise ValueError(f"不支持的中台思考等级: {selected!r}")
+        if adapter.uses_model_suffix_effort(spec):
+            selected, model_meta, flags, selected_model_id = adapter.adjust_effort_selection(
+                spec=spec, cli_cfg=cli_cfg, selected=selected, model_meta=model_meta,
+                flags=flags, selected_model_id=selected_model_id,
+                model_explicit=model_explicit, norm_effort=norm_effort,
+            )
+        if not _is_high_quality_preset_top_effort(
             member_id=spec.get("member_id"),
             member_mode=spec.get("member_mode"),
             cli_cfg=cli_cfg,
@@ -716,14 +719,6 @@ def build_cli_command_pipeline(
             effort_explicit=norm_effort is not None,
         ):
             check_budget(selected)
-        if selected not in cli_cfg.get("worker_effort_levels", effort_levels):
-            raise ValueError(f"不支持的中台思考等级: {selected!r}")
-        if adapter.uses_model_suffix_effort(spec):
-            selected, model_meta, flags, selected_model_id = adapter.adjust_effort_selection(
-                spec=spec, cli_cfg=cli_cfg, selected=selected, model_meta=model_meta,
-                flags=flags, selected_model_id=selected_model_id,
-                model_explicit=model_explicit, norm_effort=norm_effort,
-            )
         is_non_reasoning = (model_meta == "gemini-flash") or (
             selected_model_id is not None
             and not get_model_capability(selected_model_id).reasoning

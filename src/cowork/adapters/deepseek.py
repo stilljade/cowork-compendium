@@ -95,11 +95,14 @@ def deepseek_write_task_kinds(team: dict[str, Any]) -> frozenset[str]:
 
 def deepseek_headless_command(executable: str, meta: dict[str, Any]) -> list[str]:
     """Use the already validated recipe with either the ds launcher or its deepseek fallback."""
-    return [
+    command = [
         executable, *(["deepseek"] if Path(executable).name == "ds" else []),
         "--profile", "headless", "--patch", str(DEEPSEEK_PATCH_DIR / f"{meta['effective_effort']}.yml"),
-        "--permission-mode", meta["permission_mode"], "--json", "-",
     ]
+    slim_patch = DEEPSEEK_PATCH_DIR / "headless_slim.yml"
+    if not slim_patch.is_symlink() and slim_patch.is_file():
+        command.extend(["--patch", str(slim_patch)])
+    return command + ["--permission-mode", meta["permission_mode"], "--json", "-"]
 
 
 def build_deepseek_command(
@@ -123,6 +126,7 @@ def build_deepseek_command(
         raise ValueError(f"不支持的 DeepSeek 权限模式: {permission_mode!r}")
     data_team = team if team is not None else (load_team_fn or _config_load_team)()
     spec = deepseek_spec(data_team)
+    member_mode = data_team["members"]["deepseek"].get("_active_member_mode")
     allowed = spec.get("worker_effort_levels", spec["effort_levels"])
     fixed_model = str(spec["fixed_model"])
     validate_model_capability(fixed_model, task_kind=task_kind)
@@ -131,11 +135,16 @@ def build_deepseek_command(
     is_pm = task_profile is None and resolve_active_pm(data_team, main_cli=main_cli, required=False) == "deepseek"
     if is_pm or "task_profiles" not in spec:
         check_budget(effort)
-    _, routed, clamp_info = worker_route(spec, task_kind, None, dict(
+    options = dict(
         task_profile=task_profile, difficulty=difficulty, risk=risk,
         long_context=long_context, reasoning_insufficient=reasoning_insufficient,
         same_hypothesis_failures=same_hypothesis_failures,
-    ), explicit_effort=effort, adaptive_effort=adaptive[0] if adaptive else None, is_pm=is_pm)
+    )
+    _, routed, clamp_info = worker_route(
+        spec, task_kind, None, options, explicit_effort=effort,
+        adaptive_effort=adaptive[0] if adaptive else None, is_pm=is_pm,
+        member_id="deepseek", member_mode=member_mode,
+    )
     if effort is not None:
         routed = None
         clamp_info = None
@@ -143,7 +152,14 @@ def build_deepseek_command(
         norm_effort = routed or spec["default_effort"]
     elif not isinstance(effort, str) or (norm_effort := effort.strip().lower()) not in allowed:
         raise ValueError(f"不支持的 DeepSeek 思考档: {effort!r}，允许值: {list(allowed)}")
-    check_budget(norm_effort)
+    if not base._is_high_quality_preset_top_effort(
+        member_id="deepseek", member_mode=member_mode, cli_cfg=spec, task_profile=task_profile,
+        task_kind=task_kind, model_id=fixed_model, effort=norm_effort,
+        model_explicit=False, effort_explicit=effort is not None,
+    ):
+        check_budget(norm_effort)
+    if norm_effort not in allowed:
+        raise ValueError(f"不支持的 DeepSeek 思考档: {norm_effort!r}")
     validate_model_capability(fixed_model, effort=norm_effort)
     if patch_dir is not None and Path(patch_dir).resolve() != DEEPSEEK_PATCH_DIR.resolve():
         raise ValueError("DeepSeek 仅允许项目内的思考档补丁文件")
@@ -175,9 +191,8 @@ def build_deepseek_command(
             non_reasoning=False,
         ),
     }
-    active_mode = ((data_team.get("members") or {}).get("deepseek") or {}).get("_active_member_mode")
-    if active_mode:
-        meta["member_mode"] = str(active_mode)
+    if member_mode:
+        meta["member_mode"] = str(member_mode)
     if meta["route_reason"].startswith("adaptive:"):
         logger.info(
             "effort adaptive member=deepseek task_kind=%s model=%s effort=%s reason=%s",

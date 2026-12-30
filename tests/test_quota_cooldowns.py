@@ -444,11 +444,11 @@ class QuotaCooldownTests(unittest.TestCase):
                 "document", "simple_fix", "research", "development", "reconstruction",
                 "design", "requirements", "code_review", "doc_review",
             )
-            heavy_8 = (
+            heavy = (
                 "visual_acceptance", "technical_plan", "cross_module", "debug",
-                "architecture", "core_review", "decision", "breakthrough",
             )
-            self.assertEqual(1 + len(light_6) + len(daily_9) + len(heavy_8), 24)
+            top = ("architecture", "core_review", "decision", "breakthrough")
+            self.assertEqual(1 + len(light_6) + len(daily_9) + len(heavy) + len(top), 24)
             for p in light_6:
                 cmd, meta = dispatch.build_cli_command("agy_rw", "PROMPT", "/fake/agy", task_profile=p)
                 self.assertEqual(meta["model"], "gemini-2.5-flash-medium", p)
@@ -462,7 +462,13 @@ class QuotaCooldownTests(unittest.TestCase):
                 self.assertEqual(meta["effective_effort"], "high", p)
                 self.assertEqual(meta["member_mode"], "high_quality", p)
                 self.assertIn("gemini-2.5-pro-high", allowed)
-            for p in heavy_8:
+            for p in top:
+                cmd, meta = dispatch.build_cli_command("agy_rw", "PROMPT", "/fake/agy", task_profile=p)
+                self.assertEqual(meta["model"], "gemini-2.5-ultra-xhigh", p)
+                self.assertEqual(meta["effective_effort"], "xhigh", p)
+                self.assertIn("gemini-2.5-ultra-xhigh", cmd)
+                self.assertNotIn("--effort", cmd)
+            for p in heavy:
                 cmd, meta = dispatch.build_cli_command("agy_rw", "PROMPT", "/fake/agy", task_profile=p)
                 self.assertEqual(meta["model"], "gemini-2.5-ultra-high", p)
                 self.assertEqual(meta["effective_effort"], "high", p)
@@ -744,16 +750,16 @@ class QuotaCooldownTests(unittest.TestCase):
             self.assertEqual((doubao_ce["model"], doubao_ce["effective_effort"]), ("deepseek-v3", "high"))
 
             _, ds_ce = dispatch.build_deepseek_command("/fake/ds", task_profile="visual_acceptance")
-            self.assertEqual((ds_ce["model"], ds_ce["effective_effort"]), ("deepseek-reasoner", "high"))
+            self.assertEqual((ds_ce["model"], ds_ce["effective_effort"]), ("deepseek-reasoner", "low"))
 
             _, gpi_ce = dispatch.build_cli_command("gemini_pi", "PROMPT", "/fake/gpi", task_profile="research")
-            self.assertEqual((gpi_ce["model"], gpi_ce["effective_effort"]), ("gemini-pro", "medium"))
+            self.assertEqual((gpi_ce["model"], gpi_ce["effective_effort"]), ("gemini-pro", "low"))
 
             cweb_ce = config.resolve_web_config("chatgpt_web", task_profile="image_complex")
-            self.assertEqual((cweb_ce["model"], cweb_ce["effort"]), ("gpt-5-pro", "high"))
+            self.assertEqual((cweb_ce["model"], cweb_ce["effort"]), ("gpt-5-pro", "medium"))
             self.assertNotIn("member_mode", cweb_ce)
             cweb_def_ce = config.resolve_web_config("chatgpt_web", task_kind="image")
-            self.assertEqual((cweb_def_ce["model"], cweb_def_ce["effort"]), ("gpt-5-pro", "medium"))
+            self.assertEqual((cweb_def_ce["model"], cweb_def_ce["effort"]), ("gpt-5", "medium"))
 
             gflow_ce = config.resolve_web_config("google_flow", task_profile="image_default")
             self.assertEqual((gflow_ce["model"], gflow_ce["effort"], gflow_ce["resolution"]), ("imagen-4", "high", "2K"))
@@ -788,7 +794,7 @@ class QuotaCooldownTests(unittest.TestCase):
             self.assertEqual((codex_hq["model"], codex_hq["effective_effort"], codex_hq["member_mode"]), ("gpt-5-pro", "high", "high_quality"))
 
             _, claude_hq = dispatch.build_cli_command("claude", "PROMPT", "/fake/claude", task_profile="architecture")
-            self.assertEqual((claude_hq["model"], claude_hq["effective_effort"], claude_hq["member_mode"]), ("gpt-5-pro", "high", "high_quality"))
+            self.assertEqual((claude_hq["model"], claude_hq["effective_effort"], claude_hq["member_mode"]), ("gpt-5-pro", "xhigh", "high_quality"))
 
             aq_fast_cmd, aq_fast_hq = dispatch.build_cli_command("aws_quick", "PROMPT", "/fake/aq", task_kind="research", task_profile="copy")
             self.assertEqual(aq_fast_hq["model"], "quick-fast")
@@ -826,10 +832,10 @@ class QuotaCooldownTests(unittest.TestCase):
             # Expiry after 2h1s automatically drops all 8 high_quality modes while keeping 4h direct_author intact
             after_2h = self.now + timedelta(hours=2, seconds=1)
             with patch.object(quota, "_now", side_effect=lambda value: value or after_2h):
-                self.assertEqual(config.resolve_web_config("chatgpt_web", task_kind="image")["model"], "gpt-5-pro")
+                self.assertEqual(config.resolve_web_config("chatgpt_web", task_kind="image")["model"], "gpt-5")
                 self.assertEqual(config.resolve_web_config("google_flow", task_profile="image_default")["effort"], "high")
                 _, ds_after = dispatch.build_deepseek_command("/fake/ds", task_profile="visual_acceptance")
-                self.assertEqual(ds_after["effective_effort"], "high")
+                self.assertEqual(ds_after["effective_effort"], "low")
                 self.assertIsNotNone(quota.is_pm_direct_author_active("antigravity", path=self.path, now=after_2h))
 
             # Single-member cost_effective clears surviving high_quality without clobbering direct_author on codex
@@ -933,10 +939,10 @@ class QuotaCooldownTests(unittest.TestCase):
             t_after_2h = self.now + timedelta(hours=2, seconds=1)
             with patch.object(quota, "_now", side_effect=lambda value: value or t_after_2h):
                 _, ds_2h = dispatch.build_deepseek_command("/fake/ds", task_profile="visual_acceptance")
-                self.assertEqual(ds_2h["effective_effort"], "high")
+                self.assertEqual(ds_2h["effective_effort"], "low")
                 self.assertNotIn("member_mode", ds_2h)
                 _, codex_2h = dispatch.build_cli_command("codex_rw", "PROMPT", "/fake/codex", task_profile="technical_plan")
-                self.assertEqual((codex_2h["model"], codex_2h["effective_effort"]), ("gpt-5-pro", "high"))
+                self.assertEqual((codex_2h["model"], codex_2h["effective_effort"]), ("gpt-5", "medium"))
                 self.assertNotIn("member_mode", codex_2h)
 
                 self.assertIsNotNone(quota.is_pm_direct_author_active("deepseek", path=self.path, now=t_after_2h))
@@ -979,7 +985,7 @@ class QuotaCooldownTests(unittest.TestCase):
             ce_single = quota.set_member_mode("codex", "cost_effective", path=self.path, now=self.now)
             self.assertTrue(ce_single["removed"])
             _, codex_after_ce = dispatch.build_cli_command("codex_rw", "PROMPT", "/fake/codex", task_profile="technical_plan")
-            self.assertEqual((codex_after_ce["model"], codex_after_ce["effective_effort"]), ("gpt-5-pro", "high"))
+            self.assertEqual((codex_after_ce["model"], codex_after_ce["effective_effort"]), ("gpt-5", "medium"))
             self.assertIsNotNone(quota.is_pm_direct_author_active("codex", path=self.path, now=self.now))
 
             # Re-enable codex high_quality (dual-active again), then bulk `all` -> cost_effective
@@ -989,9 +995,9 @@ class QuotaCooldownTests(unittest.TestCase):
             self.assertCountEqual(bulk_ce["cleared_members"], ["codex", "deepseek"])
             # Both codex and deepseek revert to cost_effective AND both retain direct_author!
             _, codex_after_all = dispatch.build_cli_command("codex_rw", "PROMPT", "/fake/codex", task_profile="technical_plan")
-            self.assertEqual(codex_after_all["model"], "gpt-5-pro")
+            self.assertEqual(codex_after_all["model"], "gpt-5")
             _, ds_after_all = dispatch.build_deepseek_command("/fake/ds", task_profile="visual_acceptance")
-            self.assertEqual(ds_after_all["effective_effort"], "high")
+            self.assertEqual(ds_after_all["effective_effort"], "low")
             self.assertIsNotNone(quota.is_pm_direct_author_active("codex", path=self.path, now=self.now))
             self.assertIsNotNone(quota.is_pm_direct_author_active("deepseek", path=self.path, now=self.now))
 

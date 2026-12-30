@@ -12,6 +12,7 @@ if str(SRC) not in sys.path:
 
 from cowork import cli, config, dispatch, gate
 from cowork.taxonomy import (
+    EFFORT_ORDER,
     MODEL_CAPABILITIES,
     ROLE_SPECS,
     TASK_GROUPS,
@@ -137,6 +138,22 @@ class TaxonomyTests(unittest.TestCase):
 class CapabilityTests(unittest.TestCase):
     def setUp(self):
         patch_unpaused_team(self)
+
+    def test_top_capabilities_are_not_static_worker_permissions(self):
+        self.assertEqual(EFFORT_ORDER, ("off", "minimal", "low", "medium", "high", "xhigh", "max"))
+        for model in ("gpt-5-pro", "gpt-5-pro[1M]"):
+            self.assertEqual(get_model_capability(model).supported_effort_levels, EFFORT_ORDER[2:])
+        self.assertEqual(get_model_capability("deepseek-reasoner").supported_effort_levels,
+                         ("off", "low", "high", "max"))
+        self.assertEqual(get_model_capability("gemini-2.5-ultra-xhigh").supported_effort_levels, ("xhigh",))
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "team.json"
+            for member, top in (("claude", "xhigh"), ("codex", "max"), ("deepseek", "max"), ("agy_worker", "xhigh")):
+                data = json.loads(config.TEAM_FILE.read_text())
+                data["members"][member]["cli"]["worker_effort_levels"].append(top)
+                path.write_text(json.dumps(data))
+                with self.subTest(member=member), self.assertRaisesRegex(ValueError, "worker_effort_levels"):
+                    config.load_team(path)
 
     def test_every_configured_model_has_capability(self):
         team = config.load_team()

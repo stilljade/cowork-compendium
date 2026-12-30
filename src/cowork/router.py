@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from . import budget, quota
+from .adapters.base import _TOP_EFFORTS, check_budget
 from .config import load_team, resolve_member_id
 from .taxonomy import (
     EFFORT_ORDER,
@@ -50,6 +51,7 @@ def effort_ladder(team: dict[str, Any], member: str, task_kind: str, model: str 
     return [
         level for level in EFFORT_ORDER
         if level in cap.supported_effort_levels and level in allowed
+        and level not in _TOP_EFFORTS
     ]
 
 
@@ -145,19 +147,19 @@ def recommend_route(
         raise ValueError("task_kind 必须是非空字符串")
     model = _task_model(cli, task_kind)
     cap = get_model_capability(model)
-    ladder = effort_ladder(data, canonical, task_kind, model)
+    check_budget(explicit_effort)
+    ladder = effort_ladder(data, canonical, task_kind)
     if not cap.reasoning:
         if explicit_effort is not None:
             raise ValueError(f"模型 {model} 为非推理模型，不支持指定思考深度")
         effort, clamped_from, reason = None, None, "non_reasoning"
     else:
-        allowed = tuple(cli.get("worker_effort_levels", cli.get("effort_levels", ())))
         requested = (
             explicit_effort
             if explicit_effort is not None
             else (cli.get("effort_by_task_kind") or {}).get(task_kind) or cli.get("default_effort")
         )
-        effort, clamped_from = resolve_effort_with_clamp(cap, requested, allowed)
+        effort, clamped_from = resolve_effort_with_clamp(cap, requested, ladder)
         reason = "explicit" if explicit_effort is not None else "preset"
         if clamped_from:
             reason = f"clamped:{clamped_from}->{effort}"

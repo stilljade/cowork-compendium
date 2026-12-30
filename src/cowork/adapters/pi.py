@@ -6,7 +6,7 @@ import json
 import shlex
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from . import base
 from .base import (
@@ -119,6 +119,19 @@ def pi_recovery_prompt(code: str) -> str:
     return PI_CONTINUE_PROMPT
 
 
+def headless_slim_flags(base_args: Sequence[str] = (), flags: Sequence[str] = ()) -> list[str]:
+    options = set(base_args) | set(flags)
+    return [
+        flag for flag, alias in (
+            ("--no-mcp", None),
+            ("--no-skills", "-ns"),
+            ("--no-prompt-templates", "-np"),
+            ("--no-themes", None),
+        )
+        if flag not in options and alias not in options
+    ]
+
+
 class PiAdapter(ProviderAdapter):
     protocol = "pi"
     session_glob_pattern = ".pi/agent/sessions/*/*_{session_id}.jsonl"
@@ -130,6 +143,25 @@ class PiAdapter(ProviderAdapter):
     requires_resume_file = True
     uses_parsed_context_tokens = True
     uses_pi_session_key = True
+
+    def assemble_command(
+        self,
+        *,
+        executable: str,
+        base_args: list[str],
+        flags: list[str],
+        session_flags: list[str],
+        prompt: str,
+        session_protocol: str | None = None,
+    ) -> list[str]:
+        return super().assemble_command(
+            executable=executable,
+            base_args=base_args,
+            flags=headless_slim_flags(base_args, flags) + list(flags),
+            session_flags=session_flags,
+            prompt=prompt,
+            session_protocol=session_protocol,
+        )
 
     def build_headless_command(
         self,

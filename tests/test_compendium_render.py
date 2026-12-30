@@ -136,7 +136,7 @@ class CompendiumTest(unittest.TestCase):
 
     def test_model_groups_and_escaping(self):
         cli = self.team['members']['gemini_pi']['cli']
-        self.assertEqual(report.task_groups(cli).count('<strong>'), 2)
+        self.assertEqual(report.task_groups(cli).count('<strong>'), 3)
         cli['model_by_task_kind']['code'] = 'dynamic-model'
         self.team['members']['codex']['name'] = '<x>'
         page = self.render()
@@ -149,10 +149,11 @@ class CompendiumTest(unittest.TestCase):
         profiles = cli['task_profiles']
         self.assertEqual(len(profiles), 24)
         page = self.render()
+        self.assertIn('Codex、DeepSeek 为 max，Claude、AGY 为 xhigh', page)
         for section in (page.split('aria-labelledby="card-claude">')[1].split('</article>')[0],
                         page.split('id="advanced-0"')[1].split('id="advanced-1"')[0]):
             for text in ('手选，推荐 gpt-5-pro[1M] · high', '非 PM 默认',
-                         f'{cli["default_model"]} · medium', 'low / medium / high / xhigh / max',
+                         f'{cli["default_model"]} · medium', '<dd>low / medium / high / xhigh</dd>',
                          '接单非默认', '本地执行，不调用模型', '<details class="profiles">',
                          *cli['model_roles'].values(), *cli['long_context_models'].values()):
                 self.assertIn(text, section)
@@ -175,12 +176,13 @@ class CompendiumTest(unittest.TestCase):
         self.assertEqual(page.count('<details class="profiles">'), visible_clis * 2)
         self.assertIn('gemini-flash · 不支持独立思考参数', page)
         self.assertIn('固定模型 deepseek-reasoner', page)
-        self.assertIn('无可信授权，中台拒绝', page)
+        self.assertIn('禁止手动指定顶档', page)
         for mid in report.ORDER:
             cli = self.team['members'][mid]['cli']
             card = page.split(f'aria-labelledby="card-{mid}">')[1].split('</article>')[0]
             self.assertIn(' / '.join(cli['worker_effort_levels']), card)
-            self.assertIn('非 PM 自动最高 high', card)
+            self.assertIn('默认 cost_effective，自动最高 high', card)
+            self.assertIn('显式开启 high_quality', card)
             self.assertEqual(len(cli['task_profiles']), 24)
             for key, item in cli['task_profiles'].items():
                 self.assertIn(f'<small>{key}</small>', card)

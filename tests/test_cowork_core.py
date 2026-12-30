@@ -111,6 +111,7 @@ sys.exit(cli.main(['status', '--json']))
             command, _ = dispatch.build_deepseek_command(exe, "low")
             expected = [exe] + (["deepseek"] if name == "ds" else [])
             expected += ["--profile", "headless", "--patch", str(config.DEEPSEEK_PATCH_DIR / "low.yml"),
+                         "--patch", str(config.DEEPSEEK_PATCH_DIR / "headless_slim.yml"),
                          "--permission-mode", "read-only", "--json", "-"]
             self.assertEqual(command, expected)
 

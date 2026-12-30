@@ -1,0 +1,8 @@
+- id: session-title-llm
+  disabled: true
+- id: orca-agent-hooks
+  disabled: true
+- id: upstream-skills
+  disabled: true
+- id: skill-filesystem
+  disabled: true

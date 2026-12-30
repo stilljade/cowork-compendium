@@ -193,8 +193,9 @@ def task_groups(cli):
                    for (model, level), tasks in groups.items())
 
 
-BUDGET_POLICY = ('非 PM 自动最高 high，且不超过成员接单上限。xhigh 需用户当次同意，max 仅限用户明确指定。'
-                 '中台没有可信授权通道，拒绝显式指定高于 high 的档位。')
+BUDGET_POLICY = ('默认 cost_effective，自动最高 high，且不超过成员接单上限。'
+                 '显式开启 high_quality 后，仅架构、核心审查、决策和攻关预设可用顶档，'
+                 'Codex、DeepSeek 为 max，Claude、AGY 为 xhigh。手动指定顶档一律拒绝。')
 
 
 def route_text(model, effort):
@@ -504,9 +505,9 @@ def model_flow(team):
                   'matchTask -->|有| routed[采用任务预设配置]', 'matchTask -->|无| fallback[沿用成员默认预设]',
                   'routed --> diagnosis["自动路由在证据不足时保留预设"]',
                   'fallback --> diagnosis',
-                  'diagnosis --> budget[自动最高 high 且不超过成员上限]',
+                  'diagnosis --> budget[按成员模式和任务预设限制档位]',
                   'budget --> autoModel{gemini-flash？}', 'autoModel -->|是| omit[不传独立思考参数] --> run',
-                  'autoModel -->|否| run([按最终配置执行])', 'allowed -->|显式 xhigh 或 max| blocked[无可信授权，中台拒绝]:::mark'])
+                  'autoModel -->|否| run([按最终配置执行])', 'allowed -->|显式 xhigh 或 max| blocked[禁止手动指定顶档]:::mark'])
     return flow('\n'.join(lines),
                 BUDGET_POLICY + '图下表格为各成员常规任务预设值。自动路由综合任务风险、可验证性与历史实测结果。交互式续接保留原会话模型/深度（长篇叙事任务除外）。细分任务见成员详情。',
                 '<div class="model-rules">' + ''.join(rules) + '</div>')

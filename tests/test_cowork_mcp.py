@@ -59,7 +59,8 @@ class DispatchTests(unittest.TestCase):
         self.assertTrue(cfg['dynamic_model'])
         self.assertTrue(cfg['dynamic_effort'])
         self.assertEqual(cfg['default_model'], 'gpt-5')
-        self.assertEqual(cfg['effort_levels'], ['low', 'medium', 'high', 'xhigh', 'max'])
+        self.assertEqual(cfg['effort_levels'], ['low', 'medium', 'high', 'xhigh'])
+        self.assertEqual(cfg['worker_effort_levels'], ['low', 'medium', 'high'])
         for member in ('claude', 'claude_adb'):
             defaults, metadata = dispatch.build_cli_command(member, 'prompt', '/fake', task_profile='development')
             self.assertEqual(defaults[-1], 'prompt')
@@ -140,7 +141,7 @@ class DispatchTests(unittest.TestCase):
                                         reasoning_insufficient=True, same_hypothesis_failures=1)
                     self.assertNotIn(upgraded['effort'].split()[0], ('xhigh', 'max'))
             for effort in ('XHIGH', ' max '):
-                with self.assertRaisesRegex(ValueError, '主会话'):
+                with self.assertRaisesRegex(ValueError, 'xhigh/max'):
                     build(task_profile='development', effort=effort)
             with self.assertRaisesRegex(ValueError, '同一假设'):
                 build(task_profile='research', same_hypothesis_failures=2)
@@ -216,6 +217,12 @@ class DispatchTests(unittest.TestCase):
         self.assertIs(run.call_args.kwargs['stdin'], dispatch.subprocess.DEVNULL)
 
     def test_static_patches(self):
+        slim = config.DEEPSEEK_PATCH_DIR / 'headless_slim.yml'
+        self.assertFalse(slim.is_symlink())
+        self.assertEqual(slim.read_text(encoding='utf-8'), ''.join(
+            f'- id: {name}\n  disabled: true\n'
+            for name in ('session-title-llm', 'orca-agent-hooks', 'upstream-skills', 'skill-filesystem')
+        ))
         for level in ('off', 'low', 'high', 'max'):
             patch_path = config.DEEPSEEK_PATCH_DIR / f'{level}.yml'
             text = patch_path.read_text(encoding='utf-8')
@@ -246,7 +253,7 @@ class DispatchTests(unittest.TestCase):
     def test_effort_override_and_unmapped_fallback(self):
         for member in ('claude', 'codex_rw'):
             for effort in (' MAX ', 'xhigh'):
-                with self.assertRaisesRegex(ValueError, '主会话'):
+                with self.assertRaisesRegex(ValueError, 'xhigh/max'):
                     dispatch.build_cli_command(member, 'task', '/fake', effort=effort, task_kind='script', task_profile='script')
             with self.assertRaisesRegex(ValueError, 'task_profile'):
                 dispatch.build_cli_command(member, 'task', '/fake', task_kind='image')
@@ -349,6 +356,7 @@ class DispatchTests(unittest.TestCase):
                 prefix = ['/fake/ds', 'deepseek'] if paths[0] else ['/fake/deepseek']
                 self.assertEqual(cmd, prefix + [
                     '--profile', 'headless', '--patch', str(config.DEEPSEEK_PATCH_DIR / 'low.yml'),
+                    '--patch', str(config.DEEPSEEK_PATCH_DIR / 'headless_slim.yml'),
                     '--permission-mode', 'read-only', '--json', '-',
                 ])
                 self.assertIn('task', run.call_args.kwargs['input'])
@@ -363,7 +371,7 @@ class McpAsyncDispatchTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(m._reviews, '_spawn_job') as spawn:
             for tool, args in [(m.start_deepseek_job, ('task',)),
                                (m.start_cli_job, ('deepseek_ro', 'task')), (m.start_cli_job, ('codex_ro', 'task'))]:
-                for options, expected in [(dict(effort='max'), '主会话'),
+                for options, expected in [(dict(effort='max'), 'xhigh/max'),
                                           (dict(same_hypothesis_failures=2), '同一假设')]:
                     result = await tool(*args, task_kind='research', task_profile='research', **options)
                     self.assertIn(expected, str(result))

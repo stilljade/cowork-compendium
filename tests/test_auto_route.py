@@ -189,16 +189,16 @@ class AutoRouteTests(unittest.TestCase):
         self.assertEqual(critical["route"]["mode"], "quality")
         self.assertTrue(critical["route"]["fallback_to_preset"])
 
-    def test_auto_start_respects_codex_max_fixed_tier(self):
-        quota.set_member_mode("codex", "max", duration="1h", path=self.quota_path)
+    def test_auto_start_respects_high_quality_top_profiles(self):
+        quota.set_member_mode("codex", "high_quality", duration="1h", path=self.quota_path)
         applied = quota.apply_member_modes(config.load_team())
         codex_profiles = applied["members"]["codex"]["cli"]["task_profiles"]
-        self.assertEqual(sum(1 for row in codex_profiles.values() if row.get("effort") == "max"), 11)
+        self.assertEqual(sum(1 for row in codex_profiles.values() if row.get("effort") == "max"), 4)
         self._write_ledger(self._history("codex", "codex_rw", 4, 5000, "gamma"))
-        card = self._start_auto("card-max", mode="quality", risk="high", verifiability="weak")
+        card = self._start_auto("card-max", task_profile="architecture", mode="quality", risk="high", verifiability="weak")
         self.assertEqual((card["author"], card["channel"]), ("codex", "codex_rw"))
         self.assertEqual((card["route"]["model"], card["route"]["effort"], card["route"]["member_mode"]),
-                         ("gpt-5-pro", "max", "max"))
+                         ("gpt-5-pro", "max", "high_quality"))
         dry = self._run_pm(
             f"run --task-id card-max --prompt 执行任务 --cwd {self.root} --dry-run"
         )

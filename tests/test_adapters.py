@@ -43,6 +43,17 @@ from cowork.adapters import pi as pi_mod
 from tests._helpers import patch_unpaused_team
 
 
+CODEX_FEATURE_FLAGS = [
+    "--disable", "plugins",
+    "--disable", "memories",
+    "--disable", "apps",
+    "--disable", "computer_use",
+    "--disable", "browser_use",
+    "--disable", "in_app_browser",
+    "--disable", "hooks",
+]
+
+
 class AdapterRegistryTests(unittest.TestCase):
     def test_registry_contains_all_seven_protocols(self):
         self.assertEqual(
@@ -106,6 +117,7 @@ class AdapterTestBase(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        self.enterContext(patch.dict(os.environ, {"CODEX_HOME": str(self.root)}))
 
     def build(self, protocol: str, member: str, prompt: str = "prompt", **kwargs):
         spec = self.specs[member]
@@ -115,6 +127,81 @@ class AdapterTestBase(unittest.TestCase):
 
 
 class HeadlessCommandTests(AdapterTestBase):
+    def test_codex_headless_slim_flags_precede_model_and_session_flags(self):
+        (self.root / "config.toml").write_text(
+            '[mcp_servers]\ntext = "value"\nnumber = 1\n'
+            '[mcp_servers.zulu-tools]\nenabled = true\n'
+            '[mcp_servers.alpha_tools]\n'
+            '[mcp_servers.inactive]\nenabled = false\n'
+            '[mcp_servers."with.dot"]\n'
+            '[mcp_servers."with space"]\n'
+            "[mcp_servers.'with\"quote']\n",
+            encoding="utf-8",
+        )
+        expected = CODEX_FEATURE_FLAGS + [
+            "-c", "mcp_servers.alpha_tools.enabled=false",
+            "-c", "mcp_servers.zulu-tools.enabled=false",
+        ]
+        model_flags = ["-m", "gpt-5", "-c", 'model_reasoning_effort="medium"']
+        session_id = "11111111-1111-4111-8111-111111111111"
+        output_file = str(self.root / "out.jsonl")
+        for member, sandbox in (("codex_ro", "read-only"), ("codex_rw", "workspace-write")):
+            for resume in (False, True):
+                for add_dir in (False, True):
+                    with self.subTest(member=member, resume=resume, add_dir=add_dir):
+                        base_args = self.specs[member]["base_args"][:]
+                        if add_dir:
+                            base_args.extend(["--add-dir", str(self.root)])
+                        specs = {member: {**self.specs[member], "base_args": base_args}}
+                        session = {
+                            "protocol": "codex",
+                            "output_file": output_file,
+                            "resume_session_id": session_id,
+                        } if resume else None
+                        command, _ = dispatch.build_cli_command(
+                            member, "PROMPT", "/fake/bin", team=self.team, _specs=specs,
+                            task_kind="code", task_profile="development", session=session,
+                        )
+                        if resume:
+                            prefix = ["/fake/bin", "exec", "resume", "--skip-git-repo-check"]
+                            session_flags = [
+                                "-c", f'sandbox_mode="{sandbox}"',
+                                "--json", "-o", output_file, session_id,
+                            ]
+                        else:
+                            prefix = ["/fake/bin", "exec", "--skip-git-repo-check", "--sandbox", sandbox]
+                            session_flags = []
+                        if add_dir:
+                            prefix.extend(["--add-dir", str(self.root)])
+                        prompt_args = ["--", "PROMPT"] if add_dir else ["PROMPT"]
+                        self.assertEqual(
+                            command, prefix + expected + model_flags + session_flags + prompt_args,
+                        )
+
+    def test_codex_headless_slim_flags_with_unusable_config(self):
+        config_path = self.root / "config.toml"
+        with self.subTest(config="missing"):
+            self.assertEqual(codex_mod.headless_slim_flags(), CODEX_FEATURE_FLAGS)
+        config_path.write_text("[mcp_servers.broken", encoding="utf-8")
+        with self.subTest(config="invalid"):
+            self.assertEqual(codex_mod.headless_slim_flags(), CODEX_FEATURE_FLAGS)
+        config_path.unlink()
+        target = self.root / "other.toml"
+        target.write_text("[mcp_servers.linked]\n", encoding="utf-8")
+        config_path.symlink_to(target)
+        with self.subTest(config="symlink"):
+            self.assertEqual(codex_mod.headless_slim_flags(), CODEX_FEATURE_FLAGS)
+
+    def test_codex_rechecks_open_config_descriptor(self):
+        config_path = self.root / "config.toml"
+        config_path.write_text("[mcp_servers.local]\n", encoding="utf-8")
+        with patch.object(codex_mod.os, "fstat", return_value=self.root.stat()) as fstat:
+            self.assertEqual(codex_mod.headless_slim_flags(), CODEX_FEATURE_FLAGS)
+            fstat.assert_called_once()
+        with patch.object(codex_mod.os, "open", side_effect=OSError) as opener:
+            self.assertEqual(codex_mod.headless_slim_flags(), CODEX_FEATURE_FLAGS)
+            self.assertTrue(opener.call_args.args[1] & os.O_NOFOLLOW)
+
     def test_codex_headless_and_resume_shape_matches_dispatch(self):
         command, meta = self.build(
             "codex", "codex_ro", "PROMPT", task_kind="code", task_profile="development",
@@ -183,6 +270,7 @@ class HeadlessCommandTests(AdapterTestBase):
             "claude", "claude", "prompt", task_kind="code", task_profile="script",
             add_dirs=["/tmp"], allowed_tools=["Read"],
         )
+        self.assertEqual(command[:5], ["/fake/bin", "-p", "--safe-mode", "--permission-mode", "dontAsk"])
         self.assertEqual(command[-10:], [
             "--model", "gpt-5", "--effort", "low",
             "--add-dir", "/tmp", "--allowedTools", "Read", "--", "prompt",
@@ -210,6 +298,20 @@ class HeadlessCommandTests(AdapterTestBase):
         )
         self.assertIn("--resume", resumed)
         self.assertNotIn("--session-id", resumed)
+
+    def test_claude_headless_respects_existing_options(self):
+        for base_args, flags, added in (
+            (["-p", "--safe-mode"], [], ["--permission-mode", "dontAsk"]),
+            (["-p"], ["--permission-mode=plan"], ["--safe-mode"]),
+            (["-p", "--permission-mode", "default"], ["--safe-mode"], []),
+            (["-p", "--safe-mode"], ["--permission-mode", "plan"], []),
+        ):
+            with self.subTest(base_args=base_args, flags=flags):
+                command = ClaudeAdapter().assemble_command(
+                    executable="claude", base_args=base_args, flags=flags,
+                    session_flags=["--resume", "id"], prompt="prompt",
+                )
+                self.assertEqual(command, ["claude", *base_args, *added, *flags, "--resume", "id", "prompt"])
 
     def test_claude_scope_and_session_validation(self):
         for name in ("add_dirs", "allowed_tools"):
@@ -269,7 +371,11 @@ class HeadlessCommandTests(AdapterTestBase):
         self.assertEqual(command, dispatched)
         self.assertEqual(meta, dispatched_meta)
         self.assertEqual(command[0], "/fake/bin")
-        self.assertEqual(command[command.index("--thinking") + 1], "medium")
+        self.assertEqual(command[1:6], [
+            "--no-mcp", "--no-skills", "--no-prompt-templates", "--no-themes", "--model",
+        ])
+        self.assertTrue({"--no-extensions", "-ne", "--no-context-files", "-nc"}.isdisjoint(command))
+        self.assertEqual(command[command.index("--thinking") + 1], "low")
         self.assertIn("--mode", command)
         self.assertIn("json", command)
         self.assertIn("--print", command)
@@ -290,6 +396,15 @@ class HeadlessCommandTests(AdapterTestBase):
                 "pi", "gemini_pi", "prompt", task_kind="research", task_profile="research",
                 session={"protocol": "pi"},
             )
+
+    def test_pi_headless_deduplicates_aliases(self):
+        for skills, prompts in (("-ns", "-np"), ("--no-skills", "--no-prompt-templates")):
+            with self.subTest(skills=skills, prompts=prompts):
+                command = PiAdapter().assemble_command(
+                    executable="pi", base_args=["--no-mcp", skills], flags=[prompts, "--no-themes"],
+                    session_flags=["--print"], prompt="prompt",
+                )
+                self.assertEqual(command, ["pi", "--no-mcp", skills, prompts, "--no-themes", "--print", "prompt"])
 
     def test_pi_gemini_auto_has_no_thinking_and_unsupported_meta(self):
         command, meta = self.build(
@@ -342,6 +457,7 @@ class HeadlessCommandTests(AdapterTestBase):
             self.assertEqual(command, [
                 "/fake/ds", "deepseek", "--profile", "headless",
                 "--patch", str(config.DEEPSEEK_PATCH_DIR / "low.yml"),
+                "--patch", str(config.DEEPSEEK_PATCH_DIR / "headless_slim.yml"),
                 "--permission-mode", "read-only", "--json", "-",
             ])
             fallback, _ = adapter.build_deepseek_command("/fake/deepseek", "low", task_kind="code", team=deepseek_team)
@@ -362,6 +478,26 @@ class HeadlessCommandTests(AdapterTestBase):
                     adapter.build_deepseek_command(
                         "/fake/ds", "low", task_kind="code", team=deepseek_team, patch_dir=Path(other),
                     )
+
+    def test_deepseek_headless_slim_requires_regular_file(self):
+        for kind in ("missing", "symlink", "directory", "file"):
+            directory = self.root / kind
+            directory.mkdir()
+            with self.subTest(kind=kind), patch.object(deepseek_mod, "DEEPSEEK_PATCH_DIR", directory):
+                effort = directory / "low.yml"
+                effort.touch()
+                slim = directory / "headless_slim.yml"
+                if kind == "symlink":
+                    slim.symlink_to(effort)
+                elif kind == "directory":
+                    slim.mkdir()
+                elif kind == "file":
+                    slim.touch()
+                cmd, _ = deepseek_mod.build_deepseek_command("deepseek", task_profile="script", team=self.team)
+                expected = ["--patch", str(effort)]
+                if kind == "file":
+                    expected += ["--patch", str(slim)]
+                self.assertEqual(cmd[3:cmd.index("--permission-mode")], expected)
 
     def test_deepseek_config_helpers_and_instruction(self):
         adapter = get_adapter("deepseek")
@@ -409,6 +545,33 @@ class HeadlessCommandTests(AdapterTestBase):
 
 
 class InteractiveCommandTests(AdapterTestBase):
+    def test_codex_interactive_omits_headless_slim_flags(self):
+        (self.root / "config.toml").write_text("[mcp_servers.example]\n", encoding="utf-8")
+        for member in ("codex_ro", "codex_rw"):
+            for resume in (False, True):
+                with self.subTest(member=member, resume=resume):
+                    command = get_adapter("codex").build_interactive_command(
+                        executable="/fake/codex", meta={"member": member}, cwd=str(self.root),
+                        session_id="11111111-1111-4111-8111-111111111111", resume=resume,
+                    )
+                    self.assertNotIn("--disable", command)
+                    self.assertNotIn("mcp_servers.", command)
+
+    def test_interactive_omits_headless_options_for_new_and_resumed_sessions(self):
+        for protocol, forbidden in (
+            ("claude", ("--safe-mode", "--permission-mode")),
+            ("pi", ("--no-mcp", "--no-skills", "--no-prompt-templates", "--no-themes", "-ns", "-np")),
+            ("deepseek", ("headless_slim.yml",)),
+        ):
+            for resume in (False, True):
+                with self.subTest(protocol=protocol, resume=resume):
+                    command = get_adapter(protocol).build_interactive_command(
+                        executable=protocol, meta={"effective_effort": "low"}, cwd=str(self.root),
+                        session_id="22222222-2222-4222-8222-222222222222", resume=resume,
+                    )
+                    for flag in forbidden:
+                        self.assertNotIn(flag, command)
+
     def test_interactive_command_builders_all_protocols(self):
         cwd = str(self.root)
         expectations = {

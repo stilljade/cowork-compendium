@@ -14,7 +14,7 @@ from cowork.adapters.base import build_cli_command_pipeline, check_budget
 from cowork.config import load_team
 
 
-class CodexMaxModeTests(unittest.TestCase):
+class HighQualityModeTests(unittest.TestCase):
     def setUp(self):
         temp = self.enterContext(tempfile.TemporaryDirectory())
         self.path = Path(temp) / "quota.json"
@@ -26,42 +26,43 @@ class CodexMaxModeTests(unittest.TestCase):
 
     def test_persistence_switch_and_expiry(self):
         now = datetime.now().astimezone()
-        quota.set_member_mode("codex", "ultra", duration="30d", now=now)
-        result = quota.set_member_mode("codex", "max", duration="14d", now=now)
+        result = quota.set_member_mode("codex", "high_quality", duration="14d", now=now)
         active = quota.list_member_modes(now=now)["active"]["codex"]
         persisted = json.loads(self.path.read_text())["member_modes"]["codex"]
         self.assertEqual(persisted, active)
-        self.assertEqual(active["mode"], "max")
+        self.assertEqual(active["mode"], "high_quality")
         self.assertEqual(active["fallback_mode"], "cost_effective")
         expires = now + timedelta(days=14)
         self.assertEqual(datetime.fromisoformat(result["reset_at"]), expires)
         self.assertEqual(quota.list_member_modes(now=expires)["active"], {})
         self.assertEqual(quota.apply_member_modes(self.team, now=expires), self.team)
 
-        # Switching back to ultra and cost_effective works cleanly
-        quota.set_member_mode("codex", "ultra", duration="30d", now=now)
-        self.assertEqual(quota.list_member_modes(now=now)["active"]["codex"]["mode"], "ultra")
-        self.assertTrue(quota.set_member_mode("codex", "cost_effective", now=now)["removed"])
+        quota.set_member_mode("codex", "high_quality", duration="1d", now=expires)
+        self.assertTrue(quota.set_member_mode("codex", "cost_effective", now=expires)["removed"])
         self.assertEqual(quota.list_member_modes(now=now)["active"], {})
 
-    def test_max_is_codex_only(self):
-        with self.assertRaisesRegex(ValueError, "agy_worker.*max"):
-            quota.set_member_mode("agy_worker", "max", duration="30d")
+    def test_retired_modes_are_rejected(self):
+        self.assertEqual(quota.QUALITY_MODES, ("cost_effective", "high_quality"))
+        self.assertEqual(quota.ACTIVE_QUALITY_MODES, ("high_quality",))
+        for member in quota.MEMBER_MODE_PRESETS:
+            for mode in ("max", "ultra"):
+                with self.subTest(member=member, mode=mode), self.assertRaises(ValueError):
+                    quota.set_member_mode(member, mode, duration="30d")
         self.assertEqual(quota.list_member_modes()["active"], {})
 
     def test_dispatch_builds_exact_max_and_lightweight_flags(self):
         baseline_cli = self.team["members"]["codex"]["cli"]
-        quota.set_member_mode("codex", "max", duration="30d")
+        quota.set_member_mode("codex", "high_quality", duration="30d")
         active_codex = quota.apply_member_modes(self.team)["members"]["codex"]
-        self.assertEqual(active_codex["_active_member_mode"], "max")
-        self.assertEqual(active_codex["cli"]["effort_by_task_kind"]["code"], "max")
+        self.assertEqual(active_codex["_active_member_mode"], "high_quality")
+        self.assertEqual(active_codex["cli"]["effort_by_task_kind"]["code"], "medium")
         self.assertEqual(active_codex["cli"]["worker_effort_levels"], ["low", "medium", "high", "max"])
         self.assertNotIn("max", baseline_cli["worker_effort_levels"])
         for member, profile, model, effort in (
-            ("codex_rw", "development", "gpt-5-pro", "max"),
-            ("codex_ro", "code_review", "gpt-5-pro", "max"),
+            ("codex_rw", "development", "gpt-5-pro", "medium"),
+            ("codex_ro", "code_review", "gpt-5-pro", "high"),
             ("codex_rw", "architecture", "gpt-5-pro", "max"),
-            ("codex_rw", "simple_fix", "gpt-5-pro", "high"),
+            ("codex_rw", "simple_fix", "gpt-5", "high"),
             ("codex_rw", "script", "gpt-5", "medium"),
             ("codex_ro", "copy", "gpt-5-mini", "low"),
         ):
@@ -76,49 +77,92 @@ class CodexMaxModeTests(unittest.TestCase):
                 self.assertEqual(command[command.index(effort_arg) - 1], "-c")
                 self.assertEqual(meta["model_id"], model)
                 self.assertEqual(meta["effective_effort"], effort)
-                self.assertEqual(meta["member_mode"], "max")
+                self.assertEqual(meta["member_mode"], "high_quality")
                 self.assertNotIn("effort_clamped", meta)
 
     def test_cli_status_and_route(self):
-        quota.set_member_mode("codex", "max", duration="30d")
+        quota.set_member_mode("codex", "high_quality", duration="30d")
         with redirect_stdout(io.StringIO()) as out:
             self.assertEqual(cli.quota_main(["status"]), 0)
-        self.assertEqual(json.loads(out.getvalue())["member_modes"]["codex"]["mode"], "max")
-        self.assertEqual(cli.status()["members"]["codex"]["active_mode"]["mode"], "max")
+        self.assertEqual(json.loads(out.getvalue())["member_modes"]["codex"]["mode"], "high_quality")
+        self.assertEqual(cli.status()["members"]["codex"]["active_mode"]["mode"], "high_quality")
         with patch("cowork.router.quality_matrix", return_value=[]), redirect_stdout(io.StringIO()) as out:
             self.assertEqual(cli.main(["route", "--member", "codex", "--task-kind", "code", "--json"]), 0)
         route = json.loads(out.getvalue())
-        self.assertEqual((route["model"], route["effort"]), ("gpt-5-pro", "max"))
+        self.assertEqual((route["model"], route["effort"]), ("gpt-5-pro", "medium"))
         self.assertIsNone(route["clamped_from"])
 
         with patch("cowork.router.quality_matrix", return_value=[]):
             baseline = router.recommend_route(member="codex", task_kind="code", team=self.team)
         self.assertEqual((baseline["model"], baseline["effort"]), ("gpt-5", "medium"))
 
-    def test_max_clamps_risk_and_difficulty_on_lightweight_tasks(self):
-        quota.set_member_mode("codex", "max", duration="30d")
-        for member, profile, model, expected_effort, field, requested in (
-            ("codex_rw", "simple_fix", "gpt-5-pro", "high", "difficulty", "max"),
-            ("codex_rw", "simple_fix", "gpt-5-pro", "high", "risk", "max"),
-            ("codex_rw", "simple_fix", "gpt-5-pro", "high", "risk", "xhigh"),
-            ("codex_rw", "script", "gpt-5", "high", "difficulty", "max"),
-            ("codex_rw", "script", "gpt-5", "high", "risk", "max"),
-            ("codex_ro", "copy", "gpt-5-mini", "low", "difficulty", "max"),
-        ):
-            with self.subTest(profile=profile, field=field, requested=requested):
-                command, meta = dispatch.build_cli_command(
-                    member, "Keep lightweight", "codex", team=self.team, task_kind="code",
-                    task_profile=profile, **{field: requested},
+    def test_non_top_profiles_cannot_reach_top_with_risk_or_rework(self):
+        for member, channel in (("codex", "codex_rw"), ("claude", "claude"), ("agy_worker", "agy_rw")):
+            quota.set_member_mode(member, "high_quality", duration="30d")
+            for profile in ("copy", "simple_fix", "development", "code_review", "debug"):
+                for field, requested in (("risk", "max"), ("risk", "xhigh"), ("difficulty", "max")):
+                    with self.subTest(member=member, profile=profile, field=field, requested=requested):
+                        cmd, meta = dispatch.build_cli_command(
+                            channel, "Clamp", channel, task_kind="code", task_profile=profile,
+                            **{field: requested},
+                        )
+                        expected = "medium" if member == "agy_worker" and profile == "copy" else "high"
+                        self.assertEqual(meta["effective_effort"], expected)
+                        self.assertEqual(meta["effort_clamped"], f"{requested}->{expected}")
+                        self.assertNotIn("gemini-2.5-ultra-xhigh", cmd)
+                _, meta = dispatch.build_cli_command(
+                    channel, "Rework", channel, task_kind="code", task_profile=profile,
+                    same_hypothesis_failures=1, reasoning_insufficient=True,
                 )
-                self.assertEqual(meta["model_id"], model)
-                self.assertNotEqual(meta["effective_effort"], "max")
-                if profile == "copy":
-                    # The public lightweight model's supported levels cap below max; verify it never becomes max
-                    self.assertNotIn('model_reasoning_effort="max"', command)
-                else:
-                    self.assertIn(f'model_reasoning_effort="{expected_effort}"', command)
-                    self.assertEqual(meta["effective_effort"], expected_effort)
-                    self.assertEqual(meta["effort_clamped"], f"{requested}->{expected_effort}")
+                self.assertNotIn(meta["effective_effort"], ("max", "xhigh"))
+
+    def test_claude_high_quality_only_changes_top_effort(self):
+        codex = quota.MEMBER_MODE_PRESETS["codex"]["high_quality"]
+        claude = quota.MEMBER_MODE_PRESETS["claude"]["high_quality"]
+        self.assertEqual(claude["worker_effort_levels"], ["low", "medium", "high", "xhigh"])
+        self.assertEqual(claude["escalation_ladder"][:-1], codex["escalation_ladder"][:-1])
+        for key, row in codex["task_profiles"].items():
+            with self.subTest(profile=key):
+                expected = dict(row, effort="xhigh") if key in quota.TOP_PROFILES else row
+                self.assertEqual(claude["task_profiles"][key], expected)
+        for effort in ("max", "xhigh"):
+            with self.subTest(effort=effort), self.assertRaisesRegex(ValueError, "xhigh/max"):
+                dispatch.build_cli_command("claude", "Reject", "claude", task_profile="decision", effort=effort)
+
+    def test_claude_and_agy_top_flags_and_manual_overrides(self):
+        for member, channel, model, top in (
+            ("claude", "claude", "gpt-5-pro", "xhigh"),
+            ("agy_worker", "agy_ro", "gemini-2.5-ultra-xhigh", "xhigh"),
+        ):
+            quota.set_member_mode(member, "high_quality", duration="1h")
+            for profile in ("architecture", "core_review", "decision", "breakthrough"):
+                with self.subTest(member=member, profile=profile):
+                    cmd, meta = dispatch.build_cli_command(channel, "Top", channel, task_profile=profile)
+                    self.assertEqual(cmd[cmd.index("--model") + 1], model)
+                    self.assertEqual(meta["effective_effort"], top)
+                    if member == "claude":
+                        self.assertEqual(cmd[cmd.index("--effort") + 1], top)
+                    else:
+                        self.assertNotIn("--effort", cmd)
+                    for manual in ({"model": model}, {"effort": "max"}, {"effort": "xhigh"}):
+                        with self.assertRaises(ValueError):
+                            dispatch.build_cli_command(channel, "Reject", channel, task_profile=profile, **manual)
+        _, meta = dispatch.build_cli_command("claude", "Long", "claude", task_profile="decision", long_context=True)
+        self.assertEqual((meta["model"], meta["effective_effort"]), ("gpt-5-pro[1M]", "xhigh"))
+
+    def test_explicit_suffix_cannot_raise_effort(self):
+        quota.set_member_mode("agy_worker", "high_quality", duration="1h")
+        member = quota.apply_member_modes(self.team)["members"]["agy_worker"]
+        cfg = member["cli"]
+        spec = {
+            "member_id": "agy_worker", "member_mode": "high_quality", "is_pm": True,
+            "base_args": list(cfg["variants"]["agy_ro"]), "cli_cfg": cfg,
+        }
+        with self.assertRaisesRegex(ValueError, "xhigh/max"):
+            build_cli_command_pipeline(
+                get_adapter("agy"), "agy_ro", "Probe", "agy", spec=spec,
+                model="gemini-2.5-ultra-xhigh", task_kind="code",
+            )
 
     def test_unauthorized_max_and_xhigh_remain_blocked(self):
         with self.assertRaisesRegex(ValueError, "xhigh/max"):
@@ -126,7 +170,6 @@ class CodexMaxModeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "xhigh/max"):
             check_budget("xhigh")
 
-        # Default (non-max) mode rejects manual max / xhigh / model
         for kwargs in (
             {"effort": "max"},
             {"effort": "xhigh"},
@@ -138,26 +181,24 @@ class CodexMaxModeTests(unittest.TestCase):
                     task_profile="development", **kwargs,
                 )
 
-        # Even when codex max mode is active, manual effort/model overrides remain blocked
-        quota.set_member_mode("codex", "max", duration="30d")
+        quota.set_member_mode("codex", "high_quality", duration="30d")
         for kwargs in (
             {"effort": "max"},
             {"effort": "xhigh"},
             {"model": "gpt-5-pro"},
         ):
-            with self.subTest(mode="max", kwargs=kwargs), self.assertRaises(ValueError):
+            with self.subTest(mode="high_quality", kwargs=kwargs), self.assertRaises(ValueError):
                 dispatch.build_cli_command(
                     "codex_rw", "Reject", "codex", team=self.team, task_kind="code",
                     task_profile="development", **kwargs,
                 )
 
-        # Non-codex or default-mode spec cannot bypass check_budget even if preset says max
         active_codex = quota.apply_member_modes(self.team)["members"]["codex"]
         adapter = get_adapter("codex")
         for label, bad_spec in (
             ("non_codex", {
                 "member_id": "agy_worker",
-                "member_mode": "max",
+                "member_mode": "high_quality",
                 "base_args": list(active_codex["cli"]["variants"]["codex_rw"]),
                 "cli_cfg": active_codex["cli"],
             }),
@@ -176,29 +217,39 @@ class CodexMaxModeTests(unittest.TestCase):
             with self.subTest(label=label):
                 command, meta = build_cli_command_pipeline(
                     adapter, "codex_rw", "Clamp forged", "codex",
-                    spec=bad_spec, task_kind="code", task_profile="development",
+                    spec=bad_spec, task_kind="code", task_profile="architecture",
                 )
                 self.assertEqual(meta["effective_effort"], "high")
                 self.assertEqual(meta["effort_clamped"], "max->high")
                 self.assertNotIn('model_reasoning_effort="max"', command)
 
     @patch("cowork.router.quality_matrix", return_value=[])
-    def test_max_cli_route_clamps_xhigh_and_allows_max_preset(self, _history):
-        quota.set_member_mode("codex", "max", duration="30d")
-        with redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(cli.main([
-                "route", "--member", "codex", "--task-kind", "code",
-                "--effort", "xhigh", "--json",
-            ]), 0)
-        route = json.loads(out.getvalue())
-        self.assertEqual(route["model"], "gpt-5-pro")
-        self.assertEqual((route["effort"], route["clamped_from"]), ("high", "xhigh"))
+    def test_route_rejects_explicit_top_and_limits_ladder(self, _history):
+        quota.set_member_mode("codex", "high_quality", duration="30d")
+        for effort in ("xhigh", "max"):
+            with self.assertRaisesRegex(ValueError, "xhigh/max"):
+                router.recommend_route(member="codex", task_kind="code", explicit_effort=effort)
+        route = router.recommend_route(member="codex", task_kind="code")
+        self.assertEqual(route["ladder"], ["low", "medium", "high"])
+
+    @patch("cowork.router.quality_matrix", return_value=[])
+    def test_task_kind_cannot_authorize_top_effort(self, _history):
+        quota.set_member_mode("codex", "high_quality", duration="1h")
+        team = quota.apply_member_modes(self.team)
+        cli_cfg = team["members"]["codex"]["cli"]
+        cli_cfg["default_effort"] = "max"
+        cli_cfg["effort_by_task_kind"].pop("code")
+        self.assertEqual(router.recommend_route(team, "codex", "code")["effort"], "high")
+        cli_cfg["effort_by_task_kind"]["code"] = "max"
+        self.assertEqual(router.recommend_route(team, "codex", "code")["effort"], "high")
+        cli_cfg["model_by_task_kind"]["code"] = "gpt-5"
+        self.assertEqual(router.recommend_route(team, "codex", "code")["effort"], "high")
 
     def test_bulk_clear_preserves_pm_mode(self):
         quota.set_member_mode("codex", "direct_author", duration="30d")
-        quota.set_member_mode("codex", "max", duration="30d")
+        quota.set_member_mode("codex", "high_quality", duration="30d")
         active = quota.list_member_modes()["active"]
-        self.assertEqual(active["codex"]["modes"]["quality"]["mode"], "max")
+        self.assertEqual(active["codex"]["modes"]["quality"]["mode"], "high_quality")
         cleared = quota.set_member_mode("all", "cost_effective")
         self.assertEqual(cleared["cleared_members"], ["codex"])
         active = quota.list_member_modes()["active"]

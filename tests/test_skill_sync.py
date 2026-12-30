@@ -127,6 +127,8 @@ class TestCodeFirstSkillSync(unittest.TestCase):
         self.assertIn("低额度预警成员", rendered)
         self.assertIn("主会话 PM 可直接接手（仍须跨家族复核）", rendered)
         self.assertIn("不调度硬边界", rendered)
+        self.assertIn("`chatgpt_web`（默认 `gpt-5` / `medium`", rendered)
+        self.assertIn("`image_complex`→`gpt-5-pro`/`medium`", rendered)
 
     def test_detects_low_quota_and_pm_direct_author_drift(self) -> None:
         mutated_quota = copy.deepcopy(self.team)

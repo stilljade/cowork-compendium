@@ -42,14 +42,17 @@ class AgyWorkerSplitTests(unittest.TestCase):
         self.assertIn("agy_worker", team["review_candidates"])
 
         # Verify all 4 Gemini tiers (Flash-Lite / Flash / Pro / Ultra) are routed by cost-performance
+        self.assertIn("gemini-2.5-ultra-xhigh", cli_cfg["allowed_models"])
+        self.assertEqual(cli_cfg["effort_levels"], ["low", "medium", "high", "xhigh"])
+        self.assertEqual(cli_cfg["worker_effort_levels"], ["low", "medium", "high"])
         profile_expectations = {
             "script": ("gemini-2.5-flash-lite-low", "low"),
             "extract": ("gemini-2.5-flash-lite-low", "low"),
             "development": ("gemini-2.5-flash-medium", "medium"),
             "research": ("gemini-2.5-flash-medium", "medium"),
             "code_review": ("gemini-2.5-pro-medium", "medium"),
-            "cross_module": ("gemini-2.5-pro-high", "high"),
-            "debug": ("gemini-2.5-ultra-medium", "medium"),
+            "cross_module": ("gemini-2.5-pro-medium", "medium"),
+            "debug": ("gemini-2.5-pro-medium", "medium"),
             "architecture": ("gemini-2.5-ultra-high", "high"),
         }
         for profile, (exp_model, exp_effort) in profile_expectations.items():

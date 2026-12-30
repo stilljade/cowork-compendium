@@ -69,7 +69,23 @@ def _cli_preset_profiles(
     return profiles
 
 
+TOP_PROFILES = ("architecture", "core_review", "decision", "breakthrough")
+
+
+def _ladder(*steps: tuple[str, str]) -> list[dict[str, str]]:
+    return [{"model": model, "effort": effort} for model, effort in steps]
+
+
 _GPT_HIGH_QUALITY_PRESET: dict[str, Any] = {
+    "worker_effort_levels": ["low", "medium", "high", "max"],
+    "escalation_ladder": _ladder(
+        ("gpt-5-mini", "low"),
+        ("gpt-5", "medium"),
+        ("gpt-5", "high"),
+        ("gpt-5-pro", "medium"),
+        ("gpt-5-pro", "high"),
+        ("gpt-5-pro", "max"),
+    ),
     "default_model": "gpt-5-pro",
     "default_effort": "high",
     "model_by_task_kind": {
@@ -83,11 +99,11 @@ _GPT_HIGH_QUALITY_PRESET: dict[str, Any] = {
         "second_opinion": "gpt-5-pro",
     },
     "effort_by_task_kind": {
-        "script": "low",
-        "code": "high",
-        "research": "medium",
+        "script": "medium",
+        "code": "medium",
+        "research": "high",
         "planning": "high",
-        "writing": "medium",
+        "writing": "high",
         "novel_writing": "high",
         "doc_review": "high",
         "second_opinion": "high",
@@ -100,24 +116,30 @@ _GPT_HIGH_QUALITY_PRESET: dict[str, Any] = {
             "extract": ("gpt-5-mini", "low"),
             "classify": ("gpt-5-mini", "low"),
             "organize": ("gpt-5-mini", "low"),
-            "script": ("gpt-5", "low"),
-            "document": ("gpt-5", "medium"),
-            "simple_fix": ("gpt-5", "medium"),
-            "research": ("gpt-5", "medium"),
-            "development": ("gpt-5", "medium"),
+            "script": ("gpt-5", "medium"),
+            **dict.fromkeys(("document", "simple_fix", "research"), ("gpt-5", "high")),
+            "development": ("gpt-5-pro", "medium"),
             "screenshot": ("gpt-5-vision", "low"),
             "reconstruction": ("gpt-5-vision", "medium"),
             "design": ("gpt-5-vision", "medium"),
             "visual_acceptance": ("gpt-5-vision", "high"),
-            "requirements": ("gpt-5-pro", "medium"),
-            "code_review": ("gpt-5-pro", "medium"),
-            "doc_review": ("gpt-5-pro", "medium"),
+            **dict.fromkeys(TOP_PROFILES, ("gpt-5-pro", "max")),
         },
     ),
 }
 
+
+def _claude_high_quality_preset() -> dict[str, Any]:
+    preset = copy.deepcopy(_GPT_HIGH_QUALITY_PRESET)
+    preset["worker_effort_levels"][-1] = "xhigh"
+    preset["escalation_ladder"][-1]["effort"] = "xhigh"
+    for profile in TOP_PROFILES:
+        preset["task_profiles"][profile]["effort"] = "xhigh"
+    return preset
+
+
 REVIEW_AND_CRITICAL_PROFILES = frozenset({
-    "code_review", "doc_review", "core_review", "architecture", "decision", "breakthrough",
+    "code_review", "doc_review", *TOP_PROFILES,
 })
 LOW_QUOTA_AUTO_ECONOMY_THRESHOLD = 0.25
 AUTO_ECONOMY_LONG_WINDOW_GRACE_HOURS = 18.0
@@ -130,60 +152,35 @@ def _writer_profiles(names: str, model: str, effort: str) -> dict[str, Any]:
             if name not in REVIEW_AND_CRITICAL_PROFILES}
 
 
-_GPT_ECONOMY = _writer_profiles("cross_module technical_plan debug", "gpt-5", "medium")
+_GPT_ECONOMY = _writer_profiles("cross_module technical_plan debug", "gpt-5", "low")
 _ECONOMY_PROFILES = {
     "codex": _GPT_ECONOMY,
     "claude": _GPT_ECONOMY,
-    "agy_worker": _writer_profiles("cross_module technical_plan visual_acceptance", "gemini-2.5-pro-medium", "medium"),
-    "deepseek": _writer_profiles("cross_module technical_plan debug visual_acceptance", "deepseek-reasoner", "low"),
-    "aws_quick": _writer_profiles("cross_module technical_plan debug visual_acceptance", "quick-balanced", "medium"),
-    "gemini_pi": _writer_profiles("research simple_fix", "gemini-pro", "low"),
+    "agy_worker": _writer_profiles("cross_module technical_plan visual_acceptance", "gemini-2.5-flash-medium", "medium"),
+    "deepseek": _writer_profiles("cross_module technical_plan debug visual_acceptance", "deepseek-reasoner", "off"),
+    "aws_quick": _writer_profiles("cross_module technical_plan debug visual_acceptance", "quick-balanced", "low"),
+    "gemini_pi": _writer_profiles("research simple_fix", "gemini-pro", "minimal"),
     "doubao": {
         **_writer_profiles("document reconstruction design", "doubao-1.5-pro", "medium"),
         **_writer_profiles("development research", "deepseek-v3", "medium"),
     },
     "chatgpt_web": {
-        **_writer_profiles("image_default", "gpt-5", "medium"),
-        **_writer_profiles("image_complex", "gpt-5-pro", "medium"),
+        **_writer_profiles("image_default video_fallback", "gpt-5", "low"),
+        **_writer_profiles("image_complex", "gpt-5", "medium"),
     },
 }
-
-def _codex_reasoning_mode_preset(effort: str) -> dict[str, Any]:
-    return {
-        "default_model": "gpt-5-pro",
-        "default_effort": effort,
-        "effort_levels": ["low", "medium", "high", "xhigh", "max", "ultra"],
-        "worker_effort_levels": ["low", "medium", "high", effort],
-        "model_by_task_kind": {
-            **dict.fromkeys((
-                "code", "planning", "novel_writing", "doc_review", "second_opinion", "research", "writing",
-            ), "gpt-5-pro"),
-            "script": "gpt-5",
-        },
-        "effort_by_task_kind": {
-            **dict.fromkeys(("code", "planning", "novel_writing", "doc_review", "second_opinion"), effort),
-            "research": "high",
-            "writing": "high",
-            "script": "medium",
-        },
-        "task_profiles": _cli_preset_profiles(
-            "gpt-5-pro",
-            effort,
-            {
-                **dict.fromkeys(("document", "simple_fix", "research"), ("gpt-5-pro", "high")),
-                "script": ("gpt-5", "medium"),
-                **dict.fromkeys(("copy", "extract", "classify", "organize"), ("gpt-5-mini", "low")),
-                "screenshot": ("gpt-5-vision", "medium"),
-                **dict.fromkeys(("reconstruction", "design", "visual_acceptance"), ("gpt-5-vision", "high")),
-            },
-        ),
-    }
-
 
 MEMBER_MODE_PRESETS: dict[str, dict[str, dict[str, Any]]] = {
     "agy_worker": {
         "cost_effective": {},
         "high_quality": {
+            "worker_effort_levels": ["low", "medium", "high", "xhigh"],
+            "escalation_ladder": _ladder(
+                ("gemini-2.5-flash-medium", "medium"),
+                ("gemini-2.5-pro-high", "high"),
+                ("gemini-2.5-ultra-high", "high"),
+                ("gemini-2.5-ultra-xhigh", "xhigh"),
+            ),
             "default_model": "gemini-2.5-pro-high",
             "default_effort": "high",
             "model_by_task_kind": {
@@ -193,7 +190,7 @@ MEMBER_MODE_PRESETS: dict[str, dict[str, dict[str, Any]]] = {
                 "planning": "gemini-2.5-ultra-high",
                 "writing": "gemini-2.5-pro-high",
                 "novel_writing": "gemini-2.5-pro-high",
-                "doc_review": "gemini-2.5-ultra-high",
+                "doc_review": "gemini-2.5-pro-high",
                 "second_opinion": "gemini-2.5-ultra-high",
             },
             "effort_by_task_kind": {
@@ -220,27 +217,26 @@ MEMBER_MODE_PRESETS: dict[str, dict[str, dict[str, Any]]] = {
                     "technical_plan": ("gemini-2.5-ultra-high", "high"),
                     "cross_module": ("gemini-2.5-ultra-high", "high"),
                     "debug": ("gemini-2.5-ultra-high", "high"),
-                    "architecture": ("gemini-2.5-ultra-high", "high"),
-                    "core_review": ("gemini-2.5-ultra-high", "high"),
-                    "decision": ("gemini-2.5-ultra-high", "high"),
-                    "breakthrough": ("gemini-2.5-ultra-high", "high"),
+                    **dict.fromkeys(TOP_PROFILES, ("gemini-2.5-ultra-xhigh", "xhigh")),
                 },
             ),
         },
     },
     "claude": {
         "cost_effective": {},
-        "high_quality": copy.deepcopy(_GPT_HIGH_QUALITY_PRESET),
+        "high_quality": _claude_high_quality_preset(),
     },
     "codex": {
         "cost_effective": {},
         "high_quality": copy.deepcopy(_GPT_HIGH_QUALITY_PRESET),
-        "max": _codex_reasoning_mode_preset("max"),
-        "ultra": _codex_reasoning_mode_preset("ultra"),
     },
     "deepseek": {
         "cost_effective": {},
         "high_quality": {
+            "worker_effort_levels": ["off", "low", "high", "max"],
+            "escalation_ladder": [
+                {"model": "deepseek-reasoner", "effort": level} for level in ("low", "high", "max")
+            ],
             "default_effort": "high",
             "effort_by_task_kind": {
                 "script": "low",
@@ -256,6 +252,7 @@ MEMBER_MODE_PRESETS: dict[str, dict[str, dict[str, Any]]] = {
                 "deepseek-reasoner",
                 "low",
                 {
+                    "simple_fix": ("deepseek-reasoner", "high"),
                     "research": ("deepseek-reasoner", "high"),
                     "development": ("deepseek-reasoner", "high"),
                     "visual_acceptance": ("deepseek-reasoner", "high"),
@@ -265,10 +262,7 @@ MEMBER_MODE_PRESETS: dict[str, dict[str, dict[str, Any]]] = {
                     "doc_review": ("deepseek-reasoner", "high"),
                     "debug": ("deepseek-reasoner", "high"),
                     "cross_module": ("deepseek-reasoner", "high"),
-                    "architecture": ("deepseek-reasoner", "high"),
-                    "core_review": ("deepseek-reasoner", "high"),
-                    "decision": ("deepseek-reasoner", "high"),
-                    "breakthrough": ("deepseek-reasoner", "high"),
+                    **dict.fromkeys(TOP_PROFILES, ("deepseek-reasoner", "max")),
                 },
             ),
         },
@@ -466,17 +460,9 @@ MEMBER_MODE_PRESETS: dict[str, dict[str, dict[str, Any]]] = {
     },
 }
 
-for _member, _modes in MEMBER_MODE_PRESETS.items():
-    _economy = _modes["cost_effective"]
-    if _member in _ECONOMY_PROFILES:
-        _economy["task_profiles"] = _ECONOMY_PROFILES[_member]
-    if _member == "chatgpt_web":
-        _economy.update(default_model="gpt-5", model_by_task_kind=dict.fromkeys(("image", "video"), "gpt-5"))
-    _modes["economy"] = _economy
-
 AGY_MODE_PRESETS: dict[str, dict[str, Any]] = MEMBER_MODE_PRESETS["agy_worker"]
 
-QUALITY_MODES: tuple[str, ...] = ("cost_effective", "high_quality", "max", "ultra")
+QUALITY_MODES: tuple[str, ...] = ("cost_effective", "high_quality")
 ACTIVE_QUALITY_MODES = QUALITY_MODES[1:]
 PM_DIRECT_AUTHOR_MODES: tuple[str, ...] = ("pm_only", "direct_author")
 
@@ -1394,7 +1380,7 @@ def apply_member_modes(
     if not isolated or quota_cache_path is not None or os.environ.get("COWORK_PROVIDER_QUOTA_CACHE"):
         windows_by_source = _read_cached_quota_windows(quota_cache_path, now=current)
     pending: dict[str, tuple[str, str | None]] = {}
-    for member_id, modes in MEMBER_MODE_PRESETS.items():
+    for member_id in MEMBER_MODE_PRESETS:
         entry = members.get(member_id)
         if not isinstance(entry, dict):
             continue
@@ -1403,7 +1389,7 @@ def apply_member_modes(
             active_q_mode = quality_slot["mode"]
             if entry.get("_active_member_mode") != active_q_mode:
                 pending[member_id] = (active_q_mode, None)
-        elif modes.get("economy"):
+        elif member_id in _ECONOMY_PROFILES:
             sources = (member_id, resolve_quota_source(member_id, team))
             if member_id == "agy_worker":
                 sources += ("antigravity",)
@@ -1430,7 +1416,10 @@ def apply_member_modes(
         else {}
     )
     for member_id, (active_mode, reason) in pending.items():
-        preset = MEMBER_MODE_PRESETS[member_id]["economy" if reason else active_mode]
+        preset = (
+            {"task_profiles": _ECONOMY_PROFILES[member_id]}
+            if reason else MEMBER_MODE_PRESETS[member_id][active_mode]
+        )
         if not isinstance(preset, dict):
             continue
         member_entry = copied["members"][member_id]
@@ -1448,6 +1437,8 @@ def apply_member_modes(
                     cli_cfg["default_model"] = preset["default_model"]
             if "default_effort" in preset:
                 cli_cfg["default_effort"] = preset["default_effort"]
+            if "escalation_ladder" in preset:
+                cli_cfg["escalation_ladder"] = copy.deepcopy(preset["escalation_ladder"])
             for key in ("effort_levels", "worker_effort_levels"):
                 if key in preset:
                     cli_cfg[key] = list(preset[key])

@@ -981,6 +981,10 @@ class DashboardTests(unittest.TestCase):
         })
         self.assertIsNone(by_id_hq["codex"]["active_mode"])
 
+        for removed in ("max", "ultra"):
+            with self.assertRaises(ValueError):
+                quota.set_member_mode("codex", removed, reset_at=reset_at)
+        self.assertEqual(dashboard._signature(), sig_hq)
         quota.clear_member_mode("agy_worker")
         data_cleared = dashboard.build_overview_payload(day=budget.today())
         by_id_cleared = {m["id"]: m for m in data_cleared["members"]}

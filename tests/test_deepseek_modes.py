@@ -20,7 +20,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from cowork import config, dispatch, reviews, sessions
+from cowork import config, dispatch, quota, reviews, sessions
 from tests._helpers import patch_unpaused_team
 
 
@@ -44,6 +44,27 @@ class DeepSeekModeConfigAndCommandTests(unittest.TestCase):
             team["members"]["deepseek"]["channel"],
             "deepseek CLI (DeepSeek adapter)",
         )
+
+    def test_high_quality_max_patch_is_preset_only(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "quota.json"
+            quota.set_member_mode("deepseek", "high_quality", duration="1h", path=path)
+            team = quota.apply_member_modes(config.load_team(), path=path)
+        for profile in ("architecture", "core_review", "decision", "breakthrough"):
+            cmd, meta = dispatch.build_deepseek_command("ds", task_profile=profile, team=team)
+            self.assertEqual(meta["effective_effort"], "max")
+            self.assertEqual(Path(cmd[cmd.index("--patch") + 1]), config.DEEPSEEK_PATCH_DIR / "max.yml")
+            for effort in ("max", "xhigh"):
+                with self.assertRaisesRegex(ValueError, "xhigh/max"):
+                    dispatch.build_deepseek_command("ds", effort, task_profile=profile, team=team)
+        for options in (dict(risk="xhigh"), dict(difficulty="max"), dict(risk="max"),
+                        dict(same_hypothesis_failures=1, reasoning_insufficient=True)):
+            cmd, meta = dispatch.build_deepseek_command("ds", task_profile="development", team=team, **options)
+            self.assertEqual(meta["effective_effort"], "high")
+            self.assertIn(str(config.DEEPSEEK_PATCH_DIR / "high.yml"), cmd)
+        del team["members"]["deepseek"]["_active_member_mode"]
+        _, meta = dispatch.build_deepseek_command("ds", task_profile="architecture", team=team)
+        self.assertEqual(meta["effective_effort"], "high")
 
     def test_build_command_defaults_read_only_and_never_adds_directory(self) -> None:
         default_cmd, default_meta = dispatch.build_deepseek_command("/fake/ds", task_kind="code", task_profile="development")

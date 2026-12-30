@@ -65,6 +65,16 @@ def claude_session_parts(session: dict, *, sessions=None) -> list[str]:
     return ["--session-id", new_id, "--output-format", "json"]
 
 
+def headless_slim_flags(base_args: Sequence[str] = (), flags: Sequence[str] = ()) -> list[str]:
+    options = {arg.partition("=")[0] for arg in (*base_args, *flags)}
+    slim = []
+    if "--safe-mode" not in options:
+        slim.append("--safe-mode")
+    if "--permission-mode" not in options:
+        slim.extend(["--permission-mode", "dontAsk"])
+    return slim
+
+
 class ClaudeAdapter(ProviderAdapter):
     protocol = "claude"
     session_glob_pattern = ".claude/projects/*/{session_id}.jsonl"
@@ -73,6 +83,25 @@ class ClaudeAdapter(ProviderAdapter):
     appends_session_suffix = False
     persists_failed_session_id = True
     supports_auto_recovery = False
+
+    def assemble_command(
+        self,
+        *,
+        executable: str,
+        base_args: list[str],
+        flags: list[str],
+        session_flags: list[str],
+        prompt: str,
+        session_protocol: str | None = None,
+    ) -> list[str]:
+        return super().assemble_command(
+            executable=executable,
+            base_args=base_args,
+            flags=headless_slim_flags(base_args, flags) + list(flags),
+            session_flags=session_flags,
+            prompt=prompt,
+            session_protocol=session_protocol,
+        )
 
     def build_headless_command(
         self,

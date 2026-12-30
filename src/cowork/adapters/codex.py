@@ -2,14 +2,69 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
+import stat
+from pathlib import Path
 
 from . import base
 from .base import (
     ProviderAdapter,
     build_cli_command_pipeline,
 )
+
+
+_HEADLESS_DISABLED_FEATURES = (
+    "plugins", "memories", "apps", "computer_use", "browser_use", "in_app_browser", "hooks",
+)
+_MCP_SERVER_KEY_RE = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _codex_config_path() -> Path:
+    raw = os.environ.get("CODEX_HOME", "").strip()
+    if raw:
+        return Path(raw).expanduser() / "config.toml"
+    return Path.home() / ".codex" / "config.toml"
+
+
+def _enabled_mcp_server_names(config_path: Path | None = None) -> list[str]:
+    try:
+        try:
+            import tomllib
+        except ModuleNotFoundError:
+            import tomli as tomllib
+        path = config_path if config_path is not None else _codex_config_path()
+        if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+            return []
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return []
+            with os.fdopen(fd, encoding="utf-8", closefd=False) as config:
+                servers = tomllib.loads(config.read()).get("mcp_servers")
+        finally:
+            os.close(fd)
+    except (ImportError, OSError, ValueError, RuntimeError, OverflowError):
+        return []
+    if not isinstance(servers, dict):
+        return []
+    return sorted(
+        name for name, val in servers.items()
+        if isinstance(name, str)
+        and isinstance(val, dict)
+        and val.get("enabled") is not False
+        and _MCP_SERVER_KEY_RE.fullmatch(name)
+    )
+
+
+def headless_slim_flags(config_path: Path | None = None) -> list[str]:
+    flags = []
+    for feature in _HEADLESS_DISABLED_FEATURES:
+        flags.extend(["--disable", feature])
+    for name in _enabled_mcp_server_names(config_path):
+        flags.extend(["-c", f"mcp_servers.{name}.enabled=false"])
+    return flags
 
 
 def codex_progress(stderr: str, prompt: str) -> str:
@@ -115,6 +170,25 @@ class CodexAdapter(ProviderAdapter):
     appends_session_suffix = False
     persists_failed_session_id = False
     supports_auto_recovery = False
+
+    def assemble_command(
+        self,
+        *,
+        executable: str,
+        base_args: list[str],
+        flags: list[str],
+        session_flags: list[str],
+        prompt: str,
+        session_protocol: str | None = None,
+    ) -> list[str]:
+        return super().assemble_command(
+            executable=executable,
+            base_args=base_args,
+            flags=headless_slim_flags() + list(flags),
+            session_flags=session_flags,
+            prompt=prompt,
+            session_protocol=session_protocol,
+        )
 
     def build_headless_command(
         self,

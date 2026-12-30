@@ -50,7 +50,7 @@ description: >-
 - **审阅候选（`review_candidates`）**：`codex`、`agy_worker`、`aws_quick`、`doubao`、`grok`、`deepseek`、`codebuddy`、`claude`
 - **零超时硬边界（`forbid_caller_timeout_sec`）**：已全局禁止调用方传入 `timeout_sec`（`dispatch_cli` / `dispatch_deepseek` / `start_cli_job` / `start_deepseek_job` 传入非 `None` 的 `timeout_sec` 将直接 fail-closed 报错拦截，一律保持默认 `None` 让成员自然跑完）
 - **共享额度联动（`quota_source`）**：`chatgpt_web`（ChatGPT Web）→ `codex`（Codex）
-- **网页渠道模型与思考深度**：`google_flow`（默认 `imagen-4` / `high`，自动封顶 `high`，`Fast` 关；分档：`image_draft`→`imagen-3`/`medium`、`video_default`→`veo-3-flash`/`medium`）；`chatgpt_web`（默认 `gpt-5-pro` / `medium`，自动封顶 `high`，`Fast` 关；分档：`image_complex`→`gpt-5-pro`/`high`、`image_draft`→`gpt-5`/`low`、`video_fallback`→`gpt-5-pro`/`medium`）
+- **网页渠道模型与思考深度**：`google_flow`（默认 `imagen-4` / `high`，自动封顶 `high`，`Fast` 关；分档：`image_draft`→`imagen-3`/`medium`、`video_default`→`veo-3-flash`/`medium`）；`chatgpt_web`（默认 `gpt-5` / `medium`，自动封顶 `high`，`Fast` 关；分档：`image_complex`→`gpt-5-pro`/`medium`、`image_draft`→`gpt-5`/`low`、`video_fallback`→`gpt-5`/`medium`）
 
 | `task_kind` | 路由通道（`channel_routing`） |
 | --- | --- |
@@ -92,6 +92,8 @@ description: >-
 
 - **Code-First 铁律（规则进代码，不靠文档人治）**：凡新增或调整协作规则（配档、PM 真源、成员启停、`channel_routing`、门禁条件），必须优先落入 `config/team.json` 与 `src/cowork/` 运行时强校验；修改 `config/team.json` 后必跑 `python3 -B tools/sync_code_first_skill.py` 同步受管区块（`tests/test_skill_sync.py` 会在 `manage.py check` 中拦截漂移）。
 - **任务配档**：按 `manage.py status --json` 选择可用成员。非 PM 派单须指定 `task_profile`，不手传 `model`、`effort` 或 `timeout_sec`。以 `config/team.json` 的任务配方为准。低额度时仅调整适用的写者档位，保留审阅与关键任务的质量档位。AGY 执行位使用 `agy_worker`，桌面主会话使用 `antigravity`。
+- **品质模式** 默认使用 `cost_effective`，成员自动档位最高为 `high`。定时开启 `high_quality` 后，仅 `architecture`、`core_review`、`decision`、`breakthrough` 四项预设允许 Codex、DeepSeek 使用 `max`，Claude、AGY 使用 `xhigh`。手动指定、风险、难度和返修均不能突破限制。到期自动恢复默认模式。
+- **无头派单** Codex 关闭插件、记忆、应用、计算机与浏览器功能、钩子及已启用的 MCP 服务。Claude 默认追加 `--safe-mode --permission-mode dontAsk`，保留显式权限模式。DeepSeek 在档位补丁之后加载同目录下的 `headless_slim.yml`，仅接受非符号链接的常规文件。Gemini Pi 追加 `--no-mcp --no-skills --no-prompt-templates --no-themes`，保留扩展和上下文文件。交互模式不追加这些参数。
 - **启停与返修**：`manage.py member status` 查看开关，`member off` 暂停，`member on` 恢复。纯环境故障用 `pm reject --category env`，业务返修用默认 `business`。写者再派单时按 `escalation_ladder` 自动升档。
 - **可选推理深度补丁与参数规范**：使用支持推理深度配置补丁的适配器（如 `config/deepseek_patches/`）时，由 `cowork.dispatch` 统一按档位注入启动参数，避免手工拼接命令行参数顺序出错；列表类 Prompt 首行应加引导语，避免以 `-` 开头被参数解析拦截。
 - **严禁绕开 `cowork.dispatch` 手拼裸 CLI**：无论是否挂载 `cowork` MCP，所有团队派单（如 `agy_rw` / `agy_ro` / `codex_rw` / `codex_ro` / `gemini_pi` / `aws_quick` / `doubao_rw` / `grok_rw` / `codebuddy_rw` / `deepseek_rw` / `deepseek_ro`）一律通过 `PYTHONPATH=src python3 -B -c "from cowork.dispatch import dispatch_cli, dispatch_deepseek ..."`（或 MCP 等价工具）执行，默认 `terminal=False` 走原生非交互流（真只读沙箱、100% 真实 usage 与 monitor 事件、不弹窗）并必传 `task_id`（自动记录 `pm board`、绑定会话并满足 `gate check-delivery` 追溯）；仅需人工介入时显式 `terminal=True` 或用 `manage.py resume` 前置接管。注意写者传通道名而非裸命令名，严禁手拼裸 CLI 绕过调度与记账。

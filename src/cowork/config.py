@@ -372,6 +372,7 @@ def load_team(path: Path | str | None = None) -> dict[str, Any]:
             for step in ladder:
                 if (not isinstance(step, dict) or set(step) != {"model", "effort"}
                         or not isinstance(step["model"], str) or step["model"] not in allowed
+                        or step["effort"] in ("max", "xhigh")
                         or (step["effort"] is not None and not isinstance(step["effort"], str))):
                     raise ValueError(f"invalid {field} step: {step!r}")
                 validate_model_capability(step["model"], effort=step["effort"])
@@ -403,6 +404,12 @@ def load_team(path: Path | str | None = None) -> dict[str, Any]:
                     raise ValueError(f"{field}: unknown task_kind {kind!r}")
                 if level not in levels:
                     raise ValueError(f"{field}.{kind}: invalid effort {level!r}")
+        if ident == "agy_worker":
+            if (not isinstance(cli, dict)
+                    or "gemini-2.5-ultra-xhigh" not in (cli.get("allowed_models") or ())
+                    or "xhigh" not in cli.get("effort_levels", ())
+                    or "worker_effort_levels" not in cli):
+                raise ValueError("agy_worker requires gemini-2.5-ultra-xhigh and separate worker_effort_levels")
         if isinstance(cli, dict) and "worker_effort_levels" in cli:
             worker = cli["worker_effort_levels"]
             if (not _strings(worker) or worker != [e for e in levels if e not in ("max", "xhigh")]

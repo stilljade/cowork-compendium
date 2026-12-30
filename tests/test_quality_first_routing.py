@@ -33,19 +33,64 @@ class QualityFirstRoutingTests(unittest.TestCase):
             self.assertIs(self.members[member]["supports_ro_bash_probe"], False)
         for member, profile, model, effort in (
             ("codex", "code_review", "gpt-5-pro", "medium"),
-            ("claude", "debug", "gpt-5-pro", "high"),
-            ("deepseek", "technical_plan", "deepseek-reasoner", "high"),
+            ("claude", "debug", "gpt-5", "medium"),
+            ("deepseek", "technical_plan", "deepseek-reasoner", "low"),
             ("deepseek", "doc_review", "deepseek-reasoner", "low"),
             ("aws_quick", "requirements", "quick-smart", "medium"),
             ("gemini_pi", "copy", "gemini-pro", "medium"),
-            ("gemini_pi", "research", "gemini-pro", "medium"),
+            ("gemini_pi", "research", "gemini-pro", "low"),
             ("doubao", "development", "deepseek-v3", "medium"),
-            ("chatgpt_web", "image_default", "gpt-5-pro", "medium"),
+            ("chatgpt_web", "image_default", "gpt-5", "medium"),
             ("google_flow", "image_default", "imagen-4", "high"),
         ):
             entry = self.members[member]
             row = (entry.get("cli") or entry["web"])["task_profiles"][profile]
             self.assertEqual((row["model"], row["effort"]), (model, effort))
+
+    def test_static_top_profiles_stop_at_high(self):
+        for member, model in (
+            ("codex", "gpt-5-pro"), ("claude", "gpt-5-pro"), ("deepseek", "deepseek-reasoner"),
+            ("agy_worker", "gemini-2.5-ultra-high"), ("aws_quick", "quick-smart"),
+        ):
+            profiles = self.members[member]["cli"]["task_profiles"]
+            for profile in ("architecture", "core_review", "decision", "breakthrough"):
+                with self.subTest(member=member, profile=profile):
+                    row = profiles[profile]
+                    self.assertEqual((row["model"], row["effort"]), (model, "high"))
+
+    def test_only_explicit_high_quality_extends_worker_ladders(self):
+        expected = {
+            "codex": ("gpt-5-pro", "max"),
+            "claude": ("gpt-5-pro", "xhigh"),
+            "agy_worker": ("gemini-2.5-ultra-xhigh", "xhigh"),
+            "deepseek": ("deepseek-reasoner", "max"),
+        }
+        for member, (model, top) in expected.items():
+            with self.subTest(member=member):
+                base = self.members[member]["cli"]
+                quota.set_member_mode(member, "high_quality", duration="1h", path=self.path)
+                active = self.apply()[member]["cli"]
+                self.assertEqual(active["worker_effort_levels"], [*base["worker_effort_levels"], top])
+                self.assertEqual(active["escalation_ladder"][-1], {"model": model, "effort": top})
+                self.assertEqual(
+                    {k for k, row in active["task_profiles"].items() if row["effort"] in ("xhigh", "max")},
+                    {"architecture", "core_review", "decision", "breakthrough"},
+                )
+                quota.set_member_mode(member, "cost_effective", path=self.path)
+                self.assertEqual(self.apply()[member]["cli"], base)
+
+    def test_agy_requires_separate_static_worker_limits(self):
+        for key, value in (("allowed_models", "gemini-2.5-ultra-xhigh"), ("effort_levels", "xhigh"),
+                           ("worker_effort_levels", None)):
+            data = json.loads(config.TEAM_FILE.read_text())
+            cfg = data["members"]["agy_worker"]["cli"]
+            if value is None:
+                del cfg[key]
+            else:
+                cfg[key].remove(value)
+            self.path.write_text(json.dumps(data))
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "agy_worker"):
+                config.load_team(self.path)
 
     def test_invalid_config(self):
         data = json.loads(config.TEAM_FILE.read_text())
@@ -54,6 +99,8 @@ class QualityFirstRoutingTests(unittest.TestCase):
             (member["cli"], "escalation_ladder", []),
             (member["cli"], "escalation_ladder", [{"model": "unknown", "effort": None}]),
             (member["cli"], "escalation_ladder", [{"model": "gpt-5", "effort": "bad"}]),
+            (member["cli"], "escalation_ladder", [{"model": "gpt-5-pro", "effort": "xhigh"}]),
+            (member["cli"], "escalation_ladder", [{"model": "gpt-5-pro", "effort": "max"}]),
             (member, "supports_ro_bash_probe", 1),
         ):
             old = target[key]
@@ -182,7 +229,7 @@ class QualityFirstRoutingTests(unittest.TestCase):
         routed = self.apply()
         self.assertEqual(routed["google_flow"], self.members["google_flow"])
         for member, modes in quota.MEMBER_MODE_PRESETS.items():
-            self.assertEqual(modes["economy"], modes["cost_effective"])
+            self.assertEqual(set(modes), {"cost_effective", "high_quality"})
             if member == "google_flow":
                 continue
             self.assertEqual(routed[member]["_active_member_mode"], "auto_economy")
@@ -190,9 +237,21 @@ class QualityFirstRoutingTests(unittest.TestCase):
                 profiles = routed[member]["cli"]["task_profiles"]
                 for key in quota.REVIEW_AND_CRITICAL_PROFILES:
                     self.assertEqual(profiles[key], self.members[member]["cli"]["task_profiles"][key])
-                for key, override in modes["economy"]["task_profiles"].items():
+                for key, override in quota._ECONOMY_PROFILES[member].items():
                     self.assertEqual((profiles[key]["model"], profiles[key]["effort"]),
                                      (override["model"], override["effort"]))
+        for member, profile, model, effort in (
+            ("codex", "technical_plan", "gpt-5", "low"),
+            ("claude", "debug", "gpt-5", "low"),
+            ("agy_worker", "cross_module", "gemini-2.5-flash-medium", "medium"),
+            ("deepseek", "visual_acceptance", "deepseek-reasoner", "off"),
+            ("aws_quick", "debug", "quick-balanced", "low"),
+            ("gemini_pi", "simple_fix", "gemini-pro", "minimal"),
+            ("chatgpt_web", "image_default", "gpt-5", "low"),
+        ):
+            entry = routed[member]
+            row = (entry.get("cli") or entry["web"])["task_profiles"][profile]
+            self.assertEqual((row["model"], row["effort"]), (model, effort), member)
         quota.set_member_mode("codex", "high_quality", duration="1h", path=self.path)
         self.assertEqual(self.apply()["codex"]["_active_member_mode"], "high_quality")
 
@@ -209,7 +268,7 @@ class QualityFirstRoutingTests(unittest.TestCase):
                 self.assertEqual(worker["_active_member_mode"], "auto_economy")
                 self.assertEqual(worker["_auto_economy_reason"], reason)
                 profiles = worker["cli"]["task_profiles"]
-                self.assertEqual(profiles["cross_module"]["model"], "gemini-2.5-pro-medium")
+                self.assertEqual(profiles["cross_module"]["model"], "gemini-2.5-flash-medium")
                 for key in ("architecture", "code_review"):
                     self.assertEqual(profiles[key], self.members["agy_worker"]["cli"]["task_profiles"][key])
 
@@ -341,8 +400,8 @@ class QualityFirstRoutingTests(unittest.TestCase):
             ("rework_escalated", "development", "development",
              ("gpt-5", "medium"), ("gpt-5-pro", "medium")),
             ("auto_economy", "cross_module", "cross_module",
-             ("gpt-5-pro", "high"), ("gpt-5", "medium")),
-            ("manual", "development", "cross_module", ("gpt-5", "medium"), None),
+             ("gpt-5", "medium"), ("gpt-5", "low")),
+            ("manual", "development", "architecture", ("gpt-5", "medium"), None),
         ):
             with self.subTest(reason=reason), patch.object(dispatch, "_run_command", side_effect=codex_result) as run:
                 options = dict(task_kind="code", task_id=f"goal-{reason}", cwd=str(self.root),
@@ -405,13 +464,13 @@ class QualityFirstRoutingTests(unittest.TestCase):
         ]) as run:
             self.assertEqual(dispatch.dispatch_cli("deepseek_rw", "R1", **options), "OK")
             record = sessions.get_task_session(options["task_id"], worker="deepseek_rw")
-            self.assertEqual((record["model"], record["effort"]), ("deepseek-reasoner", "high"))
+            self.assertEqual((record["model"], record["effort"]), ("deepseek-reasoner", "low"))
             quota.set_low_quota("deepseek", path=quota.COOLDOWN_FILE, team=self.team)
             self.assertEqual(dispatch.dispatch_cli("deepseek_rw", "R2", **options), "OK")
             self.assertNotIn("--session-id", run.call_args.args[0])
             record = sessions.get_task_session(options["task_id"], worker="deepseek_rw")
             self.assertEqual((record["session_id"], record["model"], record["effort"], record["last_note"]),
-                             ("session-deepseek-new", "deepseek-reasoner", "low", "auto_economy"))
+                             ("session-deepseek-new", "deepseek-reasoner", "off", "auto_economy"))
             self.assertEqual(dispatch.dispatch_cli("deepseek_rw", "R3", **options), "OK")
             self.assertIn("session-deepseek-new", run.call_args.args[0])
             self.assertEqual(sessions.get_task_session(options["task_id"], worker="deepseek_rw")["last_note"], "resumed")
