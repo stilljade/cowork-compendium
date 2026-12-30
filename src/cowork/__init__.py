@@ -3,4 +3,4 @@
 from __future__ import annotations
 
 __all__ = ["config", "dispatch", "gate", "locks"]
-__version__ = "2.0.0"
+__version__ = "3.1.0"

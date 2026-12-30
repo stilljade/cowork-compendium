@@ -103,6 +103,18 @@ class PublicRepoAuditTests(unittest.TestCase):
         self.assertEqual(links[0]["match"], "missing.md")
         self.assertEqual({item["match"] for item in anchors}, {"#not-a-heading", "#fake-heading"})
 
+    def test_detects_broken_link_and_bad_anchor_in_chinese_readme(self) -> None:
+        (self.root / "README.zh-CN.md").write_text(
+            "## 视觉画廊\n[画廊](#视觉画廊) [文件](missing.md) [章节](#不存在)\n",
+            encoding="utf-8",
+        )
+        report = audit_repo(self.root)
+        self.assertFalse(report["ok"])
+        self.assertCountEqual(
+            [(item["kind"], item["match"]) for item in report["violations"]],
+            [("broken_link", "missing.md"), ("broken_anchor", "#不存在")],
+        )
+
     def test_detects_cross_file_anchor_and_english_github_slug(self) -> None:
         (self.root / "README.md").write_text(
             "# Heading\n\n[ok](CHANGELOG.md#v20-changes)\n[bad](CHANGELOG.md#missing)\n",

@@ -2,6 +2,28 @@
 
 本文件记录 Co-Work Compendium 的对外可见变更。版本号遵循语义化版本：破坏性架构升级或主要能力迭代为主版本，向后兼容的新增能力为次版本。
 
+## v3.1.0 — 双质量模式、四端无头瘦身、运行中接管与轻量更新提示
+
+### Added
+
+- 交互式 `manage.py doctor` 在终端提示新版，结果缓存 24 小时。请求超时（1.5 秒）或离线时静默跳过，1 小时后可重试。`--json` 跳过更新检查，输出保持纯 JSON。设置 `COWORK_NO_UPDATE_CHECK=1` 可关闭检查。
+
+- 新增运行中接管（`resume --stop-running`）和只读围观（`watch`）。HUD 与控制台显示任务模型和推理强度，控制台支持按日期查看历史用量。
+- `pm decide` 根据任务风险和可验证性选择执行方式。自动路由支持当前会话主写，交付评估记录首过、返修和成本。
+- `check --bind` 用 HMAC 将验测凭据绑定到任务、派单和交付文件组。`gate check-delivery` 核验凭据，`annotation_guard` 检查新增的冗余注解。
+
+### Changed
+
+- 包元数据、运行时版本与 `doctor` 输出统一为 `3.1.0`。
+
+- 桌面入口 `antigravity` 仅担任 PM，独立 CLI 执行位 `agy_worker` 可单独调度。成员支持动态切换，派单锁支持排队。
+- 默认使用 `cost_effective`，限时 `high_quality` 仅向关键任务开放顶档。Codex、DeepSeek、Claude 和 Gemini Pi 精简无头启动上下文，交互式 CLI 会话保持原样。
+- 默认首页改为[英文](README.md)，另提供[简体中文](README.zh-CN.md)。公开仓审计覆盖两版 README 的相对链接与锚点。全量测试 789 项通过，0 项跳过。
+
+### Fixed
+
+- 修复 Gemini Pi 冷却误判，改进后台进程存活检测、失效任务清理和轮询器退出处理。
+
 ## v3.0.0 — 原生 macOS 桌面胶囊 HUD、9 成员插件化中台与四阶段架构大瘦身
 
 ### Added

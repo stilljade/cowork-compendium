@@ -112,7 +112,7 @@ FIXTURE_EXEMPT_FILES = frozenset({
 FIXTURE_EXEMPT_MARKER = "# audit-exempt"
 
 # Markdown files whose local relative links and anchors are validated.
-MARKDOWN_LINK_FILES = ("README.md", "README.en.md", "CHANGELOG.md", "FAQ.md")
+MARKDOWN_LINK_FILES = ("README.md", "README.zh-CN.md", "CHANGELOG.md", "FAQ.md")
 
 # Third-party minified bundles are large generated artifacts; skip content
 # scanning for them while still checking their path.

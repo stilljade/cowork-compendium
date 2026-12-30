@@ -22,6 +22,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from . import __version__, update_check
 from . import budget, dispatch, gate, monitor, quota, router, sessions, terminal as terminal_io
 from .pill import manager as pill_manager
 from .config import (
@@ -882,6 +883,15 @@ def _render_init_summary(result: dict[str, Any], *, include_scan: bool = True) -
     return "\n".join(lines)
 
 
+def _maybe_emit_doctor_update_notice(*, json_mode: bool, stream=None) -> None:
+    target = sys.stderr if stream is None else stream
+    if json_mode or not target.isatty():
+        return
+    info = update_check.check_for_update()
+    if info:
+        print(update_check.format_update_notice(info), file=target)
+
+
 def doctor(*, e2e: bool = False) -> dict[str, Any]:
     team = load_team()
     probe = dispatch.probe_team(team)
@@ -924,6 +934,7 @@ def doctor(*, e2e: bool = False) -> dict[str, Any]:
     mcp_http = _http_mcp_health()
     result: dict[str, Any] = {
         "ok": ok and mcp_http["ok"],
+        "version": __version__,
         "mcp_http": mcp_http,
         "python": sys.version.split()[0],
         "config": str(TEAM_FILE),
@@ -2913,4 +2924,6 @@ def main(argv: list[str] | None = None) -> int:
         }
         result = {"ok": False, "reason": str(exc), "hint": hints[args.command]}
     print(json.dumps(result, ensure_ascii=False, indent=None if args.json else 2))
+    if args.command == "doctor":
+        _maybe_emit_doctor_update_notice(json_mode=bool(args.json))
     return 0 if result["ok"] else 1

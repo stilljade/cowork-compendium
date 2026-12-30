@@ -1,0 +1,190 @@
+<div align="center">
+
+# Co-Work Compendium · 共事录
+
+把多份 AI CLI 订阅接入同一条工作流，在原生 Swift 6 macOS HUD 或零构建实时 Web SSE 控制台跟踪每次执行，用代码级交付门禁落实跨模型家族盲审。
+
+[![Version](https://img.shields.io/badge/Version-3.1.0-2563eb)](CHANGELOG.md)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab)](pyproject.toml)
+[![macOS HUD](https://img.shields.io/badge/macOS_HUD-Swift_6_Native-f05138)](#视觉画廊)
+[![MCP](https://img.shields.io/badge/MCP-Streamable_HTTP_%2F_stdio-475569)](#mcp)
+[![Tests](https://img.shields.io/badge/Tests-789_passed-16803c)](tests/)
+[![License](https://img.shields.io/badge/License-MIT-475569)](LICENSE)
+
+[English](README.md) · [简体中文](README.zh-CN.md) · [变更记录](CHANGELOG.md) · [互动图谱](docs/index.html) · [常见问题](FAQ.md)
+
+<img src="docs/assets/showcase/pill-demo.gif" width="820" alt="macOS HUD 展示派单、额度和完成状态">
+
+从派单到完成，全程跟踪任务 · [1080p 演示](docs/assets/showcase/demo-v3.mp4) · [最新发布页](https://github.com/stilljade/cowork-compendium/releases/latest)
+
+</div>
+
+## 为什么做共事录
+
+| 痛点 | 代码强制执行的机制 | 实测结果 |
+| --- | --- | --- |
+| 同家族盲审容易漏掉相同缺陷 | `gate check-role` 校验家族，`gate check-delivery` 核验 `check --bind` 生成的 HMAC 凭据。 | 同家族组合被拒，验测后改动文件会使凭据失效。 |
+| 多会话反复撞上 429 | 官方额度探针、共享冷却账本 `state/quota_cooldowns.json` 和 `avoid_windows` | 其他会话能读到冷却状态，并避开配置的高峰时段。 |
+| 无头上下文膨胀，常规任务误用顶档 | 默认 `cost_effective`，限时 `high_quality`，四端精简无头启动上下文 | 基线输入 Token 降幅为 16.5% 至 63.0%，交互式会话零改动。 |
+| 后台 Agent 难以观察和干预 | Swift 6 macOS HUD、实时 Web SSE 控制台、`monitor` 和 `watch` | 可只读围观，支持的会话可用 `manage.py resume --stop-running` 运行中即时接管（Running Takeover）。 |
+| 提示词规范漂移，冗余注释堆积 | 零外部依赖的 Python 标准库内核用 `pm decide` 自动路由，`annotation_guard` 硬拦冗余注解。 | 789 项测试通过，0 项跳过。 |
+
+**无头输入变化** · Codex -16.5% · DeepSeek 约 -39% · Claude -50.7% · Gemini Pi -63.0%。实际省量取决于本机 MCP 服务和技能数量。限时 `high_quality` 仅在 `architecture`、`core_review`、`decision`、`breakthrough` 四类关键任务开放顶档。
+
+## 快速开始
+
+- Python 3.10+ 和 Git
+- 安装并登录两个不同模型家族的 CLI，用于独立复核
+- 本地服务、控制台和 HUD 需选装 `.[mcp]`
+- 仅 HUD 需要 macOS 14+ 和 Swift 6（`swiftc`）
+
+**1. 克隆并选择 CLI。** 向导扫描本机客户端，引导选择团队成员和项目负责人（PM）。
+
+```bash
+git clone https://github.com/stilljade/cowork-compendium.git
+cd cowork-compendium
+python3 -B manage.py init
+```
+
+可用 `python3 -B manage.py init --dry-run` 预览，或用 `python3 -B manage.py init --members claude,codex --pm claude` 非交互配置。复核资格按客户端实际配置的模型家族判定。
+
+**2. 检查环境并运行全量测试。**
+
+```bash
+python3 -B manage.py doctor --json
+python3 -B manage.py check --json
+```
+
+### MCP
+
+**3. 按需启动控制台和 HUD。** MCP 支持 Streamable HTTP 和 stdio。两个界面都依赖 `127.0.0.1:8765` 的本地 HTTP 服务。最后一条命令仅适用于 macOS。
+
+```bash
+python3 -m venv tools/.venv
+tools/.venv/bin/python -m pip install '.[mcp]'
+bash tools/restart_cowork_http_mcp.sh
+python3 -B manage.py ui --open
+python3 -B manage.py pill start
+```
+
+## 核心能力
+
+| 组件 | 能力 |
+| --- | --- |
+| 原生 Swift 6 macOS HUD | 悬浮胶囊显示运行中的任务、模型、推理强度和额度。 |
+| 零构建 Web SSE 控制台 | 实时推送派单事件和日志，按日期查看用量历史。 |
+| 适配层 | 9 个可插拔 CLI 适配器（`agy`、`claude`、`codex`、`deepseek`、`doubao`、`codebuddy`、`quick`、`grok`、`pi`）、纯 PM 桌面入口 `antigravity` 和两个可选 Web 媒体渠道 `google_flow`、`chatgpt_web`。 |
+| 上下文与质量 | 双质量模式切换，四端无头派单精简上下文。 |
+| 额度 | 按渠道支持情况探测官方额度，自动冷却并避开高峰。 |
+| 会话控制 | `watch` 只读围观，运行中即时接管，或一键前置 Terminal 接管。 |
+| Code-First 门禁 | `pm decide` 自动路由，`check --bind` 用 HMAC 绑定验测，反冗余注解门禁拦截违规增量。 |
+
+## 适用人群
+
+**适合** 已订阅多个 AI CLI、希望在本地统一追踪执行、复核和验测记录的独立开发者与工程师。
+
+**不适合** 只在单个 IDE 中工作，或需要云端多租户 SaaS 平台的用户。
+
+## 视觉画廊
+
+<details><summary>展开六张界面截图</summary>
+
+![全局概览](docs/assets/showcase/hero-overview.png)
+
+![派单动画](docs/assets/showcase/pill-flight.png)
+
+![团队额度](docs/assets/showcase/pill-team.png)
+
+![成员用量](docs/assets/showcase/pill-member.png)
+
+![实时控制台](docs/assets/showcase/web-dashboard.png)
+
+![互动图谱](docs/assets/showcase/docs-compendium.png)
+
+</details>
+
+## 进阶用法
+
+<details><summary>完整团队协作闭环命令示例</summary>
+
+在已启用独立 AGY 执行位的 Codex 会话中，将 `SESSION_ID` 设为当前会话编号。示例任务是为中文 README 链接添加回归测试。
+
+```bash
+task=readme-links
+file=tests/test_public_audit.py
+python3 -B manage.py sessions claim --main-cli codex --session-id "${SESSION_ID:?}"
+python3 -B manage.py status --json
+python3 -B manage.py pm decide --task-kind code --task-profile core_review --risk high --verifiability strong --json
+python3 -B manage.py pm start --task-id "$task" --mode auto --reviewer agy_worker \
+  --task-kind code --task-profile core_review --risk high --verifiability strong \
+  --goal "Detect broken Chinese README links" --scope "$file" \
+  --deliverable "Regression test" --verify "python3 -B manage.py check --json" --stop "No commits"
+python3 -B manage.py gate check-role --author codex --reviewer agy_worker
+python3 -B manage.py quota mode --member codex --mode high_quality --duration 30m
+python3 -B manage.py pm run --task-id "$task" --prompt "Test missing files and anchors" --dry-run
+python3 -B manage.py pm run --task-id "$task" --prompt "Test missing files and anchors"
+python3 -B manage.py pm board --task-id "$task"
+```
+
+返回 `current_session` 时在当前会话执行。若有后台任务，可先只读查看。仅在需要停止后台执行并接管受支持的原生会话时运行最后一条。
+
+```bash
+python3 -B manage.py monitor --active --json
+python3 -B manage.py watch --task-id "$task" --once
+python3 -B manage.py resume --task-id "$task" --stop-running
+```
+
+将 `attempt` 设为看板返回的 `attempt_id`。实现成功后，按下方路径保存作者日志和跨家族只读复核人对实际增量的独立审查记录。两次检查须传入同一组交付文件。
+
+```bash
+python3 -B manage.py pm finish --task-id "$task" --attempt-id "${attempt:?}" --outcome ok
+receipt=$(python3 -B manage.py check --json --bind "$task" "$attempt" --delivery-file "$file" |
+  python3 -c 'import json, sys; print(json.load(sys.stdin)["verify_evidence"])')
+python3 -B manage.py gate check-delivery --task-kind code --task-dir "tasks/$task" \
+  --task-id "$task" --attempt-id "$attempt" --author codex --reviewer agy_worker \
+  --author-log "tasks/$task/author.log" --review-file "tasks/$task/review.md" \
+  --delivery-file "$file" --verify-evidence "${receipt:?}"
+python3 -B tools/render_compendium_html.py --out docs/index.html
+```
+
+</details>
+
+<details><summary>仓库目录结构</summary>
+
+```text
+manage.py
+config/
+  team.json
+  deepseek_patches/headless_slim.yml
+src/cowork/
+  adapters/
+    agy.py       claude.py   codex.py
+    deepseek.py  doubao.py   codebuddy.py
+    quick.py     grok.py     pi.py
+  annotation_guard.py
+  auto_route.py
+  update_check.py
+  verification.py
+  dashboard.py
+  dashboard.html
+  pill/CoWorkPill.swift
+tools/
+  workflow_entry.py
+  audit_public_repo.py
+  render_compendium_html.py
+tests/                         789 项测试
+```
+
+</details>
+
+## 文档与模板
+
+- 在 GitHub 选择 `Watch → Custom → Releases` 订阅更新。交互式 `manage.py doctor` 每 24 小时轻量检查一次新版，可用 `COWORK_NO_UPDATE_CHECK=1` 关闭。
+- [功能索引](references/feature-map.md) · [互动图谱](docs/index.html) · [常见问题](FAQ.md) · [变更记录](CHANGELOG.md)
+- [工作流程](SOP.template.md) · [团队](Team.template.md) · [项目](PROJECTS.template.md) · [全局规则](GLOBAL_RULE.snippet.md)
+
+**脱敏说明。** 截图、动图和视频均使用模拟数据。分享前请移除本机路径、凭据、私有项目和真实余额，并运行 `python3 -B tools/audit_public_repo.py --json`。
+
+## 许可证
+
+[MIT](LICENSE)
