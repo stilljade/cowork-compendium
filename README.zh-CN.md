@@ -8,7 +8,7 @@
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab)](pyproject.toml)
 [![macOS HUD](https://img.shields.io/badge/macOS_HUD-Swift_6_Native-f05138)](#视觉画廊)
 [![MCP](https://img.shields.io/badge/MCP-Streamable_HTTP_%2F_stdio-475569)](#mcp)
-[![Tests](https://img.shields.io/badge/Tests-789_passed-16803c)](tests/)
+[![Tests](https://img.shields.io/badge/Tests-790_passed-16803c)](tests/)
 [![License](https://img.shields.io/badge/License-MIT-475569)](LICENSE)
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [变更记录](CHANGELOG.md) · [互动图谱](docs/index.html) · [常见问题](FAQ.md)
@@ -27,7 +27,7 @@
 | 多会话反复撞上 429 | 官方额度探针、共享冷却账本 `state/quota_cooldowns.json` 和 `avoid_windows` | 其他会话能读到冷却状态，并避开配置的高峰时段。 |
 | 无头上下文膨胀，常规任务误用顶档 | 默认 `cost_effective`，限时 `high_quality`，四端精简无头启动上下文 | 基线输入 Token 降幅为 16.5% 至 63.0%，交互式会话零改动。 |
 | 后台 Agent 难以观察和干预 | Swift 6 macOS HUD、实时 Web SSE 控制台、`monitor` 和 `watch` | 可只读围观，支持的会话可用 `manage.py resume --stop-running` 运行中即时接管（Running Takeover）。 |
-| 提示词规范漂移，冗余注释堆积 | 零外部依赖的 Python 标准库内核用 `pm decide` 自动路由，`annotation_guard` 硬拦冗余注解。 | 789 项测试通过，0 项跳过。 |
+| 提示词规范漂移，冗余注释堆积 | 零外部依赖的 Python 标准库内核用 `pm decide` 自动路由，`annotation_guard` 硬拦冗余注解。 | 790 项测试通过，0 项跳过。 |
 
 **无头输入变化** · Codex -16.5% · DeepSeek 约 -39% · Claude -50.7% · Gemini Pi -63.0%。实际省量取决于本机 MCP 服务和技能数量。限时 `high_quality` 仅在 `architecture`、`core_review`、`decision`、`breakthrough` 四类关键任务开放顶档。
 
@@ -87,25 +87,44 @@ python3 -B manage.py pill start
 
 ## 视觉画廊
 
-<details><summary>展开六张界面截图</summary>
-
-![全局概览](docs/assets/showcase/hero-overview.png)
-
-![派单动画](docs/assets/showcase/pill-flight.png)
-
-![团队额度](docs/assets/showcase/pill-team.png)
-
-![成员用量](docs/assets/showcase/pill-member.png)
-
-![实时控制台](docs/assets/showcase/web-dashboard.png)
-
-![互动图谱](docs/assets/showcase/docs-compendium.png)
-
-</details>
+<table>
+  <tr>
+    <td colspan="2" align="center" valign="top">
+      <strong>全局概览</strong><br>
+      <img src="docs/assets/showcase/hero-overview.png" alt="全局概览" width="100%">
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center" valign="top">
+      <strong>派单动画</strong><br>
+      <img src="docs/assets/showcase/pill-flight.png" alt="派单动画" width="100%">
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <strong>团队额度</strong><br>
+      <img src="docs/assets/showcase/pill-team.png" alt="团队额度" width="100%">
+    </td>
+    <td width="50%" align="center" valign="top">
+      <strong>成员用量</strong><br>
+      <img src="docs/assets/showcase/pill-member.png" alt="成员用量" width="100%">
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <strong>实时控制台</strong><br>
+      <img src="docs/assets/showcase/web-dashboard.png" alt="实时控制台" width="100%">
+    </td>
+    <td width="50%" align="center" valign="top">
+      <strong>互动图谱</strong><br>
+      <img src="docs/assets/showcase/docs-compendium.png" alt="互动图谱" width="100%">
+    </td>
+  </tr>
+</table>
 
 ## 进阶用法
 
-<details><summary>完整团队协作闭环命令示例</summary>
+### 完整团队协作闭环
 
 在已启用独立 AGY 执行位的 Codex 会话中，将 `SESSION_ID` 设为当前会话编号。示例任务是为中文 README 链接添加回归测试。
 
@@ -147,9 +166,7 @@ python3 -B manage.py gate check-delivery --task-kind code --task-dir "tasks/$tas
 python3 -B tools/render_compendium_html.py --out docs/index.html
 ```
 
-</details>
-
-<details><summary>仓库目录结构</summary>
+## 仓库目录结构
 
 ```text
 manage.py
@@ -172,10 +189,8 @@ tools/
   workflow_entry.py
   audit_public_repo.py
   render_compendium_html.py
-tests/                         789 项测试
+tests/                         790 项测试
 ```
-
-</details>
 
 ## 文档与模板
 

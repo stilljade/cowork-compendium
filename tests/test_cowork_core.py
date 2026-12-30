@@ -18,6 +18,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
+import cowork
 from cowork import cli, config, dispatch, gate
 from tests._helpers import patch_unpaused_team
 
@@ -541,6 +542,52 @@ class DispatchGateIntegrationTests(unittest.TestCase):
 class CliTests(unittest.TestCase):
     def setUp(self):
         patch_unpaused_team(self)
+
+    def test_version_and_english_help(self):
+        import re
+
+        def output(*args):
+            stream = io.StringIO()
+            with redirect_stdout(stream), self.assertRaises(SystemExit) as exit_info:
+                cli.main(list(args))
+            self.assertEqual(exit_info.exception.code, 0, args)
+            return stream.getvalue()
+
+        for flag in ("--version", "-V"):
+            with self.subTest(flag=flag):
+                self.assertEqual(output(flag).strip(), f"cowork {cowork.__version__}")
+
+        forbidden = r"[　-〿一-鿿＀-￯]"
+        commands = (
+            "pm", "init", "status", "check", "doctor", "git-preflight", "guide",
+            "taxonomy", "budget", "route", "ui", "cleanup", "gate", "quota",
+            "member", "sessions", "pill", "monitor", "resume", "watch", "pack-context",
+        )
+        subcommands = {
+            "pm": ("start", "board", "reject", "export-thread", "run", "dispatch", "decide", "finish"),
+            "gate": ("check-role", "check-delivery", "check-dispatch", "check-review", "check-skip"),
+            "quota": ("status", "set", "clear", "low", "clear-low", "mode", "clear-mode", "pause", "resume", "toggle"),
+            "member": ("off", "disable", "pause", "on", "enable", "resume", "toggle", "status"),
+            "sessions": ("claim", "status", "usage", "tasks"),
+            "pill": ("start", "stop", "status", "restart", "build", "autostart"),
+        }
+        for columns in ("40", "140"):
+            with self.subTest(columns=columns), patch.dict(os.environ, {"COLUMNS": columns}):
+                help_text = output("--help")
+                self.assertNotRegex(help_text, forbidden)
+                self.assertIn("Setup and checks", help_text)
+                command_table = help_text.split("Setup and checks", 1)[0]
+                for command in commands:
+                    self.assertRegex(command_table, rf"(?m)^    {re.escape(command)}(?:  |$)")
+                for fragment in ("mode|clear-mode", "pm decide", "--bind"):
+                    self.assertIn(fragment, help_text)
+
+        for command in commands:
+            with self.subTest(command=command):
+                self.assertNotRegex(output(command, "--help"), forbidden)
+            for subcommand in subcommands.get(command, ()):
+                with self.subTest(command=command, subcommand=subcommand):
+                    self.assertNotRegex(output(command, subcommand, "--help"), forbidden)
 
     def test_real_manage_status_json_entrypoint(self):
         proc = subprocess.run([sys.executable, '-B', str(ROOT / 'manage.py'), 'status', '--json'],

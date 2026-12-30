@@ -1231,7 +1231,7 @@ def _gate_error_hint(cmd: str | None, reason: str) -> str:
 
 
 def _build_gate_parser() -> Parser:
-    parser = Parser(prog="cowork gate")
+    parser = Parser(prog="cowork gate", description="Check roles and evidence before dispatch, review, or delivery.")
     sub = parser.add_subparsers(dest="command", required=True, parser_class=Parser)
 
     for name in ("check-role", "check-delivery"):
@@ -1249,7 +1249,7 @@ def _build_gate_parser() -> Parser:
             p.add_argument("--platform", choices=gate.PLATFORMS, default="generic")
             p.add_argument("--task-kind", required=True, choices=gate.KINDS)
             p.add_argument("--web-receipt")
-            p.add_argument("--delivery-file", dest="delivery_files", action="append", help="实际交付文件，可重复指定")
+            p.add_argument("--delivery-file", dest="delivery_files", action="append", help="File to verify (repeat for each deliverable)")
             p.add_argument("--require-matching-fingerprint", action="store_true")
             p.add_argument("--task-id", help="Defaults to the task directory name unless attempt-id is supplied")
             p.add_argument("--attempt-id", help="Exact dispatch attempt for acceptance attribution")
@@ -1280,39 +1280,39 @@ def _build_gate_parser() -> Parser:
 
 
 def _build_quota_parser() -> Parser:
-    parser = Parser(prog="cowork quota")
+    parser = Parser(prog="cowork quota", description="Manage quota limits and member availability.")
     sub = parser.add_subparsers(dest="command", required=True, parser_class=Parser)
-    sub.add_parser("status")
-    set_parser = sub.add_parser("set")
+    sub.add_parser("status", help="Show current quota settings")
+    set_parser = sub.add_parser("set", help="Set a cooldown until the reset time")
     set_parser.add_argument("--member", required=True)
     set_parser.add_argument("--reset-at", required=True)
     set_parser.add_argument("--reason", default="")
-    clear_parser = sub.add_parser("clear")
+    clear_parser = sub.add_parser("clear", help="Clear a cooldown")
     clear_parser.add_argument("--member", required=True)
-    low_parser = sub.add_parser("low")
+    low_parser = sub.add_parser("low", help="Mark a member as low on quota")
     low_parser.add_argument("--member", required=True)
     low_parser.add_argument("--reason", default="")
     low_parser.add_argument("--reset-at", default=None)
-    clear_low_parser = sub.add_parser("clear-low")
+    clear_low_parser = sub.add_parser("clear-low", help="Clear the low-quota flag")
     clear_low_parser.add_argument("--member", required=True)
-    mode_parser = sub.add_parser("mode")
-    mode_parser.add_argument("--member", required=True, help="成员 ID（或 all 一键回退全部品质模式至 cost_effective）")
-    mode_parser.add_argument("--mode", required=True, help="品质模式 cost_effective / high_quality，PM 权限 pm_only / direct_author")
+    mode_parser = sub.add_parser("mode", help="Set quality or PM permissions")
+    mode_parser.add_argument("--member", required=True, help="Member ID, or all to reset quality to cost_effective for everyone")
+    mode_parser.add_argument("--mode", required=True, help="Quality (cost_effective or high_quality) or PM permissions (pm_only or direct_author)")
     mode_parser.add_argument("--reset-at", default=None)
     mode_parser.add_argument("--duration", default=None)
     mode_parser.add_argument("--reason", default="")
-    clear_mode_parser = sub.add_parser("clear-mode")
-    clear_mode_parser.add_argument("--member", required=True, help="成员 ID（或 all 一键清除全部品质模式）")
-    pause_parser = sub.add_parser("pause")
-    pause_parser.add_argument("--member", required=True, help="成员 ID、变体、别名或展示名")
-    pause_parser.add_argument("--reason", default="", help="停用原因备注")
-    pause_parser.add_argument("--force", action="store_true", help="强制停用（含当前活跃主会话 PM）")
-    resume_parser = sub.add_parser("resume")
-    resume_parser.add_argument("--member", required=True, help="成员 ID、变体、别名或展示名")
-    toggle_parser = sub.add_parser("toggle")
-    toggle_parser.add_argument("--member", required=True, help="成员 ID、变体、别名或展示名")
-    toggle_parser.add_argument("--reason", default="", help="切换为停用时的原因备注")
-    toggle_parser.add_argument("--force", action="store_true", help="强制停用（含当前活跃主会话 PM）")
+    clear_mode_parser = sub.add_parser("clear-mode", help="Clear a mode override")
+    clear_mode_parser.add_argument("--member", required=True, help="Member ID, or all to clear all quality overrides")
+    pause_parser = sub.add_parser("pause", help="Pause a member")
+    pause_parser.add_argument("--member", required=True, help="Member ID, variant, alias, or display name")
+    pause_parser.add_argument("--reason", default="", help="Reason for pausing the member")
+    pause_parser.add_argument("--force", action="store_true", help="Allow pausing the active PM")
+    resume_parser = sub.add_parser("resume", help="Resume a member")
+    resume_parser.add_argument("--member", required=True, help="Member ID, variant, alias, or display name")
+    toggle_parser = sub.add_parser("toggle", help="Toggle member availability")
+    toggle_parser.add_argument("--member", required=True, help="Member ID, variant, alias, or display name")
+    toggle_parser.add_argument("--reason", default="", help="Reason to record if the member is paused")
+    toggle_parser.add_argument("--force", action="store_true", help="Allow pausing the active PM")
     return parser
 
 
@@ -1352,31 +1352,31 @@ def quota_main(argv: list[str] | None = None) -> int:
 def _build_member_parser() -> Parser:
     parser = Parser(
         prog="cowork member",
-        description="成员动态一键启停开关（运行态持久化至 state/quota_cooldowns.json）",
+        description="Manage member availability across sessions.",
     )
-    parser.add_argument("--json", action="store_true", dest="top_json", help="输出纯 JSON")
+    parser.add_argument("--json", action="store_true", dest="top_json", help="Print JSON")
     sub = parser.add_subparsers(dest="action", required=True, parser_class=Parser)
 
     for act in ("off", "disable", "pause"):
-        p = sub.add_parser(act, help="动态停用指定成员")
-        p.add_argument("member", help="成员 ID、变体、别名或展示名")
-        p.add_argument("--reason", default="", help="停用原因备注")
-        p.add_argument("--force", action="store_true", help="强制停用（含当前活跃主会话 PM）")
-        p.add_argument("--json", action="store_true", help="输出纯 JSON")
+        p = sub.add_parser(act, help="Pause a member")
+        p.add_argument("member", help="Member ID, variant, alias, or display name")
+        p.add_argument("--reason", default="", help="Reason for pausing the member")
+        p.add_argument("--force", action="store_true", help="Allow pausing the active PM")
+        p.add_argument("--json", action="store_true", help="Print JSON")
 
     for act in ("on", "enable", "resume"):
-        p = sub.add_parser(act, help="动态启用指定成员")
-        p.add_argument("member", help="成员 ID、变体、别名或展示名")
-        p.add_argument("--json", action="store_true", help="输出纯 JSON")
+        p = sub.add_parser(act, help="Enable a member")
+        p.add_argument("member", help="Member ID, variant, alias, or display name")
+        p.add_argument("--json", action="store_true", help="Print JSON")
 
-    t_p = sub.add_parser("toggle", help="翻转指定成员的启用/停用状态")
-    t_p.add_argument("member", help="成员 ID、变体、别名或展示名")
-    t_p.add_argument("--reason", default="", help="切换为停用时的原因备注")
-    t_p.add_argument("--force", action="store_true", help="强制停用（含当前活跃主会话 PM）")
-    t_p.add_argument("--json", action="store_true", help="输出纯 JSON")
+    t_p = sub.add_parser("toggle", help="Toggle member availability")
+    t_p.add_argument("member", help="Member ID, variant, alias, or display name")
+    t_p.add_argument("--reason", default="", help="Reason to record if the member is paused")
+    t_p.add_argument("--force", action="store_true", help="Allow pausing the active PM")
+    t_p.add_argument("--json", action="store_true", help="Print JSON")
 
-    s_p = sub.add_parser("status", help="列出全部非隐藏成员的启用/停用状态与原因")
-    s_p.add_argument("--json", action="store_true", help="输出纯 JSON")
+    s_p = sub.add_parser("status", help="Show availability and reasons for all visible members")
+    s_p.add_argument("--json", action="store_true", help="Print JSON")
 
     return parser
 
@@ -1473,22 +1473,22 @@ def gate_main(argv: list[str] | None = None) -> int:
 
 
 def sessions_main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="sessions", description="活动主会话与 worker 会话绑定管理")
+    parser = argparse.ArgumentParser(prog="sessions", description="Manage the active main session and its worker sessions.")
     sub = parser.add_subparsers(dest="command", required=True)
-    claim = sub.add_parser("claim", help="声明当前主会话（之后同主会话派单可省略 main_cli/main_session_id）")
+    claim = sub.add_parser("claim", help="Register the main session for subsequent dispatches")
     claim.add_argument("--main-cli", required=True)
     claim.add_argument("--session-id", required=True)
     claim.add_argument("--json", action="store_true")
-    status_p = sub.add_parser("status", help="查看当前活动主会话与 worker 绑定")
+    status_p = sub.add_parser("status", help="Show the active main session and its workers")
     status_p.add_argument("--json", action="store_true")
-    usage_p = sub.add_parser("usage", help="汇总各绑定的 token 消耗与缓存命中（用于冷/热基线对比）")
+    usage_p = sub.add_parser("usage", help="Summarize token usage and cache hits by session")
     usage_p.add_argument("--json", action="store_true")
-    tasks_p = sub.add_parser("tasks", help="查看任务下的 worker 会话及恢复状态")
+    tasks_p = sub.add_parser("tasks", help="List worker sessions and their resume status")
     tasks_p.add_argument("--task-id")
-    tasks_p.add_argument("--search", help="按任务 ID 或简报标题搜索")
-    tasks_p.add_argument("--since", help="最早更新日期（上海时间 YYYY-MM-DD，含当日）")
-    tasks_p.add_argument("--until", help="最晚更新日期（上海时间 YYYY-MM-DD，含当日）")
-    tasks_p.add_argument("--limit", type=int, help="最多返回的会话记录数")
+    tasks_p.add_argument("--search", help="Search by task ID or brief title")
+    tasks_p.add_argument("--since", help="First update date to include (YYYY-MM-DD, Shanghai time)")
+    tasks_p.add_argument("--until", help="Last update date to include (YYYY-MM-DD, Shanghai time)")
+    tasks_p.add_argument("--limit", type=int, help="Maximum number of sessions to return")
     tasks_p.add_argument("--prune", action="store_true")
     tasks_p.add_argument("--ttl-days", type=int)
     tasks_p.add_argument("--delete-task", dest="delete_task")
@@ -2455,67 +2455,83 @@ def render_guide(payload: dict[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-_COWORK_EPILOG = """常用协作入口（Agent 进仓先跑 --help，子命令参数查 `manage.py <子命令> --help`）：
-  1. 环境体检 : status --json | doctor | check --json
-  2. 派单门禁 : gate check-role --author <A> --reviewer <B> [--pm <PM>]
-               gate check-dispatch ... | gate check-review ... | gate check-delivery ...
-  3. 额度管理  : quota status|set|clear|low|clear-low|pause|resume|toggle
-  4. 省额度打包: pack-context --goal "..." --files a.py:1-80 --out /tmp/brief.md
-  5. 提交预检 : git-preflight --json
-  6. Agent 指南: guide [--json]  # 规则、分工、团队可用性与项目索引统一输出
-  7. 会话绑定 : sessions claim --main-cli <cli> --session-id <id> | sessions status [--json]
-  8. 角色任务 : taxonomy [--json]  # 角色职责与工作任务枚举（代码真源）
-  9. 派单用量 : budget [--day YYYY-MM-DD] [--json]  # 当日用量账本与可选预算状态
- 10. 路由推荐 : route --member <m> --task-kind <k> [--effort <lvl>] [--json]  # 只读诊断，成本统计用 route --report [--json]
- 11. 实时监控 : monitor [--follow] [--open] [--active] [--limit 20] [--interval 1.0] [--dry-run] [--json]
- 12. 一键接管 : resume --task-id <id> [--member <m>] [--attempt-id <id>] [--stop-running] [--dry-run] [--json]
-     实时围观 : watch (--task-id <id> | --attempt-id <id>) [--member <m>] [--stream] [--once] [--dry-run] [--json]
- 13. 任务记录 : pm export-thread --task-id <id> [--out <path>] [--json]
- 14. 清理预览 : cleanup --dry-run [--json]
- 15. 实时控制台 : ui [--open] [--json]
- 16. 顶部胶囊 : pill {start,stop,status,restart,build,autostart} [--json] [--force] [--foreground] [--server-url URL] [--expanded] [--select-member ID] [--offset PX] [--edge top|left|right] [--enable|--disable|--status]
- 17. 成员开关 : member {on,off,toggle,status} [<member>] [--reason "..."] [--force] [--json]"""
+_COWORK_EPILOG = """Run cowork <command> --help for options and required arguments.
+
+Setup and checks
+  init --dry-run
+  status --json
+  doctor [--e2e]
+  check --json [--bind <task> <attempt> --delivery-file <file>]
+  git-preflight --json
+  guide [--json]
+  taxonomy [--json]
+
+Tasks and verification
+  pm decide|start|run|finish|board|reject|export-thread
+  pm export-thread --task-id <id> [--out <path>] [--json]
+  gate check-role|check-dispatch|check-review|check-delivery|check-skip
+  pack-context --goal "Review changes" --files app.py:1-80 --include-diff
+
+Team and usage
+  quota status|set|clear|low|clear-low|mode|clear-mode|pause|resume|toggle
+  member on|off|toggle <member> [--json]
+  member status [--json]
+  sessions claim --main-cli <cli> --session-id <id>
+  sessions status|usage|tasks [--json]
+  budget [--day YYYY-MM-DD] [--json]
+  route --member <member> --task-kind <kind> [--effort <level>] [--json]
+  route --report [--json]
+
+Monitoring and maintenance
+  monitor [--follow] [--open] [--active] [--limit 20] [--interval 1.0] [--dry-run] [--json]
+  resume --task-id <id> [--member <member>] [--attempt-id <id>] [--stop-running] [--dry-run] [--json]
+  watch (--task-id <id> | --attempt-id <id>) [--member <member>] [--stream] [--once] [--dry-run] [--json]
+  cleanup --dry-run [--json]
+  ui [--open] [--json]
+  pill {start,stop,status,restart,build,autostart} [--json]
+  pill start [--edge top|left|right] [--foreground] [--expanded] [--force]
+  pill autostart [--enable|--disable|--status]"""
 
 
 def _build_pill_parser() -> Parser:
-    parser = Parser(prog="cowork pill")
+    parser = Parser(prog="cowork pill", description="Control the macOS status pill and login settings.")
     sub = parser.add_subparsers(dest="command", required=True, parser_class=Parser)
     for name in ("start", "stop", "status", "restart", "build", "autostart"):
         p = sub.add_parser(name)
         p.add_argument("--json", action="store_true")
         if name == "autostart":
             group = p.add_mutually_exclusive_group()
-            group.add_argument("--enable", action="store_true", help="开启 macOS 登录自动启动胶囊")
-            group.add_argument("--disable", action="store_true", help="关闭并移除登录自启 LaunchAgent")
-            group.add_argument("--status", action="store_true", help="查看当前登录自启状态（默认）")
+            group.add_argument("--enable", action="store_true", help="Start the pill at macOS login")
+            group.add_argument("--disable", action="store_true", help="Remove the login LaunchAgent")
+            group.add_argument("--status", action="store_true", help="Show login startup status (default)")
             p.add_argument("--server-url", default=pill_manager.DEFAULT_SERVER_URL,
-                           help="自启时连接的本机 Co-Work HTTP 服务地址")
+                           help="Local Co-Work server URL to use at login")
             p.add_argument("--edge", default="top",
-                           help="自启默认停靠边：top / left / right")
+                           help="Dock at the top, left, or right edge at login")
         if name in ("start", "restart", "build"):
-            p.add_argument("--force", action="store_true", help="强制重新编译胶囊二进制")
+            p.add_argument("--force", action="store_true", help="Rebuild the pill binary")
         if name in ("start", "restart"):
             p.add_argument("--foreground", action="store_true",
-                           help="前台运行胶囊进程（Ctrl+C 退出）")
+                           help="Run in the foreground (Ctrl+C to quit)")
             p.add_argument("--server-url", default=pill_manager.DEFAULT_SERVER_URL,
-                           help="本机 Co-Work HTTP 服务地址（默认 http://127.0.0.1:8765）")
+                           help="Local Co-Work server URL (default: %(default)s)")
             p.add_argument("--expanded", action="store_true",
-                           help="启动时直接展开胶囊，便于实机视觉验收")
+                           help="Expand the pill on launch")
             p.add_argument("--select-member", dest="selected_member", default=None,
-                           help="启动时直接展开指定成员的详情浮卡")
+                           help="Open the selected member’s details on launch")
             p.add_argument("--offset", default=None,
-                           help="本次启动临时水平偏移（像素，不写入 UserDefaults）")
+                           help="Shift the pill horizontally in pixels for this launch only")
             p.add_argument("--edge", default=None,
-                           help="胶囊停靠边：top（顶部横排）/ left（左侧竖排）/ right（右侧竖排）")
+                           help="Dock at the top, left, or right edge")
             p.add_argument("--demo-fly", dest="demo_fly", default=None,
-                           help="静默期纸飞机预览飞行动画目标成员（仅视觉验收）")
+                           help="Preview a paper plane flying to this member while idle")
             p.add_argument("--demo-bubble", dest="demo_bubble", default=None,
-                           help="静默期小尖角对话气泡预览目标成员（仅视觉验收）")
+                           help="Preview a speech bubble for this member while idle")
             p.add_argument("--demo-bot", dest="demo_bot", default=None,
-                           help="强制指定成员（或 all）进入像素小宠态便于验收")
+                           help="Preview pixel pets for one member or all")
         if name == "stop":
             p.add_argument("--timeout", type=float, default=pill_manager.STOP_TIMEOUT_SEC,
-                           help="SIGTERM 后等待优雅退出的秒数（默认 5.0）")
+                           help="Seconds to wait after SIGTERM (default: %(default)s)")
     return parser
 
 
@@ -2635,93 +2651,94 @@ def pill_main(argv: list[str] | None = None) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="cowork",
-        description="The Co-Work Compendium 多模型协作与 Code-First 门禁 CLI",
+        description="Coordinate AI agents and verify their work with The Co-Work Compendium.",
         epilog=_COWORK_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
     from . import pm
-    pm.configure(sub.add_parser("pm", help="任务卡、派单进度、成本和返修"))
+    pm.configure(sub.add_parser("pm", help="Plan tasks, dispatch work, and track attempts"))
     for name, help_text in (
-        ("init", "首次安装引导：扫描本机已有 CLI + 推荐清单，交互选择加入团队的成员与默认 PM"),
-        ("status", "查看团队成员配置、活跃 PM、状态目录概览"),
-        ("check", "只读语法审计 + 自动切 .venv 运行全量单测（0 skip 硬红绿灯）"),
-        ("doctor", "体检本机必需 CLI、DeepSeek 思考档补丁与 HTTP MCP 健康状态"),
-        ("git-preflight", "提交前安全预检（核心路径变更检查与密钥泄露扫描）"),
-        ("guide", "输出 Agent 协作指南（规则、门禁、团队可用性与项目入口）"),
-        ("taxonomy", "输出角色职责与工作任务枚举（代码真源）"),
-        ("budget", "查看当日派单用量账本与可选预算状态（当前未配置额度）"),
-        ("route", "按配置推荐思考档或查看任务成本报表"),
-        ("ui", "显示实时控制台地址，使用 --open 打开浏览器"),
-        ("cleanup", "安全回收僵尸 running 与过期会话锁文件"),
+        ("init", "Detect installed CLIs and choose team members and a PM"),
+        ("status", "Show team settings, the active PM, and local state"),
+        ("check", "Check syntax and run the full test suite"),
+        ("doctor", "Check local CLIs, reasoning settings, and MCP connectivity"),
+        ("git-preflight", "Scan sensitive paths and check for exposed secrets"),
+        ("guide", "Show collaboration rules, team availability, and project links"),
+        ("taxonomy", "List roles, responsibilities, and task types"),
+        ("budget", "Show daily dispatch usage and budget status"),
+        ("route", "Recommend a reasoning level or report task costs"),
+        ("ui", "Show the live dashboard URL"),
+        ("cleanup", "Remove stale attempts and expired session locks"),
     ):
         p = sub.add_parser(name, help=help_text)
         p.add_argument("--json", action="store_true")
         if name == "check":
             p.add_argument("--bind", nargs=2, metavar=("TASK_ID", "ATTEMPT_ID"), dest="bindings",
-                           action=_CheckBinding, help="开始一组交付绑定，可重复；通过后返回一小时有效的 verify_evidence")
+                           action=_CheckBinding, help="Bind files to a task and attempt (repeatable). Passing checks return verify_evidence valid for one hour")
             p.add_argument("--delivery-file", metavar="FILE", dest="bindings", action=_CheckBinding,
-                           help="追加本组工作区交付文件，可重复")
+                           help="Add a workspace file to the current binding (repeatable)")
         if name == "init":
-            p.add_argument("--dry-run", action="store_true", help="仅扫描并展示已有/推荐 CLI 清单，不修改 config/team.json")
-            p.add_argument("--yes", "-y", action="store_true", help="非交互模式：自动启用本机已安装 CLI 并隐藏未安装 CLI")
-            p.add_argument("--members", nargs="+", help="显式指定加入团队的成员列表（空格或逗号分隔）；其余 CLI 自动隐藏")
-            p.add_argument("--pm", help="显式指定默认 PM 成员")
-            p.add_argument("--add", nargs="+", default=None, help="在当前团队基础上增量加入显示的成员")
-            p.add_argument("--remove", nargs="+", default=None, help="从团队中移出（隐藏并暂停）的成员")
+            p.add_argument("--dry-run", action="store_true", help="List detected and recommended CLIs without changing team settings")
+            p.add_argument("--yes", "-y", action="store_true", help="Enable installed CLIs and hide missing ones without prompting")
+            p.add_argument("--members", nargs="+", help="Include only these members (space- or comma-separated)")
+            p.add_argument("--pm", help="Set the default PM")
+            p.add_argument("--add", nargs="+", default=None, help="Add members to the current team")
+            p.add_argument("--remove", nargs="+", default=None, help="Hide and pause members")
         if name == "status":
             p.add_argument("--main-cli")
             p.add_argument("--main-session-id")
         if name == "doctor":
-            p.add_argument("--e2e", action="store_true", help="执行分层 HTTP MCP 并发压测与非阻塞契约校验")
+            p.add_argument("--e2e", action="store_true", help="Test HTTP MCP concurrency and check for blocking calls")
         if name == "budget":
-            p.add_argument("--day", help="指定账本日期 YYYY-MM-DD（默认今天）")
+            p.add_argument("--day", help="Ledger date (YYYY-MM-DD, defaults to today)")
         if name == "route":
-            p.add_argument("--report", action="store_true", help="按任务汇总成本和验收结果")
+            p.add_argument("--report", action="store_true", help="Summarize costs and acceptance results by task")
             p.add_argument("--member")
             p.add_argument("--task-kind", choices=gate.KINDS)
-            p.add_argument("--effort", help="显式指定思考档")
+            p.add_argument("--effort", help="Specify the reasoning level")
         if name == "ui":
-            p.add_argument("--open", action="store_true", help="在 macOS 浏览器中打开实时控制台")
+            p.add_argument("--open", action="store_true", help="Open the dashboard in the macOS browser")
         if name == "cleanup":
             p.add_argument("--stale-hours", type=float, default=2.0,
-                           help="running 尝试超过该小时数视为僵尸（默认 2）")
-            p.add_argument("--dry-run", action="store_true", help="只统计将回收的项目，不改动状态")
-    sub.add_parser("gate", add_help=False, help="跨家族角色、派单、审稿与交付证据硬门禁（子命令见 gate --help）")
-    sub.add_parser("quota", add_help=False, help="成员额度冷却窗口与动态开关管理（status/set/clear/pause/resume/toggle）")
-    sub.add_parser("member", add_help=False, help="成员动态一键启停开关（on/off/toggle/status）")
-    sub.add_parser("sessions", add_help=False, help="活动主会话与 worker 会话绑定管理（claim/status）")
-    sub.add_parser("pill", add_help=False, help="macOS 原生顶部悬浮胶囊生命周期管理（start/stop/status/restart/build）")
-    monitor_p = sub.add_parser("monitor", help="查看活跃与最近派单实时监控（真实 token、缓存率与接管命令）")
-    monitor_p.add_argument("--follow", action="store_true", help="持续刷新监控看板")
-    monitor_p.add_argument("--open", action="store_true", help="打开/复用单个固定 cowork-monitor 监控窗")
-    monitor_p.add_argument("--active", action="store_true", help="仅显示仍在运行的 run")
-    monitor_p.add_argument("--limit", type=int, default=20, help="最多显示的 run 数量（默认 20）")
-    monitor_p.add_argument("--interval", type=float, default=1.0, help="刷新间隔秒数（默认 1.0）")
-    monitor_p.add_argument("--dry-run", action="store_true", help="只预览监控窗命令，不创建窗口")
+                           help="Treat attempts running longer than this many hours as stale (default: 2)")
+            p.add_argument("--dry-run", action="store_true", help="Count items without removing them")
+    sub.add_parser("gate", add_help=False, help="Validate roles, dispatches, reviews, and deliveries")
+    sub.add_parser("quota", add_help=False, help="Manage cooldowns, low quotas, modes, and availability")
+    sub.add_parser("member", add_help=False, help="Enable or pause team members")
+    sub.add_parser("sessions", add_help=False, help="Manage main and worker sessions")
+    sub.add_parser("pill", add_help=False, help="Manage the native macOS status pill")
+    monitor_p = sub.add_parser("monitor", help="Track runs, token usage, and cache hits")
+    monitor_p.add_argument("--follow", action="store_true", help="Refresh continuously")
+    monitor_p.add_argument("--open", action="store_true", help="Open or reuse the cowork-monitor window")
+    monitor_p.add_argument("--active", action="store_true", help="Show only active runs")
+    monitor_p.add_argument("--limit", type=int, default=20, help="Maximum runs to display (default: 20)")
+    monitor_p.add_argument("--interval", type=float, default=1.0, help="Seconds between updates (default: 1.0)")
+    monitor_p.add_argument("--dry-run", action="store_true", help="Preview the command without opening a window")
     monitor_p.add_argument("--json", action="store_true")
-    resume_p = sub.add_parser("resume", help="校验原生会话并打开单个 Terminal 接管任务会话")
+    resume_p = sub.add_parser("resume", help="Verify a task session and resume it in Terminal")
     resume_p.add_argument("--task-id", required=True)
     resume_p.add_argument("--member")
-    resume_p.add_argument("--attempt-id", help="精确指定派单编号")
-    resume_p.add_argument("--stop-running", action="store_true", help="确认停止后台工作进程后接管")
-    resume_p.add_argument("--dry-run", action="store_true", help="只输出接管命令预览，不弹终端窗口")
+    resume_p.add_argument("--attempt-id", help="Select a specific dispatch attempt")
+    resume_p.add_argument("--stop-running", action="store_true", help="Stop the background worker before taking over")
+    resume_p.add_argument("--dry-run", action="store_true", help="Preview the command without opening Terminal")
     resume_p.add_argument("--json", action="store_true")
-    watch_p = sub.add_parser("watch", help="只读围观任务实时日志，不打断后台任务")
+    watch_p = sub.add_parser("watch", help="Follow task logs without interrupting the worker")
     watch_p.add_argument("--task-id")
     watch_p.add_argument("--member")
     watch_p.add_argument("--attempt-id")
-    watch_p.add_argument("--dry-run", action="store_true", help="只预览围观命令")
-    watch_p.add_argument("--stream", action="store_true", help="在当前终端持续跟踪")
-    watch_p.add_argument("--once", action="store_true", help="在当前终端输出一次快照后退出")
+    watch_p.add_argument("--dry-run", action="store_true", help="Preview the log command")
+    watch_p.add_argument("--stream", action="store_true", help="Stream logs in this terminal")
+    watch_p.add_argument("--once", action="store_true", help="Print one snapshot and exit")
     watch_p.add_argument("--json", action="store_true")
-    pack_p = sub.add_parser("pack-context", help="纯本地 0-token 打包精简派单上下文（git diff + 指定文件切片）")
-    pack_p.add_argument("--goal", default="", help="简短任务目标说明")
-    pack_p.add_argument("--files", nargs="*", default=[], help="目标文件或切片（path 或 path:start-end）")
-    pack_p.add_argument("--include-diff", action="store_true", help="附带截断后的 git diff")
-    pack_p.add_argument("--max-chars", type=int, default=12000, help="输出字符硬上限（默认 12000）")
-    pack_p.add_argument("--out", help="写入目标简报文件路径（省略则打印内容）")
-    pack_p.add_argument("--json", action="store_true", help="以 JSON 格式输出元数据")
+    pack_p = sub.add_parser("pack-context", help="Build a local brief from files and a Git diff")
+    pack_p.add_argument("--goal", default="", help="Briefly describe the task")
+    pack_p.add_argument("--files", nargs="*", default=[], help="Files or line ranges (path or path:start-end)")
+    pack_p.add_argument("--include-diff", action="store_true", help="Include a truncated Git diff")
+    pack_p.add_argument("--max-chars", type=int, default=12000, help="Maximum output length in characters (default: 12000)")
+    pack_p.add_argument("--out", help="Write the brief to a file instead of stdout")
+    pack_p.add_argument("--json", action="store_true", help="Print metadata as JSON")
 
     args, rest = parser.parse_known_args(argv)
     if args.command == "gate":

@@ -12,8 +12,18 @@ from .taxonomy import TASK_SPECS, TaskKind
 
 def configure(parser):
     actions = parser.add_subparsers(dest="action", required=True)
+    descriptions = {
+        "start": "Create a task brief and assign roles",
+        "board": "Show task progress, attempts, and costs",
+        "reject": "Return an attempt for revision",
+        "export-thread": "Export task history as Markdown",
+        "run": "Run a task or preview its dispatch",
+        "dispatch": "Alias for run",
+        "decide": "Choose an execution mode for a task",
+        "finish": "Record the outcome of a current-session attempt",
+    }
     for name in ("start", "board", "reject", "export-thread", "run", "dispatch", "decide", "finish"):
-        sub = actions.add_parser(name)
+        sub = actions.add_parser(name, help=descriptions[name])
         sub.add_argument("--task-id", required=name not in ("board", "decide"))
         sub.add_argument("--json", action="store_true")
         if name in ("start", "decide"):
@@ -21,15 +31,15 @@ def configure(parser):
             sub.add_argument("--task-profile", required=name == "decide")
             sub.add_argument("--risk", choices=auto_route.RISKS, default="unknown")
             sub.add_argument("--verifiability", choices=auto_route.VERIFIABILITIES, default="unknown")
-            sub.add_argument("--isolated", action="store_true", help="范围已核实为局部、可逆且不涉及核心、外发或付费")
-            sub.add_argument("--delegate", action="store_true", help="明确指定由其他成员执行")
+            sub.add_argument("--isolated", action="store_true", help="Confirm the change is local, reversible, noncritical, and involves no publishing or paid work")
+            sub.add_argument("--delegate", action="store_true", help="Assign the work to another member")
         if name == "finish":
             sub.add_argument("--attempt-id", required=True)
             sub.add_argument("--outcome", choices=("ok", "error"), required=True)
         if name == "start":
             for field in ("goal", "scope", "deliverable", "verify", "stop", "reviewer"):
                 sub.add_argument("--" + field, required=True)
-            sub.add_argument("--author", default="auto", help="自动按入口选择主写，ChatGPT / Codex 默认由 Codex 在当前会话主写")
+            sub.add_argument("--author", default="auto", help="Lead author (auto selects by client, with Codex writing in this session for ChatGPT and Codex)")
             sub.add_argument("--mode", choices=auto_route.MODES, default="auto")
             sub.add_argument("--cwd")
         if name in ("run", "dispatch"):
@@ -39,17 +49,17 @@ def configure(parser):
             sub.add_argument("--cwd")
             sub.add_argument("--dry-run", "--preview", dest="dry_run", action="store_true")
         if name == "export-thread":
-            sub.add_argument("--out", type=Path, help="原子写入 Markdown，默认输出到标准输出")
+            sub.add_argument("--out", type=Path, help="Write Markdown atomically to this file (default: stdout)")
         if name == "reject":
             sub.add_argument("--attempt-id", required=True)
             sub.add_argument("--reason", required=True)
             sub.add_argument(
                 "--category", choices=("business", "env"), default="business",
-                help="返修原因分类：business（业务/代码质量问题，默认）或 env（纯环境/工具故障）",
+                help="Use business for work quality (default) or env for tooling and environment failures",
             )
             sub.add_argument(
                 "--reviewer",
-                help="真实跨家族复核人；默认自动读取任务卡 brief.md 声明的复核人，无任务卡时回落当前 PM",
+                help="Reviewer from another model family (defaults to the reviewer in brief.md, then the active PM)",
             )
 
 

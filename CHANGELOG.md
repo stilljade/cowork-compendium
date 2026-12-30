@@ -6,6 +6,8 @@
 
 ### Added
 
+- 新增 `-V` 和 `--version`，顶层及所有子命令的 `--help` 统一使用英文。
+
 - 交互式 `manage.py doctor` 在终端提示新版，结果缓存 24 小时。请求超时（2.5 秒）或离线时静默跳过，1 小时后可重试。`--json` 跳过更新检查，输出保持纯 JSON。设置 `COWORK_NO_UPDATE_CHECK=1` 可关闭检查。
 
 - 新增运行中接管（`resume --stop-running`）和只读围观（`watch`）。HUD 与控制台显示任务模型和推理强度，控制台支持按日期查看历史用量。
@@ -18,7 +20,7 @@
 
 - 桌面入口 `antigravity` 仅担任 PM，独立 CLI 执行位 `agy_worker` 可单独调度。成员支持动态切换，派单锁支持排队。
 - 默认使用 `cost_effective`，限时 `high_quality` 仅向关键任务开放顶档。Codex、DeepSeek、Claude 和 Gemini Pi 精简无头启动上下文，交互式 CLI 会话保持原样。
-- 默认首页改为[英文](README.md)，另提供[简体中文](README.zh-CN.md)。公开仓审计覆盖两版 README 的相对链接与锚点。全量测试 789 项通过，0 项跳过。
+- 默认首页改为[英文](README.md)，另提供[简体中文](README.zh-CN.md)。公开仓审计覆盖两版 README 的相对链接与锚点。全量测试 790 项通过，0 项跳过。
 
 ### Fixed
 

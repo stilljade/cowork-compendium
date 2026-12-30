@@ -8,7 +8,7 @@ Coordinate multiple AI CLI subscriptions, track each run in a native Swift 6 mac
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab)](pyproject.toml)
 [![macOS HUD](https://img.shields.io/badge/macOS_HUD-Swift_6_Native-f05138)](#visual-gallery)
 [![MCP](https://img.shields.io/badge/MCP-Streamable_HTTP_%2F_stdio-475569)](#mcp)
-[![Tests](https://img.shields.io/badge/Tests-789_passed-16803c)](tests/)
+[![Tests](https://img.shields.io/badge/Tests-790_passed-16803c)](tests/)
 [![License](https://img.shields.io/badge/License-MIT-475569)](LICENSE)
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [Changelog](CHANGELOG.md) · [Interactive Compendium](docs/index.html) · [FAQ](FAQ.md)
@@ -27,7 +27,7 @@ Follow a task from dispatch to completion · [1080p demo](docs/assets/showcase/d
 | Sessions repeat the same 429 | Official quota probes, shared `state/quota_cooldowns.json` and `avoid_windows` | Other sessions see the cooldown and avoid dispatch during configured peak hours. |
 | Headless context grows and routine jobs use premium tiers | Default `cost_effective`, timed `high_quality` and lean startup on four CLIs | Baseline input tokens fell 16.5% to 63.0%. Interactive sessions are unchanged. |
 | Background agents are hard to inspect | Swift 6 macOS HUD, live Web SSE console, `monitor` and `watch` | Inspect a live run read-only or take over a supported session with `manage.py resume --stop-running` (Running Takeover). |
-| Prompt rules drift and redundant comments accumulate | A standard-library-only Python core routes via `pm decide` and blocks redundant annotations via `annotation_guard`. | 789 tests passed, 0 skipped. |
+| Prompt rules drift and redundant comments accumulate | A standard-library-only Python core routes via `pm decide` and blocks redundant annotations via `annotation_guard`. | 790 tests passed, 0 skipped. |
 
 **Headless input delta** · Codex -16.5% · DeepSeek ≈-39% · Claude -50.7% · Gemini Pi -63.0%. Savings depend on local MCP servers and installed skills. Timed `high_quality` reserves top tiers for `architecture`, `core_review`, `decision` and `breakthrough`.
 
@@ -87,25 +87,44 @@ python3 -B manage.py pill start
 
 ## Visual Gallery
 
-<details><summary>Six views of the workflow</summary>
-
-![Overview](docs/assets/showcase/hero-overview.png)
-
-![Dispatch animation](docs/assets/showcase/pill-flight.png)
-
-![Team quotas](docs/assets/showcase/pill-team.png)
-
-![Member usage](docs/assets/showcase/pill-member.png)
-
-![Live dashboard](docs/assets/showcase/web-dashboard.png)
-
-![Interactive compendium](docs/assets/showcase/docs-compendium.png)
-
-</details>
+<table>
+  <tr>
+    <td colspan="2" align="center" valign="top">
+      <strong>Overview</strong><br>
+      <img src="docs/assets/showcase/hero-overview.png" alt="Overview" width="100%">
+    </td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center" valign="top">
+      <strong>Dispatch animation</strong><br>
+      <img src="docs/assets/showcase/pill-flight.png" alt="Dispatch animation" width="100%">
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <strong>Team quotas</strong><br>
+      <img src="docs/assets/showcase/pill-team.png" alt="Team quotas" width="100%">
+    </td>
+    <td width="50%" align="center" valign="top">
+      <strong>Member usage</strong><br>
+      <img src="docs/assets/showcase/pill-member.png" alt="Member usage" width="100%">
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <strong>Live dashboard</strong><br>
+      <img src="docs/assets/showcase/web-dashboard.png" alt="Live dashboard" width="100%">
+    </td>
+    <td width="50%" align="center" valign="top">
+      <strong>Interactive compendium</strong><br>
+      <img src="docs/assets/showcase/docs-compendium.png" alt="Interactive compendium" width="100%">
+    </td>
+  </tr>
+</table>
 
 ## Advanced Usage
 
-<details><summary>Full team workflow from routing to delivery</summary>
+### Full Team Workflow
 
 Use an active Codex session with the independent AGY worker enabled. Set `SESSION_ID` to the current session ID. This example adds a regression test for Chinese README links.
 
@@ -147,9 +166,7 @@ python3 -B manage.py gate check-delivery --task-kind code --task-dir "tasks/$tas
 python3 -B tools/render_compendium_html.py --out docs/index.html
 ```
 
-</details>
-
-<details><summary>Repository layout</summary>
+## Repository Layout
 
 ```text
 manage.py
@@ -172,10 +189,8 @@ tools/
   workflow_entry.py
   audit_public_repo.py
   render_compendium_html.py
-tests/                         789 tests
+tests/                         790 tests
 ```
-
-</details>
 
 ## Documentation & Templates
 
