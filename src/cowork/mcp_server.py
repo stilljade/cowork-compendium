@@ -527,8 +527,9 @@ def check_delivery(task_dir: str, author: str, reviewer: str, author_log: str, r
                    require_matching_fingerprint: bool = False, google_flow_evidence: str | None = None,
                    chatgpt_web_evidence: str | None = None, main_cli: str | None = None,
                    main_session_id: str | None = None, task_id: str | None = None,
-                   attempt_id: str | None = None) -> dict:
-    return _control(_gate.check_delivery, task_id=task_id, attempt_id=attempt_id, main_cli=main_cli, main_session_id=main_session_id,
+                   attempt_id: str | None = None, delivery_files=None) -> dict:
+    return _control(_gate.check_delivery, delivery_files=delivery_files,
+                    task_id=task_id, attempt_id=attempt_id, main_cli=main_cli, main_session_id=main_session_id,
                     task_dir=task_dir, author=author, reviewer=reviewer,
                     author_log=author_log, review_file=review_file, task_kind=task_kind, web_receipt=web_receipt,
                     pm=pm, fallback_reason=fallback_reason, fallback_evidence=fallback_evidence, platform=platform,

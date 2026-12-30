@@ -33,7 +33,7 @@ from .taxonomy import (
     validate_model_capability,
     validate_prompt_budget,
 )
-from . import budget, monitor, quota, sessions, terminal as terminal_io
+from . import annotation_guard, budget, monitor, quota, sessions, terminal as terminal_io
 terminal = terminal_io
 from .adapters import (
     base as adapter_base,
@@ -63,6 +63,15 @@ _PI_UNSUPPORTED_NATIVE_TOOL_ERRORS = pi_adapter.PI_UNSUPPORTED_NATIVE_TOOL_ERROR
 _PI_RECOVERABLE_ERRORS = pi_adapter.PI_RECOVERABLE_ERRORS
 _PI_CONTINUE_PROMPT = pi_adapter.PI_CONTINUE_PROMPT
 _PI_NATIVE_TOOL_CONTINUE_PROMPT = pi_adapter.PI_NATIVE_TOOL_CONTINUE_PROMPT
+_ANNOTATION_CONSTRAINT_MARKER = "【交付禁令】禁止新增解释性注解"
+_ANNOTATION_CONSTRAINT = (
+    "\n\n" + _ANNOTATION_CONSTRAINT_MARKER +
+    "。保留类型、装饰器和必要指令。成稿不夹带旁注或修改说明，证据另存。"
+    "可判定规则用代码硬拦，检查失败不得放行。"
+    "be empirical 用一手证据检验假设。"
+    "prove empirically 在授权内实跑用户路径，给出预期、实见和证据。"
+    "编译不能代替验收。修复要有反例，未验证须明示。复核发现违规即打回。"
+)
 
 
 def _validate_context_files(context_files: Sequence[str] | None) -> list[str]:
@@ -160,62 +169,137 @@ def apply_standard_prompt(
         logger.info("standard_prompt member=%s task_kind=%s skipped=true", member, task_kind)
         return prompt
     data = load_team() if team is None else team
+    cfg = ((data.get("dispatch_prompts") or {}).get("complex_task_prefix") or {})
+    exempt = set()
+    if isinstance(cfg, dict):
+        exempt = {str(x).strip() for x in (cfg.get("exempt_prompts") or ()) if isinstance(x, str)}
+    if prompt.strip() in exempt:
+        return prompt
     try:
         canonical = resolve_member_id(member, data)
     except ValueError:
         canonical = None
+    extra_prefix = None
     extra_prefixes = (data.get("dispatch_prompts") or {}).get("member_prefixes")
-    if isinstance(extra_prefixes, dict) and canonical:
-        extra_prefix = extra_prefixes.get(canonical)
-        if isinstance(extra_prefix, str):
-            extra_prefix = extra_prefix.strip()
-            if (
-                extra_prefix
-                and not extra_prefix.lstrip().startswith("-")
-                and not prompt.lstrip().startswith(extra_prefix)
-            ):
-                prompt = extra_prefix + "\n\n" + prompt
-    cfg = ((data.get("dispatch_prompts") or {}).get("complex_task_prefix") or {})
-    if not isinstance(cfg, dict) or cfg.get("enabled") is not True:
+    if isinstance(extra_prefixes, dict):
+        candidate = extra_prefixes.get(member)
+        if not isinstance(candidate, str) and canonical:
+            candidate = extra_prefixes.get(canonical)
+        if isinstance(candidate, str):
+            candidate = candidate.strip()
+            if candidate and not candidate.lstrip().startswith("-"):
+                extra_prefix = candidate
+    norm_kind = task_kind.strip().lower() if isinstance(task_kind, str) else ""
+    desired_prefix = None
+    mode = None
+    rw_prefix = None
+    ro_prefix = None
+    if isinstance(cfg, dict) and cfg.get("enabled") is True and canonical is not None:
+        allowed_members = cfg.get("members") or ()
+        if isinstance(allowed_members, list) and canonical in allowed_members:
+            allowed_kinds_raw = cfg.get("task_kinds") or ()
+            if isinstance(allowed_kinds_raw, list):
+                allowed_kinds = {str(k).strip().lower() for k in allowed_kinds_raw}
+                if norm_kind in allowed_kinds:
+                    rw_prefix = cfg.get("read_write_prefix")
+                    ro_prefix = cfg.get("read_only_prefix")
+                    if (not isinstance(rw_prefix, str) or not rw_prefix.strip() or rw_prefix.lstrip().startswith("-")
+                            or not isinstance(ro_prefix, str) or not ro_prefix.strip() or ro_prefix.lstrip().startswith("-")):
+                        raise ValueError("dispatch_prompts.complex_task_prefix 配置非法：前缀缺失或以 '-' 开头")
+                    effective_ro = (
+                        read_only
+                        if read_only is not None
+                        else (member in READ_ONLY_MEMBERS or norm_kind in READ_ONLY_KINDS)
+                    )
+                    desired_prefix = ro_prefix if effective_ro else rw_prefix
+                    mode = "read_only" if effective_ro else "read_write"
+    if desired_prefix is None:
+        if extra_prefix and not prompt.lstrip().startswith(extra_prefix):
+            return extra_prefix + "\n\n" + prompt
         return prompt
-    if canonical is None:
-        return prompt
-    allowed_members = cfg.get("members") or ()
-    if not isinstance(allowed_members, list) or canonical not in allowed_members:
+    body = prompt
+    saw_standard = False
+    prefixes = tuple(p for p in (extra_prefix, rw_prefix, ro_prefix) if isinstance(p, str) and p)
+    changed = True
+    while changed:
+        changed = False
+        for prefix in prefixes:
+            if body.startswith(prefix):
+                body = body[len(prefix):]
+                if body.startswith("\n\n"):
+                    body = body[2:]
+                if prefix in (rw_prefix, ro_prefix):
+                    saw_standard = True
+                changed = True
+                break
+    marker = cfg.get("dedup_marker")
+    if isinstance(marker, str) and marker and marker in body and not saw_standard:
+        logger.warning("standard_prompt member=%s task_kind=%s mode=%s action=marker_present_skipped", member, norm_kind, mode)
+        if extra_prefix and not body.lstrip().startswith(extra_prefix):
+            return extra_prefix + "\n\n" + body
+        return body
+    logger.info("standard_prompt member=%s task_kind=%s mode=%s action=injected", member, norm_kind, mode)
+    if extra_prefix and not body.lstrip().startswith(extra_prefix):
+        return desired_prefix + extra_prefix + ("\n\n" + body if body else "")
+    return desired_prefix + body
+
+
+def _append_annotation_constraint(prompt, *, task_kind=None, team=None):
+    if not isinstance(prompt, str) or not prompt.strip():
         return prompt
     norm_kind = task_kind.strip().lower() if isinstance(task_kind, str) else ""
-    allowed_kinds_raw = cfg.get("task_kinds") or ()
-    if not isinstance(allowed_kinds_raw, list):
+    if norm_kind == "deterministic":
         return prompt
-    allowed_kinds = {str(k).strip().lower() for k in allowed_kinds_raw}
-    if norm_kind not in allowed_kinds:
+    data = load_team() if team is None else team
+    cfg = ((data.get("dispatch_prompts") or {}).get("complex_task_prefix") or {})
+    exempt_raw = cfg.get("exempt_prompts") if isinstance(cfg, dict) else None
+    exempt = set()
+    if isinstance(exempt_raw, (list, tuple)):
+        exempt = {str(item).strip() for item in exempt_raw if isinstance(item, str)}
+    if prompt.strip() in exempt or prompt.rstrip().endswith(_ANNOTATION_CONSTRAINT):
         return prompt
-    stripped = prompt.strip()
-    exempt = {str(x).strip() for x in (cfg.get("exempt_prompts") or ()) if isinstance(x, str)}
-    if stripped in exempt:
-        return prompt
-    rw_prefix = cfg.get("read_write_prefix")
-    ro_prefix = cfg.get("read_only_prefix")
-    if (not isinstance(rw_prefix, str) or not rw_prefix.strip() or rw_prefix.lstrip().startswith("-")
-            or not isinstance(ro_prefix, str) or not ro_prefix.strip() or ro_prefix.lstrip().startswith("-")):
-        raise ValueError("dispatch_prompts.complex_task_prefix 配置非法：前缀缺失或以 '-' 开头")
-    effective_ro = (
-        read_only
-        if read_only is not None
-        else (member in READ_ONLY_MEMBERS or norm_kind in READ_ONLY_KINDS)
+    return prompt + _ANNOTATION_CONSTRAINT
+
+
+def _annotation_output_error(text, *, member=None, task_kind=None, team=None):
+    norm_kind = task_kind.strip().lower() if isinstance(task_kind, str) else ""
+    if norm_kind not in ("writing", "novel_writing") or not isinstance(text, str):
+        return None
+    try:
+        data = load_team() if team is None else team
+        cfg = ((data.get("dispatch_prompts") or {}).get("complex_task_prefix") or {})
+        exempt_raw = cfg.get("exempt_prompts") if isinstance(cfg, dict) else None
+        exempt = set()
+        if isinstance(exempt_raw, (list, tuple)):
+            exempt = {str(item).strip() for item in exempt_raw if isinstance(item, str)}
+        if text.strip() in exempt:
+            return None
+        issue = next(annotation_guard._prose(text), None)
+    except Exception:
+        return f"[ERROR] {member or '模型'} 交付文本注解检查执行失败，已阻断输出"
+    if issue is None:
+        return None
+    return f"[ERROR] {member or '模型'} 交付文本第{issue[0]}行命中禁止新增{issue[1]}，已阻断输出"
+
+
+def _finalize_dispatch_prompt(
+    member,
+    prompt,
+    *,
+    task_kind=None,
+    read_only=None,
+    skip_standard_prompt=False,
+    team=None,
+):
+    effective = apply_standard_prompt(
+        member,
+        prompt,
+        task_kind=task_kind,
+        read_only=read_only,
+        skip_standard_prompt=skip_standard_prompt,
+        team=team,
     )
-    desired_prefix = ro_prefix if effective_ro else rw_prefix
-    mode = "read_only" if effective_ro else "read_write"
-    for known in (rw_prefix, ro_prefix):
-        if prompt.startswith(known):
-            logger.info("standard_prompt member=%s task_kind=%s mode=%s action=normalized", member, norm_kind, mode)
-            return desired_prefix + prompt[len(known):]
-    marker = cfg.get("dedup_marker")
-    if isinstance(marker, str) and marker and marker in prompt:
-        logger.warning("standard_prompt member=%s task_kind=%s mode=%s action=marker_present_skipped", member, norm_kind, mode)
-        return prompt
-    logger.info("standard_prompt member=%s task_kind=%s mode=%s action=injected", member, norm_kind, mode)
-    return desired_prefix + prompt
+    return _append_annotation_constraint(effective, task_kind=task_kind, team=team)
 
 
 def _cli_specs(team: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
@@ -612,7 +696,10 @@ def _attempt_role(
     *,
     task_kind: str | None = None,
     source: str | None = None,
+    reviewer: str | None = None,
 ) -> str:
+    if task_kind == "research" and reviewer and source not in ("dispatch_deepseek", "codex_review"):
+        return "author"
     if (
         member in READ_ONLY_MEMBERS
         or task_kind in ("doc_review", "second_opinion")
@@ -903,7 +990,10 @@ def enforce_dispatch_gates(
         active = sessions.get_active_main()
         entry = active[0] if active else ""
     active_pm = resolve_active_pm(data, main_cli=entry)
-    if canonical == active_pm == "gemini_pi":
+    if canonical == active_pm and (
+        active_pm == "gemini_pi"
+        or data.get("policies", {}).get("pm_direct_author_by_main_cli", {}).get(entry) == active_pm
+    ):
         raise ValueError("PM self-CLI dispatch is blocked; execute in current session")
     if canonical == active_pm and (not nonempty(fallback_reason) or not evidence(fallback_evidence)):
         raise ValueError("PM author requires a nonempty fallback reason and evidence file")
@@ -1287,7 +1377,7 @@ def _dispatch_bound_cli(
     except ValueError:
         normalized_task = task_id
     discovered: dict[str, str | None] = {"session_id": None}
-    role = _attempt_role(member, task_kind=task_kind, source="dispatch_cli_bound")
+    role = _attempt_role(member, task_kind=task_kind, reviewer=reviewer, source="dispatch_cli_bound")
     _monitor_call(
         monitor.record_run_start,
         monitor_attempt,
@@ -1726,12 +1816,19 @@ def _dispatch_bound_cli_impl(
                                 reviewer=reviewer,
                             )
                             return err_msg, parsed.get("usage")
+                        out = str(parsed.get("text") or "").strip() or "(执行完成，无标准输出)"
+                        guard_error = _annotation_output_error(
+                            out, member=member, task_kind=task_kind, team=team,
+                        )
                         session_id = parsed_sid or current_resume or fresh_id
+                        if guard_error:
+                            if sessions.is_valid_session_id(session_id):
+                                persist(session_id, status="error", parsed=parsed, error=guard_error)
+                            return guard_error, parsed.get("usage")
                         if sessions.is_valid_session_id(session_id):
                             persist(session_id, parsed=parsed)
                         elif normalized_task_id is not None:
                             return f"[ERROR] {member} 未返回会话 ID，无法登记任务会话", parsed.get("usage")
-                        out = str(parsed.get("text") or "").strip() or "(执行完成，无标准输出)"
                         if adapter.appends_session_suffix and sessions.is_valid_session_id(session_id):
                             out = f"{out}\n\n[session_id: {session_id}]"
                         return (
@@ -2133,7 +2230,7 @@ def _dispatch_deepseek_headless(
                 "deepseek", team, prompt=instruction, meta=meta,
                 task_kind=task_kind, task_profile=task_profile, source=source,
                 task_id=task_id, attempt_id=budget_attempt_id,
-                role=_attempt_role(member, task_kind=task_kind, source=source),
+                role=_attempt_role(member, task_kind=task_kind, reviewer=reviewer, source=source),
             )
             started = time.perf_counter()
             discovered: dict[str, str | None] = {"session_id": resume_id}
@@ -2144,7 +2241,7 @@ def _dispatch_deepseek_headless(
                 member=member,
                 worker="deepseek",
                 protocol="deepseek",
-                role=_attempt_role(member, task_kind=task_kind, source=source),
+                role=_attempt_role(member, task_kind=task_kind, reviewer=reviewer, source=source),
                 model=meta.get("model"),
                 effort=meta.get("effective_effort"),
                 mode=mode,
@@ -2160,6 +2257,7 @@ def _dispatch_deepseek_headless(
             stdout = ""
             final_text = ""
             unknown_session = False
+            annotation_blocked = False
             try:
                 result = _run_command(
                     command,
@@ -2176,8 +2274,17 @@ def _dispatch_deepseek_headless(
                     final_text = f"[STOPPED] {member} 已停止后台，交由 Terminal 接管"
                 else:
                     _, final_text = _extract_deepseek_final_text(stdout, result.returncode)
-                    outcome = _outcome_from_text(final_text) if result.returncode == 0 else "error"
-                    error = None if outcome == "ok" else final_text
+                    guard_error = _annotation_output_error(
+                        final_text, member=member, task_kind=task_kind, team=team,
+                    )
+                    if guard_error:
+                        annotation_blocked = True
+                        outcome, error, final_text = "error", guard_error, guard_error
+                    elif result.returncode == 0:
+                        outcome = _outcome_from_text(final_text)
+                        error = None if outcome == "ok" else final_text
+                    else:
+                        outcome, error = "error", final_text
                 if resume_id and error and (stderr := (result.stderr or "").strip()):
                     error = f"{error} {stderr[:300]}"
                     unknown_session = sessions.is_resume_failure(result.returncode, None, stderr)
@@ -2252,7 +2359,7 @@ def _dispatch_deepseek_headless(
             spilled = _spill_long_output(
                 final_text, label=member, max_chars=effective_max_chars, log_dir=log_dir,
             )
-            if outcome == "error":
+            if outcome == "error" and not annotation_blocked:
                 spilled = _maybe_auto_cooldown(
                     "deepseek", spilled, team=team, raw_texts=(error, final_text, stdout),
                     task_kind=task_kind,
@@ -2292,7 +2399,7 @@ def _prepare_deepseek_execution(
         return None, None, "[ERROR] 未找到 ds 或 deepseek 可执行文件"
     instruction = _deepseek_instruction(raw_prompt)
     try:
-        instruction = apply_standard_prompt(
+        instruction = _finalize_dispatch_prompt(
             "deepseek",
             instruction,
             task_kind=task_kind,
@@ -2389,6 +2496,10 @@ def _dispatch_deepseek_channel(
     if err is not None:
         return err
     assert executable is not None and instruction is not None
+    try:
+        validate_prompt_budget(meta["model"], instruction)
+    except ValueError as exc:
+        return f"[ERROR] {exc}"
 
     command = _deepseek_headless_command(executable, meta)
     logger.info(
@@ -2544,7 +2655,7 @@ def dispatch_cli(
     if not executable:
         return f"[ERROR] 未找到可执行文件: {spec['default_path']}"
     try:
-        effective_prompt = apply_standard_prompt(
+        effective_prompt = _finalize_dispatch_prompt(
             member,
             prompt,
             task_kind=task_kind,
@@ -2555,8 +2666,16 @@ def dispatch_cli(
         return f"[ERROR] {exc}"
     if effective_prompt.lstrip().startswith("-"):
         return "[ERROR] 注入后的 prompt 不能以 '-' 开头"
-    command[0] = executable
-    command[-1] = effective_prompt
+    if effective_prompt != prompt:
+        model_id = meta.get("model_id") or meta.get("model")
+        if isinstance(model_id, str) and model_id:
+            try:
+                validate_prompt_budget(model_id, effective_prompt)
+            except ValueError as exc:
+                return f"[ERROR] {exc}"
+    _adapter_for_cli_spec(spec).update_command_prompt(
+        command, executable=executable, prompt=effective_prompt,
+    )
     prompt = effective_prompt
     env = subprocess_env()
     if transport_debug and member == "codex_ro":
@@ -2574,7 +2693,7 @@ def dispatch_cli(
                 member, team, prompt=effective_prompt, meta=meta,
                 task_kind=task_kind, task_profile=task_profile, source="dispatch_cli_bound",
                 task_id=task_id, attempt_id=_budget_attempt_id,
-                role=_attempt_role(member, task_kind=task_kind, source="dispatch_cli_bound"),
+                role=_attempt_role(member, task_kind=task_kind, reviewer=reviewer, source="dispatch_cli_bound"),
             )
         except (ValueError, OSError) as exc:
             return f"[ERROR] {exc}"
@@ -2625,7 +2744,7 @@ def dispatch_cli(
             member, team, prompt=effective_prompt, meta=meta,
             task_kind=task_kind, task_profile=task_profile, source="dispatch_cli",
             task_id=task_id, attempt_id=_budget_attempt_id,
-            role=_attempt_role(member, task_kind=task_kind, source="dispatch_cli"),
+            role=_attempt_role(member, task_kind=task_kind, reviewer=reviewer, source="dispatch_cli"),
         )
     except (ValueError, OSError) as exc:
         return f"[ERROR] {exc}"
@@ -2639,7 +2758,7 @@ def dispatch_cli(
         member=member,
         protocol=one_shot_protocol,
         worker=spec.get("member_id") or member,
-        role=_attempt_role(member, task_kind=task_kind, source="dispatch_cli"),
+        role=_attempt_role(member, task_kind=task_kind, reviewer=reviewer, source="dispatch_cli"),
         model=meta.get("model"),
         effort=meta.get("effective_effort"),
         mode=sessions.worker_mode(member, spec),
@@ -2698,6 +2817,17 @@ def dispatch_cli(
 
     if res.returncode == 0:
         out = res.stdout.strip() or "(执行完成，无标准输出)"
+        guard_error = _annotation_output_error(
+            out, member=member, task_kind=task_kind, team=team,
+        )
+        if guard_error:
+            _budget_finish(
+                attempt_id, outcome="error", output=guard_error,
+                duration_ms=(time.perf_counter() - started) * 1000,
+                error=guard_error,
+            )
+            finish_monitor("error", error=guard_error)
+            return guard_error
         _budget_finish(
             attempt_id, outcome="ok", output=out,
             duration_ms=(time.perf_counter() - started) * 1000,
@@ -2888,6 +3018,10 @@ def dispatch_deepseek(
         team=data,
         permission_mode="read-only",
     )
+    try:
+        validate_prompt_budget(meta["model"], instruction)
+    except ValueError as exc:
+        return f"[ERROR] {exc}"
     logger.info("dispatch_deepseek model=%s effort=%s cwd=%s", meta["model"], meta["effort"], cwd)
     return _dispatch_deepseek_headless(
         "deepseek", command, instruction, cwd=cwd, timeout_sec=timeout_sec,

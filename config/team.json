@@ -1,5 +1,31 @@
 {
   "schema_version": 2,
+  "task_profile_labels": {
+    "local": "固定工作（本地脚本）",
+    "copy": "简单文案",
+    "extract": "提取",
+    "classify": "分类",
+    "organize": "资料整理",
+    "document": "文档编写",
+    "script": "脚本",
+    "simple_fix": "简单修复",
+    "research": "调研",
+    "development": "常规开发",
+    "screenshot": "截图识别",
+    "reconstruction": "界面还原",
+    "design": "设计",
+    "visual_acceptance": "复杂视觉验收",
+    "requirements": "需求分析",
+    "technical_plan": "技术方案",
+    "code_review": "代码审查",
+    "debug": "复杂调试",
+    "cross_module": "跨模块开发",
+    "architecture": "架构",
+    "core_review": "核心与权限审核",
+    "decision": "重大决策",
+    "breakthrough": "攻关",
+    "doc_review": "文档审核"
+  },
   "pm_by_main_cli": {
     "claude": "claude",
     "codex": "codex",
@@ -16,8 +42,14 @@
   },
   "policies": {
     "require_visible_terminal": false,
+    "pm_only_members": [
+      "antigravity"
+    ],
     "headless_allowed_members": [],
-    "pm_direct_author_by_main_cli": {},
+    "pm_direct_author_by_main_cli": {
+      "chatgpt": "codex",
+      "codex": "codex"
+    },
     "pm_cannot_author": true,
     "require_cross_family_review": true,
     "block_pm_self_cli_dispatch": true,

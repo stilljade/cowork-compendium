@@ -164,19 +164,51 @@ class DeliveryVerificationTests(unittest.TestCase):
         for name in ('brief.md', 'thread.md', 'author.log', 'review.md'):
             (self.task_dir / name).write_text(name, encoding='utf-8')
         self.receipt = self.task_dir / 'verify.json'
+        self.trace = self.task_dir / 'trace.txt'
+        self.trace.write_text('actual response = 42\n', encoding='utf-8')
+        (self.task_dir / 'result.py').write_text('value = 1', encoding='utf-8')
         self.delivery = dict(task_dir=self.task_dir, task_kind='code', author='codex', reviewer='deepseek',
+                             delivery_files=self.task_dir / 'result.py',
                              author_log=self.task_dir / 'author.log', review_file=self.task_dir / 'review.md')
 
-    def test_verification_is_optional(self):
+    def test_verification_is_optional_for_non_code(self):
         self.receipt.write_text('{"ok": false}', encoding='utf-8')
-        self.assertTrue(gate.check_delivery(**self.delivery)['ok'])
+        for kind in ('research', 'writing'):
+            with self.subTest(kind=kind):
+                self.assertTrue(gate.check_delivery(**{**self.delivery, 'task_kind': kind})['ok'])
 
-    def test_each_passing_verification_shape(self):
-        for data in ({'ok': True}, {'tests': {'returncode': 0}}, {'returncode': 0},
-                     {'ok': False, 'tests': {'returncode': 0}}):
+    def test_code_and_script_require_verification_evidence(self):
+        for kind in ('code', 'script'):
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, 'verification evidence'):
+                gate.check_delivery(**{**self.delivery, 'task_kind': kind})
+
+    def test_untrusted_verification_shapes_are_rejected(self):
+        for data in (
+            {'ok': True, 'tests': {'ran': 1, 'returncode': 0, 'skipped': 0}},
+            {'tests': {'ran': 2, 'returncode': 0}},
+            {'tests': {'ok': True, 'ran': 1, 'returncode': 0}},
+            {'ok': True, 'behavior': {'action': 'read result', 'expected': '42', 'actual': '42',
+                                      'evidence_file': self.trace.name}},
+        ):
             with self.subTest(data=data):
                 self.receipt.write_text(json.dumps(data), encoding='utf-8')
-                self.assertTrue(gate.check_delivery(**self.delivery, verify_evidence=self.receipt)['ok'])
+                with self.assertRaisesRegex(gate.GateInputError, 'trusted check'):
+                    gate.check_delivery(**self.delivery, verify_evidence=self.receipt)
+
+    def test_rejects_ok_true_with_failed_tests(self):
+        self.receipt.write_text(json.dumps({'ok': True, 'tests': {'returncode': 1}}), encoding='utf-8')
+        with self.assertRaisesRegex(gate.GateInputError, 'trusted check'):
+            gate.check_delivery(**self.delivery, verify_evidence=self.receipt)
+
+    def test_rejects_ok_false_with_passing_tests(self):
+        self.receipt.write_text(json.dumps({'ok': False, 'tests': {'ran': 1, 'returncode': 0}}), encoding='utf-8')
+        with self.assertRaisesRegex(gate.GateInputError, 'trusted check'):
+            gate.check_delivery(**self.delivery, verify_evidence=self.receipt)
+
+    def test_rejects_top_zero_rc_with_failed_tests(self):
+        self.receipt.write_text(json.dumps({'returncode': 0, 'tests': {'ran': 1, 'returncode': 2}}), encoding='utf-8')
+        with self.assertRaisesRegex(gate.GateInputError, 'trusted check'):
+            gate.check_delivery(**self.delivery, verify_evidence=self.receipt)
 
     def test_rejects_invalid_verification_files(self):
         for path in ('', self.receipt, self.task_dir):
@@ -191,28 +223,136 @@ class DeliveryVerificationTests(unittest.TestCase):
         for data in ({}, {'ok': False}, {'ok': 1}, {'tests': {'returncode': 1}},
                      {'tests': {'returncode': False}}, {'tests': {'returncode': 0.0}},
                      {'tests': [0]}, {'returncode': '0'}, {'returncode': 1},
-                     {'returncode': False}, {'returncode': 0.0}):
+                     {'returncode': False}, {'returncode': 0.0}, {'ok': True},
+                     {'tests': {'ran': 0, 'returncode': 0}},
+                     {'tests': {'ran': 1, 'returncode': 0, 'skipped': 1}},
+                     {'tests': {'ran': 1, 'returncode': 0, 'skipped': '0'}},
+                     {'tests': {'ran': True, 'returncode': 0}},
+                     {'tests': {'ran': 1}}, {'ok': True, 'tests': [0]},
+                     {'ok': True, 'tests': {'ok': 1, 'ran': 1, 'returncode': 0}},
+                     {'ok': True, 'tests': {'ok': False, 'ran': 1, 'returncode': 0}},
+                     {'ok': True, 'behavior': {'action': 'x', 'expected': '42', 'actual': '43',
+                                               'evidence_file': self.trace.name}},
+                     {'ok': True, 'behavior': {'action': 'x', 'expected': '42', 'actual': '42',
+                                               'evidence_file': 'missing.txt'}},
+                     {'ok': True, 'behavior': {'action': '', 'expected': '42', 'actual': '42',
+                                               'evidence_file': self.trace.name}},
+                     {'returncode': 0, 'behavior': {'action': 'x', 'expected': '42', 'actual': '42',
+                                                    'evidence_file': self.trace.name}}):
             with self.subTest(data=data):
                 self.receipt.write_text(json.dumps(data), encoding='utf-8')
                 with self.assertRaisesRegex(ValueError, 'verification evidence'):
                     gate.check_delivery(**self.delivery, verify_evidence=self.receipt)
 
+    def test_behavior_evidence_requires_independent_trace(self):
+        base = {'action': 'read result', 'expected': '42', 'actual': '42', 'evidence_file': self.trace.name}
+        for change in (
+            {'action': ''}, {'expected': ''}, {'actual': ''}, {'evidence_file': ''},
+            {'evidence_file': self.receipt.name},
+            {'evidence_file': str(self.task_dir / 'brief.md')},
+            {'evidence_file': str(self.task_dir / 'author.log')},
+            {'evidence_file': str(self.task_dir / 'review.md')},
+            {'evidence_file': str(self.task_dir / 'result.py')},
+            {'evidence_file': 'missing.txt'},
+        ):
+            self.receipt.write_text(json.dumps({'ok': True, 'behavior': {**base, **change}}), encoding='utf-8')
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'verification evidence'):
+                gate.check_delivery(**self.delivery, verify_evidence=self.receipt)
+        for change in ({'actual': '43'}, {'actual': '55', 'expected': '55'}):
+            self.receipt.write_text(json.dumps({'ok': True, 'behavior': {**base, **change}}), encoding='utf-8')
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, 'verification evidence'):
+                gate.check_delivery(**self.delivery, verify_evidence=self.receipt)
+        self.trace.unlink()
+        self.trace.symlink_to(self.task_dir / 'author.log')
+        self.receipt.write_text(json.dumps({'ok': True, 'behavior': base}), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'verification evidence'):
+            gate.check_delivery(**self.delivery, verify_evidence=self.receipt)
+
+    def test_exact_observation_is_not_execution(self):
+        cases = (
+            ('42\n', '42', '42'),
+            ('prefix\n  42  \nsuffix\n', '42', '42'),
+            ('actual response = 42\n', '42', '42'),
+            ('actual response = 42\n', '42', ' 42 '),
+            ('actual: 42\n', '42', '42'),
+            ('实见：42\n', '42', '42'),
+            ('ok\n', 'ok', 'ok'),
+            ('actual response = 42\n', '4', '4'),
+            ('resp=42\n', '4', '4'),
+            ('not ok\n', 'ok', 'ok'),
+            ('expected: 42\n', '42', '42'),
+        )
+        for trace_text, expected, actual in cases:
+            self.trace.write_text(trace_text, encoding='utf-8')
+            payload = {'ok': True, 'behavior': {'action': 'read result', 'expected': expected,
+                                                'actual': actual, 'evidence_file': self.trace.name}}
+            self.receipt.write_text(json.dumps(payload), encoding='utf-8')
+            with self.subTest(trace=trace_text, actual=actual):
+                with self.assertRaisesRegex(gate.GateInputError, 'trusted check'):
+                    gate.check_delivery(**self.delivery, verify_evidence=self.receipt)
+
+    def test_tests_and_behavior_cannot_attest_each_other(self):
+        valid = {'ran': 2, 'returncode': 0, 'skipped': 0}
+        behavior = {'action': 'read result', 'expected': '42', 'actual': '42', 'evidence_file': self.trace.name}
+        self.receipt.write_text(json.dumps({'ok': True, 'tests': valid, 'behavior': behavior}), encoding='utf-8')
+        with self.assertRaisesRegex(gate.GateInputError, 'trusted check'):
+            gate.check_delivery(**self.delivery, verify_evidence=self.receipt)
+        for change in (
+            {'actual': '43'},
+            {'ok': False},
+            {'returncode': 1},
+        ):
+            payload = {'ok': True, 'tests': valid, 'behavior': {**behavior, **change}}
+            self.receipt.write_text(json.dumps(payload), encoding='utf-8')
+            with self.subTest(change=change, exc=ValueError):
+                with self.assertRaisesRegex(ValueError, 'verification evidence'):
+                    gate.check_delivery(**self.delivery, verify_evidence=self.receipt)
+        for change in (
+            {'behavior': None},
+            {'behavior': {}},
+            {'behavior': {**behavior, 'actual': ''}},
+            {'behavior': {**behavior, 'evidence_file': 'missing.txt'}},
+        ):
+            payload = {'ok': True, 'tests': valid, **change}
+            self.receipt.write_text(json.dumps(payload), encoding='utf-8')
+            with self.subTest(change=change, exc=gate.GateInputError):
+                with self.assertRaises(gate.GateInputError):
+                    gate.check_delivery(**self.delivery, verify_evidence=self.receipt)
+
+    def test_behavior_trace_rejects_linked_ancestors_and_link_errors(self):
+        real_dir = self.task_dir / 'real'
+        real_dir.mkdir()
+        trace = real_dir / 'trace.txt'
+        trace.write_text('actual response = 42\n', encoding='utf-8')
+        linked_dir = self.task_dir / 'linked'
+        linked_dir.symlink_to(real_dir)
+        payload = {'ok': True, 'behavior': {'action': 'read result', 'expected': '42', 'actual': '42',
+                                            'evidence_file': str(linked_dir / 'trace.txt')}}
+        self.receipt.write_text(json.dumps(payload), encoding='utf-8')
+        with self.assertRaises(gate.GateInputError):
+            gate.check_delivery(**self.delivery, verify_evidence=self.receipt)
+        payload['behavior']['evidence_file'] = str(trace)
+        self.receipt.write_text(json.dumps(payload), encoding='utf-8')
+        with patch('cowork.annotation_guard._linked', side_effect=OSError('boom')):
+            with self.assertRaises(gate.GateInputError):
+                gate.check_delivery(**self.delivery, verify_evidence=self.receipt)
+
     def test_rejects_symlink_to_passing_verification(self):
-        self.receipt.write_text('{"ok": true}', encoding='utf-8')
+        self.receipt.write_text('{"ok": true, "tests": {"ran": 1, "returncode": 0}}', encoding='utf-8')
         link = self.task_dir / 'link.json'
         link.symlink_to(self.receipt)
         with self.assertRaisesRegex(ValueError, 'verification evidence'):
             gate.check_delivery(**self.delivery, verify_evidence=link)
 
-    def test_delivery_cli_accepts_passing_json_and_hints_on_failure(self):
+    def test_delivery_cli_rejects_self_report_and_hints_on_failure(self):
         args = ['gate', 'check-delivery', '--verify-evidence', str(self.receipt)]
         for key, value in self.delivery.items():
-            args.extend(['--' + key.replace('_', '-'), str(value)])
-        self.receipt.write_text('{"tests": {"returncode": 0}}', encoding='utf-8')
+            args.extend(['--delivery-file' if key == 'delivery_files' else '--' + key.replace('_', '-'), str(value)])
+        self.receipt.write_text('{"tests": {"ran": 1, "returncode": 0}}', encoding='utf-8')
         with redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(cli.main(args), 0)
-        self.assertTrue(json.loads(output.getvalue())['ok'])
-        self.receipt.write_text('{"tests": {"returncode": 1}}', encoding='utf-8')
+            self.assertEqual(cli.main(args), 1)
+        self.assertIn('trusted check', json.loads(output.getvalue())['reason'])
+        self.receipt.write_text('{"tests": {"ran": 1, "returncode": 1}}', encoding='utf-8')
         with redirect_stdout(io.StringIO()) as output:
             self.assertEqual(cli.main(args), 1)
         result = json.loads(output.getvalue())
@@ -351,7 +491,7 @@ class DispatchGateIntegrationTests(unittest.TestCase):
                     terminal=False,
                 )
                 deepseek_out = dispatch.dispatch_deepseek(
-                    "review task", author="antigravity", task_kind="code", task_profile="development",
+                    "review task", author="agy_worker", task_kind="code", task_profile="development",
                     fallback_reason="claude_sync_mcp_60s_timeout", fallback_evidence=str(ev),
                     terminal=False,
                 )
@@ -473,7 +613,9 @@ class CliTests(unittest.TestCase):
 
     @patch.dict(cli.os.environ, COWORK_ACTIVE_PM='codex')
     def test_runtime_pm_override_in_check_role(self):
-        res = gate.check_role("antigravity", "deepseek", pm="codex")
+        with self.assertRaisesRegex(ValueError, "paused"):
+            gate.check_role("antigravity", "deepseek", pm="codex")
+        res = gate.check_role("agy_worker", "deepseek", pm="codex")
         self.assertTrue(res["ok"])
         self.assertEqual(res["pm"], "codex")
         with self.assertRaisesRegex(ValueError, "PM author"):
@@ -599,10 +741,13 @@ class HardeningTests(unittest.TestCase):
                 self.assertNotEqual(cli.workspace_fingerprint(root)['dirty_sha256'], first['dirty_sha256'])
                 untracked_src.write_text('v1')
                 evidence = root / 'verify.json'
-                evidence.write_text(json.dumps({'ok': True, 'workspace_fingerprint': first}))
+                evidence.write_text(json.dumps({'ok': True, 'tests': {'ran': 1, 'returncode': 0}, 'workspace_fingerprint': first}))
                 real = cli.workspace_fingerprint
                 with patch.object(cli, 'workspace_fingerprint', side_effect=lambda: real(root)):
-                    kwargs = dict(task_dir=root, task_kind='code', author='codex', reviewer='deepseek', author_log=root/'author', review_file=root/'review', verify_evidence=evidence, require_matching_fingerprint=True)
+                    kwargs = dict(task_dir=root, task_kind='code', author='codex', reviewer='deepseek', author_log=root/'author', review_file=root/'review', verify_evidence=evidence, require_matching_fingerprint=True, delivery_files=[untracked_src])
+                    with self.assertRaisesRegex(gate.GateInputError, 'trusted check'):
+                        gate.check_delivery(**kwargs)
+                    kwargs['task_kind'] = 'research'
                     self.assertTrue(gate.check_delivery(**kwargs)['ok'])
                     tracked.write_text('two')
                     with self.assertRaisesRegex(ValueError, 'verification evidence'):

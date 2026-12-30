@@ -117,7 +117,7 @@ def open_new_terminal(
     activate: bool = False,
 ) -> dict[str, Any]:
     """Open a macOS Terminal window for human takeover (`manage.py resume` / 胶囊「接管 ↗」)."""
-    del member, protocol, session_id  # retained in signature for caller compatibility
+    del member, protocol, session_id
     if shutil.which("osascript") is None or sys.platform != "darwin":
         raise ValueError("当前环境没有 macOS Terminal/osascript，无法打开可见交互终端")
     with _exclusive_lock(TERMINAL_DIR / "open_window.lock"):

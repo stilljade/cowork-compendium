@@ -261,6 +261,10 @@ def protocol_for(spec: dict[str, Any]) -> str | None:
 
 
 def worker_mode(member: str, spec: dict[str, Any]) -> str:
+    if member in ("deepseek", "deepseek_ro", "aws_quick"):
+        return "read-only"
+    if member == "deepseek_rw":
+        return "workspace-write"
     base_args = list(spec.get("base_args") or [])
     if "--sandbox" in base_args:
         idx = base_args.index("--sandbox")
@@ -318,6 +322,7 @@ def binding_scope(
         "worker_member": spec.get("member_id") or worker,
         "mode": mode,
         "project_root": project_root,
+        "initial_cwd": _canonical_cwd(cwd),
     }
 
 
@@ -517,6 +522,14 @@ def _usage_totals(existing: Any, usage: Any) -> dict[str, int | float]:
     return totals
 
 
+def _binding_initial_cwd(
+    existing: dict[str, Any], scope: dict[str, Any], session_id: str, session_changed: bool,
+) -> str | None:
+    if not session_changed and existing.get("session_id") == session_id:
+        return existing.get("initial_cwd") or existing.get("cwd")
+    return scope.get("initial_cwd")
+
+
 def update_success(
     key: str,
     scope: dict[str, Any],
@@ -549,6 +562,7 @@ def update_success(
             last_task_id = existing.get("last_task_id")
         record = {
             **scope,
+            "initial_cwd": _binding_initial_cwd(existing, scope, session_id, session_changed),
             "session_id": session_id,
             "status": "active",
             "created_at": existing.get("created_at") or _iso(now),
@@ -608,6 +622,7 @@ def remember_session(
             last_task_id = existing.get("last_task_id")
         record = {
             **scope,
+            "initial_cwd": _binding_initial_cwd(existing, scope, session_id, session_changed),
             "session_id": session_id,
             "status": "active",
             "created_at": existing.get("created_at") or _iso(now),
@@ -701,12 +716,14 @@ def _read_task_sessions(path: Path) -> dict[str, dict[str, Any]]:
         protocol = old.get("protocol")
         mode = "terminal-default" if protocol in ("codex", "deepseek") else worker_mode(worker, {})
         worker_member = protocol if protocol in ("codex", "claude", "deepseek") else worker
+        directory = _canonical_cwd(cwd) if cwd else None
         row = {
             "model": None, "effort": None, "last_error": None, "attempts": [],
             **old, "task_id": task_id, "worker": worker, "worker_member": worker_member,
             "mode": mode,
             "project_root": resolve_project_root(cwd) if cwd else None,
-            "cwd": _canonical_cwd(cwd) if cwd else None,
+            "cwd": directory,
+            "initial_cwd": old.get("initial_cwd") or directory,
         }
         migrated[_task_key(row)] = row
     return migrated
@@ -742,6 +759,14 @@ def get_task_session(
     return rows[0] if rows else None
 
 
+def _matches_agy_session(row: dict[str, Any], worker: str, worker_member: str, mode: str) -> bool:
+    return (
+        row.get("protocol") == "agy" and row.get("mode") == mode
+        and row.get("worker") == worker and row.get("worker_member") == worker_member
+        and row.get("member") in (None, worker)
+    )
+
+
 def select_task_session(
     task_id: str, *, worker: str, worker_member: str, protocol: str, mode: str, cwd: str,
     model: str | None, effort: str | None, keep_terminal_route: bool = False,
@@ -750,8 +775,11 @@ def select_task_session(
     rows = list_task_sessions(task_id=task_id, worker=worker)
     if not rows:
         return None
-    root, directory = resolve_project_root(cwd), _canonical_cwd(cwd)
-    matches = [row for row in rows if row.get("mode") == mode and row.get("project_root") == root]
+    root = resolve_project_root(cwd)
+    if protocol == "agy":
+        matches = [row for row in rows if _matches_agy_session(row, worker, worker_member, mode)]
+    else:
+        matches = [row for row in rows if row.get("mode") == mode and row.get("project_root") == root]
     hint = "；如需另起，请传 fresh_session=True"
     if len(matches) > 1:
         ids = ", ".join(str(row.get("session_id")) for row in matches)
@@ -760,7 +788,9 @@ def select_task_session(
         scopes = ", ".join(f"{row.get('mode')}@{row.get('project_root')}" for row in rows)
         raise ValueError(f"任务 {task_id} 的 {worker} mode/project_root 不匹配: 请求 {mode}@{root}，已有 {scopes}{hint}")
     record = matches[0]
-    expected = {"protocol": protocol, "worker_member": worker_member, "cwd": directory}
+    expected = {"protocol": protocol, "worker_member": worker_member}
+    if protocol != "agy":
+        expected["cwd"] = _canonical_cwd(cwd)
     if not keep_terminal_route:
         expected.update(model=model, effort=effort)
     for field, value in expected.items():
@@ -837,6 +867,14 @@ def record_task_session(
     with _task_store_lock() as path:
         rows = _read_task_sessions(path)
         existing = rows.get(key, {})
+        if not existing and protocol == "agy":
+            candidates = [
+                row_key for row_key, row in rows.items()
+                if row.get("task_id") == normalized
+                and _matches_agy_session(row, worker, scope["worker_member"], scope["mode"])
+            ]
+            if len(candidates) == 1:
+                existing = rows.pop(candidates[0])
         same_session = existing.get("session_id") == session_id
         previous = existing if same_session else {}
         owner = owner or previous.get("owner_main")
@@ -856,6 +894,7 @@ def record_task_session(
         attempts = attempts[-50:]
         record = {
             **scope,
+            "initial_cwd": previous.get("initial_cwd") or previous.get("cwd") or scope["cwd"],
             "member": member,
             "protocol": protocol,
             "session_id": session_id,

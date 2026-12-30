@@ -186,7 +186,7 @@ class BudgetLedgerTests(unittest.TestCase):
 
 class BudgetDispatchIntegrationTests(unittest.TestCase):
     def setUp(self):
-        patch_unpaused_team(self, headless=True, pm="deepseek")  # Codex is a worker in this scenario.
+        patch_unpaused_team(self, headless=True, pm="deepseek")
 
     def test_dispatch_cli_records_attempt_and_blocks_over_budget(self):
         team = _team_with_budget(daily_calls=1, member_daily_calls={"claude": 1})

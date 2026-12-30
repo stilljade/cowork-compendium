@@ -13,9 +13,10 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 import manage
-from cowork import budget, gate as team_gate, pm
+from cowork import budget, gate as team_gate, pm, verification
 from cowork.cli import gate_main
 from tests._helpers import patch_unpaused_team
+from tests.test_runner_verification import isolated_runner
 
 
 class TeamGateTests(unittest.TestCase):
@@ -28,25 +29,31 @@ class TeamGateTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        ledger_env = mock.patch.dict(os.environ, COWORK_USAGE_FILE=str(self.root / "ledger.jsonl"))
+        ledger_env = mock.patch.dict(
+            os.environ, COWORK_USAGE_FILE=str(self.root / "ledger.jsonl"), COWORK_NO_REEXEC="1",
+        )
         ledger_env.start()
         self.addCleanup(ledger_env.stop)
         # Use the isolated main session even when the test runner inherited a PM override.
         os.environ.pop("COWORK_ACTIVE_PM", None)
         for name in ('brief.md', 'thread.md', 'author.log', 'review.md'):
             (self.root / name).write_text('evidence', encoding='utf-8')
-        self.delivery = dict(task_dir=self.root, author='codex', reviewer='deepseek', author_log=self.root / 'author.log', review_file=self.root / 'review.md')
+        self.artifact = self.root / 'result.md'
+        self.artifact.write_text('潮水退了。', encoding='utf-8')
+        self.delivery = dict(task_dir=self.root, author='codex', reviewer='deepseek', author_log=self.root / 'author.log', review_file=self.root / 'review.md', delivery_files=[self.artifact])
 
     def test_role(self):
         team = team_gate.load_team()
-        pm = 'deepseek'  # explicit PM fixture
+        pm = 'deepseek'
         pm_reviewer = next(
             mid for mid, cfg in team['members'].items()
             if mid != pm and cfg['family'] != team['members'][pm]['family']
-            and mid in ('codex', 'deepseek', 'antigravity', 'claude')
+            and mid in ('codex', 'deepseek', 'agy_worker', 'claude')
         )
         self.assertTrue(team_gate.check_role('codex', 'deepseek')['ok'])
-        self.assertTrue(team_gate.check_role('antigravity', 'deepseek')['ok'])
+        with self.assertRaisesRegex(ValueError, 'paused'):
+            team_gate.check_role('antigravity', 'deepseek')
+        self.assertTrue(team_gate.check_role('agy_worker', 'deepseek')['ok'])
         with self.assertRaisesRegex(ValueError, 'PM author'):
             team_gate.check_role(pm, pm_reviewer)
         self.assertTrue(team_gate.check_role(pm, pm_reviewer, fallback_reason='fallback', fallback_evidence=self.root / 'review.md')['ok'])
@@ -68,15 +75,18 @@ class TeamGateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "review file appears to be an error log, not a review"):
             team_gate.check_delivery(**self.delivery, task_kind="code")
         review.write_text("PASS\n[ERROR] quoted example")
-        self.assertTrue(team_gate.check_delivery(**self.delivery, task_kind="code")["ok"])
+        self.assertTrue(team_gate.check_delivery(**self._delivery_attempt(), verify_evidence=self.verify)["ok"])
 
-    def _delivery_attempt(self):
+    def _delivery_attempt(self, author="codex"):
         task_id = self.root.name
         attempt_id = budget.begin_dispatch(
-            member="codex", task_kind="code", task_id=task_id, role="author"
+            member=author, task_kind="code", task_id=task_id, role="author"
         )
         budget.finish_dispatch(attempt_id)
-        return dict(self.delivery, task_kind="code", task_id=task_id, attempt_id=attempt_id)
+        isolated_runner(self, self.root.resolve())
+        result = verification.run([((task_id, attempt_id), [self.artifact])])
+        self.verify = Path(result['verify_evidence'])
+        return dict(self.delivery, author=author, task_kind="code", task_id=task_id, attempt_id=attempt_id)
 
     def _assert_delivery_status(self, delivery, status, failed_reviews):
         task_id = delivery["task_id"]
@@ -95,8 +105,11 @@ class TeamGateTests(unittest.TestCase):
             team_gate.check_delivery(**delivery, verify_evidence=verification)
         self._assert_delivery_status(delivery, "needs_review", 0)
         self.assertIsInstance(caught.exception, team_gate.GateInputError)
-        verification.write_text(json.dumps({"ok": True, "returncode": 0}))
-        self.assertTrue(team_gate.check_delivery(**delivery, verify_evidence=verification)["ok"])
+        verification.write_text(json.dumps({"ok": True, "tests": {"ran": 1, "returncode": 0, "skipped": 0}}))
+        with self.assertRaisesRegex(team_gate.GateInputError, 'trusted check'):
+            team_gate.check_delivery(**delivery, verify_evidence=verification)
+        self._assert_delivery_status(delivery, "needs_review", 0)
+        self.assertTrue(team_gate.check_delivery(**delivery, verify_evidence=self.verify)["ok"])
         self._assert_delivery_status(delivery, "review_passed", 0)
 
     def test_reject_review_preserves_attempt_for_approving_review(self):
@@ -107,7 +120,7 @@ class TeamGateTests(unittest.TestCase):
         self._assert_delivery_status(delivery, "needs_review", 0)
         self.assertIsInstance(caught.exception, team_gate.GateInputError)
         delivery["review_file"].write_text("**VERDICT: APPROVE**\nVERDICT: REJECT\n")
-        self.assertTrue(team_gate.check_delivery(**delivery)["ok"])
+        self.assertTrue(team_gate.check_delivery(**delivery, verify_evidence=self.verify)["ok"])
         self._assert_delivery_status(delivery, "review_passed", 0)
 
     def test_bad_paths_and_missing_fingerprint_do_not_consume_attempt(self):
@@ -117,7 +130,7 @@ class TeamGateTests(unittest.TestCase):
             with self.subTest(args=args), self.assertRaises(team_gate.GateInputError):
                 team_gate.check_delivery(**{**delivery, **args})
             self._assert_delivery_status(delivery, "needs_review", 0)
-        self.assertTrue(team_gate.check_delivery(**delivery)["ok"])
+        self.assertTrue(team_gate.check_delivery(**delivery, verify_evidence=self.verify)["ok"])
         self._assert_delivery_status(delivery, "review_passed", 0)
 
     def test_review_verdict_variants_and_scan_windows(self):
@@ -138,13 +151,13 @@ class TeamGateTests(unittest.TestCase):
                     team_gate.check_delivery(**delivery)
                 self._assert_delivery_status(delivery, "needs_review", 0)
         review.write_text("VERDICT: PASS\n" + "x" * 70000 + "\nVERDICT: REJECT")
-        self.assertTrue(team_gate.check_delivery(**delivery)["ok"])
+        self.assertTrue(team_gate.check_delivery(**delivery, verify_evidence=self.verify)["ok"])
         self._assert_delivery_status(delivery, "review_passed", 0)
 
     def test_tail_window_ignores_partial_line(self):
         delivery = self._delivery_attempt()
         delivery["review_file"].write_text("x" * 70000 + "VERDICT: FAIL\n".ljust(32 * 1024))
-        self.assertTrue(team_gate.check_delivery(**delivery)["ok"])
+        self.assertTrue(team_gate.check_delivery(**delivery, verify_evidence=self.verify)["ok"])
         self._assert_delivery_status(delivery, "review_passed", 0)
 
     def test_invalid_status_fields_preserve_attempt(self):
@@ -160,24 +173,26 @@ class TeamGateTests(unittest.TestCase):
                 with self.assertRaises(team_gate.GateInputError):
                     team_gate.check_delivery(**delivery, verify_evidence=verification)
                 self._assert_delivery_status(delivery, "needs_review", 0)
-        verification.write_text(json.dumps({"tests": {"returncode": 0}}))
-        self.assertTrue(team_gate.check_delivery(**delivery, verify_evidence=verification)["ok"])
+        verification.write_text(json.dumps({"tests": {"ran": 1, "returncode": 0, "skipped": 0}}))
+        with self.assertRaisesRegex(team_gate.GateInputError, 'trusted check'):
+            team_gate.check_delivery(**delivery, verify_evidence=verification)
+        self._assert_delivery_status(delivery, "needs_review", 0)
+        self.assertTrue(team_gate.check_delivery(**delivery, verify_evidence=self.verify)["ok"])
         self._assert_delivery_status(delivery, "review_passed", 0)
 
     def test_legacy_review_without_verdict_passes(self):
         delivery = self._delivery_attempt()
         delivery["review_file"].write_text("Reviewed and approved.\n")
-        self.assertTrue(team_gate.check_delivery(**delivery)["ok"])
+        self.assertTrue(team_gate.check_delivery(**delivery, verify_evidence=self.verify)["ok"])
         self._assert_delivery_status(delivery, "review_passed", 0)
 
-    def test_failed_verification_records_failed_acceptance(self):
+    def test_unsigned_failure_cannot_consume_attempt(self):
         delivery = self._delivery_attempt()
         verification = self.root / "verify.json"
         verification.write_text(json.dumps({"ok": False, "returncode": 1}))
-        with self.assertRaisesRegex(ValueError, "must report ok=true") as caught:
+        with self.assertRaisesRegex(team_gate.GateInputError, "trusted check"):
             team_gate.check_delivery(**delivery, verify_evidence=verification)
-        self.assertIs(type(caught.exception), ValueError)
-        self._assert_delivery_status(delivery, "rework", 1)
+        self._assert_delivery_status(delivery, "needs_review", 0)
 
     def test_same_family_review_records_failed_acceptance(self):
         delivery = dict(self._delivery_attempt(), reviewer="claude")
@@ -186,7 +201,7 @@ class TeamGateTests(unittest.TestCase):
         self._assert_delivery_status(delivery, "rework", 1)
 
     def test_delivery_files(self):
-        self.assertTrue(team_gate.check_delivery(**self.delivery, task_kind="code")['ok'])
+        self.assertTrue(team_gate.check_delivery(**self._delivery_attempt(), verify_evidence=self.verify)['ok'])
         for name in ('brief.md', 'author.log', 'review.md'):
             path = self.root / name
             path.unlink()
@@ -240,7 +255,7 @@ class TeamGateTests(unittest.TestCase):
     def test_optional_thread_rejects_invalid_files(self):
         thread = self.root / "thread.md"
         thread.unlink()
-        self.assertTrue(team_gate.check_delivery(**self.delivery, task_kind="code")["ok"])
+        self.assertTrue(team_gate.check_delivery(**self._delivery_attempt(), verify_evidence=self.verify)["ok"])
         for target in ("missing", "review.md"):
             thread.symlink_to(self.root / target)
             with self.subTest(target=target), self.assertRaisesRegex(ValueError, "thread"):
@@ -287,7 +302,7 @@ class TeamGateTests(unittest.TestCase):
         for command in ('check-role', 'check-delivery'):
             args = [command, '--author', 'antigravity', '--reviewer', 'deepseek', '--pm', 'codex']
             if command == 'check-delivery':
-                args += ['--task-kind', 'code', '--task-dir', str(self.root), '--author-log', str(self.root / 'author.log'), '--review-file', str(self.root / 'review.md')]
+                args += ['--task-kind', 'code', '--delivery-file', str(self.artifact), '--task-dir', str(self.root), '--author-log', str(self.root / 'author.log'), '--review-file', str(self.root / 'review.md')]
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 code = gate_main(args)
             self.assertEqual(code, 1)
@@ -298,8 +313,11 @@ class TeamGateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'pm does not match active PM'):
             team_gate.check_delivery(**delivery)
         with mock.patch.dict(os.environ, COWORK_ACTIVE_PM='codex'):
-            res = team_gate.check_role('antigravity', 'deepseek', pm='codex')
-            self.assertTrue(team_gate.check_delivery(**delivery)['ok'])
+            with self.assertRaisesRegex(ValueError, 'paused'):
+                team_gate.check_role('antigravity', 'deepseek', pm='codex')
+            res = team_gate.check_role('agy_worker', 'deepseek', pm='codex')
+            delivery = dict(self._delivery_attempt('agy_worker'), pm='codex')
+            self.assertTrue(team_gate.check_delivery(**delivery, verify_evidence=self.verify)['ok'])
         self.assertTrue(res['ok'])
         self.assertEqual(res['pm'], 'codex')
         with self.assertRaises(ValueError):
@@ -315,7 +333,7 @@ class TeamGateTests(unittest.TestCase):
                     os.link(self.root / first, target)
                     try:
                         with contextlib.redirect_stdout(io.StringIO()) as out:
-                            code = gate_main(['check-delivery', '--task-kind', 'code', '--author', 'codex', '--reviewer', 'deepseek', '--task-dir', str(self.root), '--author-log', str(self.root / 'author.log'), '--review-file', str(self.root / 'review.md')])
+                            code = gate_main(['check-delivery', '--task-kind', 'code', '--delivery-file', str(self.artifact), '--author', 'codex', '--reviewer', 'deepseek', '--task-dir', str(self.root), '--author-log', str(self.root / 'author.log'), '--review-file', str(self.root / 'review.md')])
                         self.assertEqual(code, 1)
                         self.assertEqual(json.loads(out.getvalue())['severity'], 'S2')
                     finally:
@@ -360,6 +378,7 @@ class TeamGateTests(unittest.TestCase):
         payload = json.loads(out.getvalue())
         self.assertTrue(payload['ok'])
         self.assertEqual(payload['tests']['runner'], 'unittest')
+        self.assertEqual(payload['tests']['ran'], 1)
         self.assertEqual(payload['tests']['returncode'], 0)
         self.assertEqual(payload['tests']['output'], '')
         self.assertIsInstance(payload['duration_ms'], float)
@@ -380,6 +399,7 @@ class TeamGateTests(unittest.TestCase):
             self.assertEqual(manage.main(['check', '--json']), 1)
         payload = json.loads(out.getvalue())
         self.assertFalse(payload['ok'])
+        self.assertEqual(payload['tests']['ran'], 1)
         self.assertEqual(payload['tests']['returncode'], 1)
 
     def test_manage_check_json_zero_tests_fails(self):
@@ -393,6 +413,7 @@ class TeamGateTests(unittest.TestCase):
             self.assertEqual(manage.main(['check', '--json']), 1)
         payload = json.loads(out.getvalue())
         self.assertFalse(payload['ok'])
+        self.assertEqual(payload['tests']['ran'], 0)
         self.assertEqual(payload['tests']['returncode'], 1)
         self.assertIn('ran 0 tests', payload['tests']['stderr'])
 
@@ -410,6 +431,7 @@ class TeamGateTests(unittest.TestCase):
             self.assertEqual(manage.main(['check', '--json']), 1)
         payload = json.loads(out.getvalue())
         self.assertFalse(payload['ok'])
+        self.assertEqual(payload['tests']['ran'], 1)
         self.assertEqual(payload['tests']['skipped'], 1)
         self.assertEqual(payload['tests']['returncode'], 1)
         self.assertIn('skipped tests are forbidden', payload['tests']['stderr'])

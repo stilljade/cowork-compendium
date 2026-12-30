@@ -7,6 +7,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -21,7 +22,8 @@ from tests._helpers import patch_unpaused_team
 
 class StandardPromptTests(unittest.TestCase):
     def setUp(self) -> None:
-        patch_unpaused_team(self, headless=True, pm="deepseek")  # Codex is a worker in this scenario.
+        patch_unpaused_team(self, headless=True, pm="deepseek")
+        self.enterContext(patch.dict(os.environ, COWORK_ACTIVE_PM="deepseek"))
         self.team = config.load_team()
         self.cfg = self.team["dispatch_prompts"]["complex_task_prefix"]
         self.rw_prefix = self.cfg["read_write_prefix"]
@@ -186,7 +188,7 @@ class StandardPromptTests(unittest.TestCase):
             self.assertEqual(ok, "done")
             sent_prompt = run.call_args.args[0][-1]
             self.assertTrue(sent_prompt.startswith(self.ro_prefix))
-            self.assertTrue(sent_prompt.endswith("请审阅总纲"))
+            self.assertEqual(sent_prompt, self.ro_prefix + "请审阅总纲" + dispatch._ANNOTATION_CONSTRAINT)
 
             # claude with add_dirs & allowed_tools preserves '--' sentinel right before injected prompt
             ok_claude = dispatch.dispatch_cli(
@@ -203,12 +205,11 @@ class StandardPromptTests(unittest.TestCase):
             self.assertEqual(argv[-2], "--")
             self.assertTrue(argv[-1].startswith(self.ro_prefix))
 
-            # skip_standard_prompt=True leaves prompt verbatim
             ok2 = dispatch.dispatch_cli(
                 "codex_ro", "请审阅总纲", task_kind="doc_review", task_profile="doc_review", skip_standard_prompt=True, terminal=False
             )
             self.assertEqual(ok2, "done")
-            self.assertEqual(run.call_args.args[0][-1], "请审阅总纲")
+            self.assertEqual(run.call_args.args[0][-1], "请审阅总纲" + dispatch._ANNOTATION_CONSTRAINT)
 
     def test_dispatch_deepseek_injects_prefix_skip_and_probe_exempt(self) -> None:
         deepseek_final = json.dumps({"type": "final", "reason": {"kind": "completed"}, "text": "PASS"})
@@ -223,14 +224,14 @@ class StandardPromptTests(unittest.TestCase):
             self.assertEqual(out, "PASS")
             sent_input = run.call_args.kwargs["input"]
             self.assertTrue(sent_input.startswith(self.ro_prefix))
-            self.assertTrue(sent_input.endswith("审阅世界观提案"))
+            self.assertEqual(sent_input, self.ro_prefix + "审阅世界观提案" + dispatch._ANNOTATION_CONSTRAINT)
 
             # skip_standard_prompt=True
             out_skip = dispatch.dispatch_deepseek(
                 "审阅世界观提案", author="codex", task_kind="doc_review", task_profile="doc_review", skip_standard_prompt=True, terminal=False
             )
             self.assertEqual(out_skip, "PASS")
-            self.assertEqual(run.call_args.kwargs["input"], "审阅世界观提案")
+            self.assertEqual(run.call_args.kwargs["input"], "审阅世界观提案" + dispatch._ANNOTATION_CONSTRAINT)
 
             # Exempt probe prompt
             out_probe = dispatch.dispatch_deepseek("仅回复 GEMINI_BRIDGE_OK", author="codex", task_kind="doc_review", task_profile="doc_review", terminal=False)
@@ -247,6 +248,8 @@ class StandardPromptTests(unittest.TestCase):
                 sent_brief = run.call_args.kwargs["input"]
                 self.assertTrue(sent_brief.startswith(self.ro_prefix))
                 self.assertIn(str(brief_path), sent_brief)
+                self.assertTrue(sent_brief.endswith(dispatch._ANNOTATION_CONSTRAINT))
+                self.assertEqual(sent_brief.count(dispatch._ANNOTATION_CONSTRAINT), 1)
             finally:
                 brief_path.unlink(missing_ok=True)
 
@@ -272,6 +275,330 @@ class StandardPromptTests(unittest.TestCase):
                 self.assertTrue(s_job.call_args.kwargs["skip_standard_prompt"])
 
         asyncio.run(run_checks())
+
+    def test_annotation_constraint_idempotent_empty_and_deterministic(self):
+        suffix = dispatch._ANNOTATION_CONSTRAINT
+        self.assertEqual(
+            dispatch._finalize_dispatch_prompt("claude", "", task_kind="code", team=self.team),
+            "",
+        )
+        self.assertEqual(
+            dispatch._finalize_dispatch_prompt("claude", "   ", task_kind="code", team=self.team),
+            "   ",
+        )
+        self.assertEqual(
+            dispatch._finalize_dispatch_prompt("claude", "run check", task_kind="deterministic", team=self.team),
+            "run check",
+        )
+        once = dispatch._finalize_dispatch_prompt("claude", "重构派单模块", task_kind="code", team=self.team)
+        self.assertEqual(once, "重构派单模块" + suffix)
+        twice = dispatch._finalize_dispatch_prompt("claude", once, task_kind="code", team=self.team)
+        self.assertEqual(twice, once)
+        self.assertEqual(twice.count(suffix), 1)
+        manual = "已有正文" + suffix
+        self.assertEqual(
+            dispatch._finalize_dispatch_prompt("claude", manual, task_kind="code", team=self.team),
+            manual,
+        )
+
+    def test_annotation_constraint_english_phrases_once(self):
+        suffix = dispatch._ANNOTATION_CONSTRAINT
+        self.assertTrue(suffix.startswith("\n\n" + dispatch._ANNOTATION_CONSTRAINT_MARKER))
+        self.assertEqual(suffix.count(dispatch._ANNOTATION_CONSTRAINT_MARKER), 1)
+        self.assertEqual(suffix.count("be empirical"), 1)
+        self.assertEqual(suffix.count("prove empirically"), 1)
+        self.assertLess(suffix.index("be empirical"), suffix.index("prove empirically"))
+        self.assertLessEqual(len(re.findall(r"[\u4e00-\u9fff]", suffix)), 170)
+
+    def test_docs_share_empirical_phrases_and_core_rules(self):
+        from tests import pilot_scripts
+        skill = pilot_scripts().parent / "SKILL.md"
+        for relative in ("AGENTS.md", skill):
+            text = (ROOT / relative).read_text(encoding="utf-8")
+            self.assertEqual(text.count("be empirical"), 1, relative)
+            self.assertEqual(text.count("prove empirically"), 1, relative)
+        agents_text = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        agents_lines = [line for line in agents_text.splitlines() if "be empirical" in line]
+        self.assertEqual(len(agents_lines), 1)
+        self.assertLessEqual(len(agents_lines[0]), 120)
+        self.assertIn("SKILL.md", agents_lines[0])
+        self.assertIn("prove empirically", agents_lines[0])
+        skill_text = skill.read_text(encoding="utf-8")
+        skill_lines = [line for line in skill_text.splitlines() if "be empirical" in line]
+        self.assertEqual(len(skill_lines), 1)
+        skill_line = skill_lines[0]
+        self.assertIn("prove empirically", skill_line)
+        self.assertLessEqual(len(re.findall(r"[\u4e00-\u9fff]", skill_line)), 230)
+        for token in ("@装饰器", "旁注", "证据单放", "代码硬拦", "AI", "盲测", "--delivery-file"):
+            self.assertIn(token, skill_line)
+
+    def test_annotation_constraint_reaches_fake_cli_and_deepseek_processes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake = tmp_path / "fake-agent"
+            capture = tmp_path / "capture.json"
+            fake.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                "data = {'argv': sys.argv[1:], 'stdin': sys.stdin.read()}\n"
+                "with open(os.environ['ANNOTATION_CAPTURE'], 'w', encoding='utf-8') as fh:\n"
+                "    json.dump(data, fh, ensure_ascii=False)\n"
+                "if data['stdin']:\n"
+                "    print(json.dumps({'type': 'final', 'reason': {'kind': 'completed'}, 'text': 'PASS'}))\n"
+                "else:\n"
+                "    print('done')\n",
+                encoding="utf-8",
+            )
+            fake.chmod(0o755)
+            suffix = dispatch._ANNOTATION_CONSTRAINT
+
+            def captured_prompt():
+                data = json.loads(capture.read_text(encoding="utf-8"))
+                if data["stdin"]:
+                    return data["stdin"]
+                return data["argv"][-1]
+
+            def assert_empirical_phrases(text):
+                self.assertEqual(text.count("be empirical"), 1)
+                self.assertEqual(text.count("prove empirically"), 1)
+                self.assertLess(text.index("be empirical"), text.index("prove empirically"))
+
+            with patch.dict(os.environ, {
+                "ANNOTATION_CAPTURE": str(capture),
+                "COWORK_ACTIVE_PM": "claude",
+                "COWORK_USAGE_FILE": str(tmp_path / "usage.jsonl"),
+            }), \
+                 patch.object(dispatch.quota, "check_available"), \
+                 patch.object(dispatch, "resolve_bin", return_value=str(fake)), \
+                 patch.object(dispatch.sessions, "get_active_main", return_value=None):
+                self.assertEqual(
+                    dispatch.dispatch_cli(
+                        "codex_ro", "请审阅总纲", task_kind="doc_review",
+                        task_profile="doc_review", terminal=False,
+                    ),
+                    "done",
+                )
+                sent_cli = captured_prompt()
+                self.assertEqual(sent_cli, self.ro_prefix + "请审阅总纲" + suffix)
+                self.assertEqual(sent_cli.count(suffix), 1)
+                assert_empirical_phrases(sent_cli)
+                self.assertEqual(
+                    dispatch.dispatch_cli(
+                        "codex_ro", sent_cli, task_kind="doc_review",
+                        task_profile="doc_review", terminal=False,
+                    ),
+                    "done",
+                )
+                self.assertEqual(captured_prompt(), sent_cli)
+                assert_empirical_phrases(captured_prompt())
+
+                self.assertEqual(
+                    dispatch.dispatch_cli(
+                        "codex_ro", "请审阅总纲", task_kind="doc_review",
+                        task_profile="doc_review", skip_standard_prompt=True, terminal=False,
+                    ),
+                    "done",
+                )
+                sent_skip = captured_prompt()
+                self.assertEqual(sent_skip, "请审阅总纲" + suffix)
+                self.assertFalse(sent_skip.startswith(self.ro_prefix))
+                assert_empirical_phrases(sent_skip)
+
+                self.assertEqual(
+                    dispatch.dispatch_cli(
+                        "codex_ro", "仅回复 GEMINI_BRIDGE_OK", task_kind="doc_review",
+                        task_profile="doc_review", terminal=False,
+                    ),
+                    "done",
+                )
+                self.assertEqual(captured_prompt(), "仅回复 GEMINI_BRIDGE_OK")
+                self.assertEqual(captured_prompt().count("be empirical"), 0)
+                self.assertEqual(captured_prompt().count("prove empirically"), 0)
+
+                ctx_file = tmp_path / "ctx.py"
+                ctx_file.write_text("line1 = 1\nline2 = 2\n", encoding="utf-8")
+                self.assertEqual(
+                    dispatch.dispatch_cli(
+                        "codex_ro", "仅核查 ctx.py 第 1-2 行", cwd=tmp,
+                        task_kind="doc_review", task_profile="doc_review",
+                        context_files=["ctx.py:1-2"], terminal=False,
+                    ),
+                    "done",
+                )
+                sent_ctx = captured_prompt()
+                self.assertIn("1: line1 = 1", sent_ctx)
+                self.assertIn("2: line2 = 2", sent_ctx)
+                self.assertTrue(sent_ctx.startswith(self.ro_prefix))
+                self.assertTrue(sent_ctx.endswith(suffix))
+                self.assertEqual(sent_ctx.count(suffix), 1)
+                assert_empirical_phrases(sent_ctx)
+
+                self.assertEqual(
+                    dispatch.dispatch_deepseek(
+                        "审阅世界观提案", author="codex", task_kind="doc_review",
+                        task_profile="doc_review", terminal=False,
+                    ),
+                    "PASS",
+                )
+                sent_deepseek = captured_prompt()
+                self.assertEqual(sent_deepseek, self.ro_prefix + "审阅世界观提案" + suffix)
+                self.assertEqual(sent_deepseek.count(suffix), 1)
+                assert_empirical_phrases(sent_deepseek)
+                self.assertEqual(
+                    dispatch.dispatch_deepseek(
+                        sent_deepseek, author="codex", task_kind="doc_review",
+                        task_profile="doc_review", terminal=False,
+                    ),
+                    "PASS",
+                )
+                self.assertEqual(captured_prompt(), sent_deepseek)
+                assert_empirical_phrases(captured_prompt())
+
+                self.assertEqual(
+                    dispatch.dispatch_deepseek(
+                        "审阅世界观提案", author="codex", task_kind="doc_review",
+                        task_profile="doc_review", skip_standard_prompt=True, terminal=False,
+                    ),
+                    "PASS",
+                )
+                self.assertEqual(captured_prompt(), "审阅世界观提案" + suffix)
+                assert_empirical_phrases(captured_prompt())
+
+                self.assertEqual(
+                    dispatch.dispatch_deepseek(
+                        "仅回复 GEMINI_BRIDGE_OK", author="codex", task_kind="doc_review",
+                        task_profile="doc_review", terminal=False,
+                    ),
+                    "PASS",
+                )
+                self.assertEqual(captured_prompt(), "仅回复 GEMINI_BRIDGE_OK")
+                self.assertEqual(captured_prompt().count("be empirical"), 0)
+                self.assertEqual(captured_prompt().count("prove empirically"), 0)
+
+                self.assertEqual(
+                    dispatch.dispatch_deepseek(
+                        "仅核查 ctx.py 第 1-2 行", cwd=tmp, author="codex",
+                        task_kind="doc_review", task_profile="doc_review",
+                        context_files=["ctx.py:1-2"], terminal=False,
+                    ),
+                    "PASS",
+                )
+                sent_deepseek_ctx = captured_prompt()
+                self.assertIn("1: line1 = 1", sent_deepseek_ctx)
+                self.assertIn("2: line2 = 2", sent_deepseek_ctx)
+                self.assertTrue(sent_deepseek_ctx.endswith(suffix))
+                self.assertEqual(sent_deepseek_ctx.count(suffix), 1)
+                assert_empirical_phrases(sent_deepseek_ctx)
+
+                self.assertEqual(
+                    dispatch.dispatch_cli(
+                        "deepseek_ro", "只读复核切片", task_kind="doc_review",
+                        task_profile="doc_review", terminal=False,
+                    ),
+                    "PASS",
+                )
+                sent_deepseek_channel = captured_prompt()
+                self.assertEqual(sent_deepseek_channel, self.ro_prefix + "只读复核切片" + suffix)
+                assert_empirical_phrases(sent_deepseek_channel)
+
+    def test_annotation_output_guard_blocks_cli_and_deepseek_final_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake = tmp_path / "fake-agent"
+            fake.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                "data = {'argv': sys.argv[1:], 'stdin': sys.stdin.read()}\n"
+                "text = os.environ.get('FAKE_FINAL_TEXT', 'PASS')\n"
+                "if data['stdin']:\n"
+                "    print(json.dumps({'type': 'final', 'reason': {'kind': 'completed'}, 'text': text}))\n"
+                "elif os.environ.get('FAKE_CLI_FORMAT') == 'agy':\n"
+                "    print(json.dumps({'conversation_id': '77777777-7777-4777-8777-777777777777', 'status': 'SUCCESS', 'response': text}))\n"
+                "else:\n"
+                "    print(text)\n",
+                encoding="utf-8",
+            )
+            fake.chmod(0o755)
+            polluted = "正常正文\n（作者注：污染原文标记XYZ）"
+            clean = "正常正文内容"
+            base_env = {
+                "COWORK_ACTIVE_PM": "claude",
+                "COWORK_USAGE_FILE": str(tmp_path / "usage.jsonl"),
+            }
+            with patch.object(dispatch.quota, "check_available"), \
+                 patch.object(dispatch, "resolve_bin", return_value=str(fake)), \
+                 patch.object(dispatch.sessions, "get_active_main", return_value=None):
+                for kind in ("writing", "novel_writing"):
+                    with patch.dict(os.environ, {**base_env, "FAKE_FINAL_TEXT": polluted}):
+                        cli_blocked = dispatch.dispatch_cli(
+                            "codex_ro", "写一段正文", task_kind=kind,
+                            task_profile="copy", terminal=False,
+                        )
+                    self.assertTrue(cli_blocked.startswith("[ERROR]"))
+                    self.assertNotIn("污染原文标记XYZ", cli_blocked)
+                    with patch.dict(os.environ, {**base_env, "FAKE_FINAL_TEXT": clean}):
+                        self.assertEqual(
+                            dispatch.dispatch_cli(
+                                "codex_ro", "写一段正文", task_kind=kind,
+                                task_profile="copy", terminal=False,
+                            ),
+                            clean,
+                        )
+                    with patch.dict(os.environ, {**base_env, "FAKE_FINAL_TEXT": polluted}):
+                        deepseek_blocked = dispatch.dispatch_deepseek(
+                            "写一段正文", author="codex", task_kind=kind,
+                            task_profile="copy", terminal=False,
+                        )
+                    self.assertTrue(deepseek_blocked.startswith("[ERROR]"))
+                    self.assertNotIn("污染原文标记XYZ", deepseek_blocked)
+                    with patch.dict(os.environ, {**base_env, "FAKE_FINAL_TEXT": clean}):
+                        self.assertEqual(
+                            dispatch.dispatch_deepseek(
+                                "写一段正文", author="codex", task_kind=kind,
+                                task_profile="copy", terminal=False,
+                            ),
+                            clean,
+                        )
+                with patch.dict(os.environ, {**base_env, "FAKE_FINAL_TEXT": clean}), \
+                     patch.object(dispatch.annotation_guard, "_prose", side_effect=RuntimeError("check failed")):
+                    failed = dispatch.dispatch_cli(
+                        "codex_ro", "写一段正文", task_kind="writing",
+                        task_profile="copy", terminal=False,
+                    )
+                self.assertTrue(failed.startswith("[ERROR]"))
+                self.assertNotIn(clean, failed)
+                with patch.dict(os.environ, {
+                    **base_env, "FAKE_FINAL_TEXT": polluted, "FAKE_CLI_FORMAT": "agy",
+                }):
+                    bound_blocked = dispatch.dispatch_cli(
+                        "agy_rw", "写一段正文", reviewer="deepseek", task_kind="writing",
+                        task_profile="copy", task_id="writing-bound-guard", terminal=False,
+                    )
+                self.assertTrue(bound_blocked.startswith("[ERROR]"))
+                self.assertNotIn("污染原文标记XYZ", bound_blocked)
+                with patch.dict(os.environ, {
+                    **base_env, "FAKE_FINAL_TEXT": clean, "FAKE_CLI_FORMAT": "agy",
+                }):
+                    bound_clean = dispatch.dispatch_cli(
+                        "agy_rw", "写一段正文", reviewer="deepseek", task_kind="novel_writing",
+                        task_profile="copy", task_id="writing-bound-guard-clean", terminal=False,
+                    )
+                self.assertTrue(bound_clean.startswith(clean))
+                self.assertNotIn("[ERROR]", bound_clean)
+
+    def test_annotation_constraint_dedup_requires_complete_suffix(self):
+        suffix = dispatch._ANNOTATION_CONSTRAINT
+        marker_only = "正文内容\n" + dispatch._ANNOTATION_CONSTRAINT_MARKER
+        once = dispatch._finalize_dispatch_prompt("claude", marker_only, task_kind="code", team=self.team)
+        self.assertEqual(once, marker_only + suffix)
+        self.assertEqual(once.count(suffix), 1)
+        twice = dispatch._finalize_dispatch_prompt("claude", once, task_kind="code", team=self.team)
+        self.assertEqual(twice, once)
+        embedded = "正文" + suffix + "\n尾部正文"
+        self.assertEqual(
+            dispatch._finalize_dispatch_prompt("claude", embedded, task_kind="code", team=self.team),
+            embedded + suffix,
+        )
 
 
 if __name__ == "__main__":

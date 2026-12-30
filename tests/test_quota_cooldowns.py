@@ -342,12 +342,11 @@ class QuotaCooldownTests(unittest.TestCase):
             self.assertIn("doubao_ro", err_msg)
 
     def test_deepseek_peak_hours_avoid_window(self):
-        # Mon–Fri 09:00-12:00 & 14:00-18:00 Asia/Shanghai -> avoid_recommended=True (soft deprioritize, not blocked)
-        morning_peak = datetime.fromisoformat("2026-12-23T10:30:00+08:00")  # Wed
-        afternoon_peak = datetime.fromisoformat("2026-12-23T15:45:00+08:00")  # Wed
-        lunch_break = datetime.fromisoformat("2026-12-23T12:30:00+08:00")  # Wed
-        evening_off = datetime.fromisoformat("2026-12-23T18:15:00+08:00")  # Wed
-        weekend_morning = datetime.fromisoformat("2026-12-26T10:30:00+08:00")  # Sat
+        morning_peak = datetime.fromisoformat("2026-12-23T10:30:00+08:00")
+        afternoon_peak = datetime.fromisoformat("2026-12-23T15:45:00+08:00")
+        lunch_break = datetime.fromisoformat("2026-12-23T12:30:00+08:00")
+        evening_off = datetime.fromisoformat("2026-12-23T18:15:00+08:00")
+        weekend_morning = datetime.fromisoformat("2026-12-26T10:30:00+08:00")
 
         for ts, expected_window in ((morning_peak, "09:00-12:00"), (afternoon_peak, "14:00-18:00")):
             avail = quota.member_availability(path=self.path, now=ts)
@@ -1118,6 +1117,200 @@ class QuotaCooldownTests(unittest.TestCase):
                         self.assertIn("[auto-cooldown:", out)
                         self.assertEqual(active["gemini_pi"]["reset_at"], expected_reset)
                         quota.clear_cooldown("gemini_pi", path=self.path)
+
+    def test_google_gemini_quota_exhausted_replay_filtering_recovery_and_negatives(self):
+        import subprocess
+        from datetime import timedelta
+
+        trace_err = (
+            "[ERROR] gemini_pi Google Gemini quota exhausted for this account. "
+            "Please wait for your usage window to reset or try gemini-2.5-flash."
+        )
+        raw_provider_err = (
+            "Google Gemini quota exhausted for this account. "
+            "Please wait for your usage window to reset or try gemini-2.5-flash."
+        )
+        for sample in (
+            trace_err,
+            raw_provider_err,
+            "google gemini quota exhausted",
+            "GOOGLE GEMINI QUOTA EXHAUSTED",
+            '{"error": {"code": "QUOTA_EXHAUSTED", "message": "Google Gemini quota exhausted for this account."}}',
+            "Error: [gemini-app] quota-exhausted",
+            "Gemini quota is exhausted for this account",
+            "Account quota has been exhausted",
+            "Error: out of quota",
+            "Error: You've hit your usage limit",
+        ):
+            with self.subTest(positive=sample):
+                self.assertIsNotNone(quota.detect_quota_exhaustion(sample))
+
+        for sample in (
+            "Google Gemini quota not exhausted",
+            "Google Gemini quota is not exhausted",
+            "Google Gemini quota hasn't been exhausted",
+            "not quota exhausted",
+            "not Google Gemini quota exhausted",
+            "no quota exhausted",
+            "non-quota-exhausted",
+            "non_quota_exhausted",
+            "quota unexhausted",
+            "Please wait for your usage window to reset or try gemini-2.5-flash.",
+            "Requested model (gemini-pro) unavailable [MODEL_DOWNGRADE_REJECTED]",
+            "Model gemini-pro unavailable, fallback to gemini-2.5-flash",
+            "成员 gemini_pi 处于额度冷却期，预计 11:00 恢复",
+            "[auto-cooldown: 已自动登记 gemini_pi 冷却至 2026-12-10T11:00:00+08:00]",
+        ):
+            with self.subTest(negative=sample):
+                self.assertIsNone(quota.detect_quota_exhaustion(sample))
+
+        with patch.dict("os.environ", {"COWORK_QUOTA_FILE": str(self.path)}), \
+             patch.object(quota, "COOLDOWN_FILE", self.path), \
+             patch.object(quota, "_now", side_effect=lambda value: value or self.now):
+            recorded = quota.auto_record_cooldown(
+                "gemini_pi", trace_err, path=self.path, now=self.now,
+            )
+            self.assertIsNotNone(recorded)
+            self.assertEqual(recorded["member"], "gemini_pi")
+            expected_reset = (self.now + timedelta(minutes=quota.DEFAULT_AUTO_COOLDOWN_MINUTES)).isoformat()
+            self.assertEqual(recorded["reset_at"], expected_reset)
+
+            with self.assertRaisesRegex(ValueError, "额度冷却中"):
+                quota.check_available("gemini_pi", path=self.path, now=self.now)
+
+            avail = quota.member_availability(path=self.path, now=self.now)
+            self.assertEqual(avail["gemini_pi"]["state"], "cooldown")
+            self.assertFalse(avail["gemini_pi"]["available"])
+            routing = quota.live_routing(availability=avail)
+            self.assertIn("gemini_pi", routing["research"]["unavailable"])
+            self.assertNotIn("gemini_pi", routing["research"]["available"])
+            rev_ids = [item["id"] for item in quota.live_review_candidates(availability=avail)]
+            self.assertNotIn("gemini_pi", rev_ids)
+            fb_members = [item["member"] for item in quota.fallback_candidates("codex_ro", task_kind="research", availability=avail)]
+            self.assertNotIn("gemini_pi", fb_members)
+
+            with patch.object(dispatch.subprocess, "run") as run_mock:
+                blocked = dispatch.dispatch_cli(
+                    "gemini_pi", "check", task_id="test-gemini-blocked",
+                    task_kind="research", task_profile="research",
+                )
+                run_mock.assert_not_called()
+            self.assertIn("额度冷却中", blocked)
+
+            after_reset = self.now + timedelta(minutes=quota.DEFAULT_AUTO_COOLDOWN_MINUTES, seconds=1)
+            pruned = quota.list_cooldowns(path=self.path, now=after_reset, prune=True)
+            self.assertEqual(pruned["expired_pruned"], ["gemini_pi"])
+            self.assertEqual(pruned["active"], {})
+            quota.check_available("gemini_pi", path=self.path, now=after_reset)
+            avail_after = quota.member_availability(path=self.path, now=after_reset)
+            self.assertEqual(avail_after["gemini_pi"]["state"], "available")
+            self.assertTrue(avail_after["gemini_pi"]["available"])
+
+            grok_rec = quota.auto_record_cooldown(
+                "grok_ro",
+                "Error: You've hit your usage limit. Try again in 30 minutes.",
+                path=self.path,
+                now=self.now,
+            )
+            self.assertIsNotNone(grok_rec)
+            self.assertEqual(grok_rec["member"], "grok")
+            self.assertEqual(grok_rec["reset_at"], (self.now + timedelta(minutes=30)).isoformat())
+            quota.clear_cooldown("grok", path=self.path)
+
+            sid = "22222222-2222-4222-8222-222222222222"
+            session_ev = json.dumps({"type": "session", "id": sid})
+            untrusted_tool = "\n".join([
+                session_ev,
+                json.dumps({"type": "tool_execution_end", "toolName": "read", "result": raw_provider_err}),
+                json.dumps({"type": "message_end", "message": {
+                    "role": "toolResult", "content": [{"type": "text", "text": trace_err}],
+                }}),
+                json.dumps({"type": "message_end", "message": {
+                    "role": "assistant", "stopReason": "stop",
+                    "content": [{"type": "text", "text": f"引用错误: {raw_provider_err}"}],
+                }}),
+            ])
+            trusted_assistant_err = "\n".join([
+                session_ev,
+                json.dumps({"type": "message_end", "message": {
+                    "role": "assistant", "stopReason": "error",
+                    "errorMessage": raw_provider_err, "content": [],
+                }}),
+            ])
+            with patch.object(dispatch, "resolve_bin", return_value="/fake/gemini_pi"), \
+                 patch.object(dispatch, "_run_command") as run_cmd:
+                run_cmd.return_value = subprocess.CompletedProcess(
+                    args=["gemini_pi"], returncode=1, stdout=untrusted_tool, stderr="",
+                )
+                neg_out = dispatch.dispatch_cli(
+                    "gemini_pi", "run", cwd=self.temp.name,
+                    task_id="test-gemini-untrusted", task_kind="research", task_profile="research",
+                )
+                self.assertNotIn("[auto-cooldown:", neg_out)
+                self.assertEqual(quota.list_cooldowns(path=self.path, now=self.now, prune=False)["active"], {})
+
+                run_cmd.return_value = subprocess.CompletedProcess(
+                    args=["gemini_pi"], returncode=1, stdout=trusted_assistant_err, stderr="",
+                )
+                pos_out = dispatch.dispatch_cli(
+                    "gemini_pi", "run", cwd=self.temp.name,
+                    task_id="test-gemini-trusted", task_kind="research", task_profile="research",
+                )
+                self.assertIn("[auto-cooldown:", pos_out)
+                active_after = quota.list_cooldowns(path=self.path, now=self.now, prune=False)["active"]
+                self.assertEqual(active_after["gemini_pi"]["reset_at"], expected_reset)
+
+    def test_detect_quota_exhaustion_negation_429_and_mixed_text_boundaries(self):
+        negatives = (
+            "not quota exceeded",
+            "no rate limit exceeded",
+            "not resource exhausted",
+            "本次未触发限流，额度正常",
+            "line 429 rate=0.5",
+            "usage limit is 100",
+            "not HTTP 429 Too Many Requests",
+            "did not hit your usage limit",
+            "you haven't hit your usage limit",
+            "row 429 limit=100",
+            "processed 429 items, rate=12/s",
+            "daily usage limit: 500 requests",
+            "并未超出配额",
+            "没有触发限流",
+            "不存在额度不足",
+        )
+        for i, msg in enumerate(negatives):
+            with self.subTest(negative=msg):
+                self.assertIsNone(quota.detect_quota_exhaustion(msg))
+                isolated = Path(self.temp.name) / f"neg_{i}.json"
+                rec = quota.auto_record_cooldown("gemini_pi", msg, path=isolated, now=self.now)
+                self.assertIsNone(rec)
+                self.assertFalse(isolated.exists())
+
+        positives = (
+            "HTTP 429 Too Many Requests",
+            "You've hit your usage limit. Try again in 5h.",
+            "Google Gemini quota exhausted for this account.",
+            "not quota exceeded. But HTTP 429 Too Many Requests",
+            "resource_exhausted",
+            "触发限流",
+            "not quota exceeded; later quota exceeded",
+            "先前未触发限流，但刚刚触发限流",
+            "没额度，触发限流",
+            "没额度了，额度已用尽",
+            "账号没额度导致额度不足",
+            "HTTP/1.1 429 Too Many Requests",
+            '{"status": 429, "error": "rate_limit_exceeded"}',
+            "Error 429: quota exceeded",
+            "429 额度已用尽",
+            "OpenAI usage limit reached. Resets at 2026-12-10T15:00:00+08:00",
+        )
+        for i, msg in enumerate(positives):
+            with self.subTest(positive=msg):
+                self.assertIsNotNone(quota.detect_quota_exhaustion(msg))
+                isolated = Path(self.temp.name) / f"pos_{i}.json"
+                rec = quota.auto_record_cooldown("gemini_pi", msg, path=isolated, now=self.now)
+                self.assertIsNotNone(rec)
+                self.assertTrue(isolated.exists())
 
 
 if __name__ == "__main__":

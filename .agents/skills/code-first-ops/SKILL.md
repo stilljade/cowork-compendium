@@ -1,26 +1,36 @@
 ---
 name: code-first-ops
 description: >-
-  Use before starting ANY task in The Co-Work Compendium workspace (video/image,
-  research, writing, ops, or code): first route single-agent vs team, claim the
-  main session, check member availability, and dispatch via manage.py instead of
-  doing team work directly. Enforces Code-First cross-family gates, effort
-  routing, quota hygiene, and delivery verification.
+  Use for managed projects and team tasks. Read the client workflow, claim the
+  main session and run pm decide. Route authors and independent reviewers,
+  check live quotas, and verify the actual delivery with manage.py.
 ---
 
 # Code-First 多 Agent 协作门禁与路由规范
 
-## 0. 开工路由（任何任务先做，30 秒）
+## 0. 开工路由
 
-1. **先判模式**：目标和改法明确、可独立验证的单页面或单功能点局部修改，可由单人完成，包括同一功能所需的 2–4 个配套文件。涉及核心链路、公共基类、跨模块复杂实现、视频、图像、公开内容或付费额度时，安排写者和跨家族只读审者协作。
-   **按需决策**。常规明确且低风险的任务直接推进，不强制每项常规任务做实验，也不把这套流程叠加到普通业务。当需求有歧义、证据冲突、跨子系统取舍、评估新机制，或用户明确要求用自己的话复述时，PM 用自己的话只简短复述一次目标与障碍，区分用户的目标与用户提出的解法，不向每位执行成员重复复述。给出关键建议时必须写明检查什么、观察到什么才通过、哪种结果会否决方案，不能仅写补测试或做复核。证据不足时优先在既有授权内取证，仅在缺少授权或影响决策时提问，保留既有授权边界与门禁。修改真实状态前先核实目标对象与当前状态，优先选择可逆动作，修改后按同口径回验。详见 [decision-principles.md](references/decision-principles.md) 与 [empirical-research.md](references/empirical-research.md)。
-2. **团队开工三步**：`python3 -B manage.py status --json` 查实时可用性 → `python3 -B manage.py sessions claim --main-cli <cli> --session-id <id>` 绑定当前主会话 → 用 `python3 -B manage.py pm start --help` 所列字段建目标卡，后续派单沿用同一 `task_id`。
-3. **PM 对交付负责**：PM 随主会话入口按 `config/team.json` 的 `pm_by_main_cli`（或 `COWORK_ACTIVE_PM`）动态确定，无静态默认 PM 兜底（桌面端主会话对应 `antigravity`，独立 CLI 执行位对应 `agy_worker`；当前成员启停与路由以第 1 节自动同步区块及 `manage.py guide --json` / `config/team.json` 为准）。低风险确定性工作由 PM 直接处理；团队任务由 PM 负责拆单、监活、跨家族复核、验收与返修。`deepseek` 在非 PM 角色时调研与复核走 `deepseek_ro`，实施走过门禁的 `deepseek_rw`（默认仅放行 `code` / `script`，限工作区内）。一切以 `config/team.json` 和运行时门禁为准，历史口头授权不构成豁免。
-4. **视频/图像默认路由**：以第 1 节受管 `TEAM_ROUTING` 区块与 `config/team.json` 的 `image` / `video` 路由为准，由实时可用成员按通道执行并配跨家族只读复核；派单前用 `pack-context` 打包最小上下文切片。
-5. **派单落地**：走 `dispatch_cli` / `start_cli_job`（或 MCP 等价接口），不得只在对话里口头声称已派单。
-6. **监活、排障与返修**：用 `python3 -B manage.py pm board --task-id <id>` 对照原始目标检查进度与全部尝试。**遵循 `fix_on_error` 遇错先修原则**：成员遇脚本、超时或工具故障必须先定位根因并修复，严禁绕开成员直接换人；仅当成员已停用（`paused`）或额度耗尽冷却中（`cooldown`）时，经 `python3 -B manage.py gate check-skip --member <成员>` 校验后才可不调度（低额度预警通过 `manage.py quota low/clear-low` 维护，不阻断派单但实时联动看板与胶囊配色）。PM 须亲自核验产物（复算数据、实跑代码、审看成片或渲染图），未达标用 `pm reject` 指明具体缺口并保留原 `task_id`。通过时 `gate check-delivery` 须传入原 `task_id` 与精确 `attempt_id`（PM 直接接手单可省 `attempt_id`）。机器检查、PM 验收与用户认可分开表述；严禁因主会话或默认 PM 身份另起同 CLI 自调。
-7. **监控、围观与接管**：默认非交互派单将进度写入 `state/monitor/`。用 `python3 -B manage.py monitor --active --json` 查派单编号、用量和进度。`monitor --follow` 持续刷新，`monitor --open` 复用固定的 `cowork-monitor` 窗口。用 `python3 -B manage.py watch --attempt-id <id>` 打开只读终端，追加 `--stream` 在当前终端跟踪，`--once` 只看一次。退出围观不影响任务。接管前先用 `python3 -B manage.py resume --task-id <id> --attempt-id <id> --dry-run --json` 核对成员和会话。确认接管后去掉 `--dry-run`，运行中的任务还须显式加 `--stop-running` 或在胶囊内确认“停并接管”。排队中、尚未取得原生会话 ID 或不支持交互接管时先用围观。
-8. **任务记录与成本**：`pm start` 建卡默认仅写 `brief.md`，按需用 `python3 -B manage.py pm export-thread --task-id <id> [--out <path>] [--json]` 导出尝试记录、用量与验收意见。用 `python3 -B manage.py route --report --json` 查看首过率、平均返修轮次与每项交付净输入（历史统计仅供诊断，不自动改写推荐档位）。用 `python3 -B manage.py cleanup --dry-run` 预览失效派单与过期锁清理范围。后续符合按需决策触发条件的 10 个真实中台任务在 PM 建卡后按现有规则默认登记到受忽略目录 `tasks/decision-pilot/`，仅记录必要的简短脱敏证据，历史回放、试点搭建与常规业务均不纳入，主动停止或登记满 10 单后不再登记且不影响正常交付，登记与汇总命令见 [empirical-research.md](references/empirical-research.md) 文末示例。
+**禁令** 禁止新增解释性注解，保留类型、@装饰器与必要指令。成稿不夹旁注，证据单放。可判定规则用代码硬拦，检查失败或异常即阻断，AI 不得豁免。独立复核实际稿与增量，发现违规即打回。难以编码的设计取舍经盲测有证才保留。be empirical 用一手证据检验假设。prove empirically 在授权内实跑用户路径，给出预期、实见与证据。编译不能代替验收。用 --delivery-file 指向每份实际交付物。
+
+1. **先判模式** 主会话开工、恢复或切换项目时运行 `python3 -B tools/workflow_entry.py show --entry <入口>`，派单和验收前复查版本。只读检查和已派单成员不得替换活动 PM。确定性工作走本地脚本。局部、可逆、低风险且易验收的单一功能可以单人执行。核心链路、跨模块开发、图像、视频、公开内容和付费任务须团队执行并跨家族独立复核。
+
+   遇到歧义、证据冲突或方案取舍，先读原始材料，用自己的话简短重述一次目标与障碍。区分需求、建议和假设，为每种解释找能区分的证据。说明检查对象、通过条件和否决条件。授权内的明确工作直接推进，只有需要价值判断、缺少必要信息或授权时才询问。修改真实状态前核对对象和现状，修改后按同一口径复验。连续两次尝试未奏效，先检验共同前提。详见 [决策原则](references/decision-principles.md) 和 [实证方法](references/empirical-research.md)。
+
+2. **入口选择** 用 `python3 -B manage.py sessions claim --main-cli <入口> --session-id <会话编号>` 登记，运行 `python3 -B manage.py status --json` 回读。用 `python3 -B manage.py pm decide --task-kind <类型> --task-profile <档位> --risk low|high|unknown --verifiability strong|weak|unknown --json` 获取执行方式。仅核实范围局部、可逆且不涉及核心、外发或付费时传 `--isolated`。Antigravity 桌面端登记 `antigravity`，仅担任 PM 时启用。独立 AGY 使用 `agy` 入口和 `agy_worker` 执行位。
+
+3. **主写和复核** ChatGPT 和 Codex 入口默认由 Codex 在当前会话主写，禁止再次调用自身 CLI。团队用 `pm start --mode auto --reviewer <跨家族成员>` 沿用判定参数并传入 `--task-id`、`--goal`、`--scope`、`--deliverable`、`--verify`、`--stop`。省略作者按入口选择，明确委派他人时传 `--delegate` 或指定作者。其他 PM 紧急接手时须提交原因和证据。DeepSeek 使用 `deepseek_ro` 复核，`deepseek_rw` 仅限工作区内的 code 和 script 任务。
+
+4. **选择渠道** 以第 1 节受管区块和实时状态为准。派单前用 `pack-context` 准备必要切片。图像与视频按各自配置的网页渠道执行，遇认证或人工验证立即停止并报告，禁止擅自降级。图片、视频、确定性任务与纯审任务不使用自动主写路由。
+
+5. **执行任务** 用 `pm run --task-id <编号> --prompt <任务> --dry-run` 预览自动卡，去掉 `--dry-run` 执行。`current_session` 由当前会话完成，用 `pm finish --task-id <编号> --attempt-id <派单编号> --outcome ok|error` 记录结果，独立复核另行完成。其他通道用 `read_job` 跟踪。手动分派用 `dispatch_cli` 或 `start_cli_job`，沿用原任务编号。
+
+6. **排障与返修** 用 `pm board --task-id <编号>` 检查每次尝试。工具或脚本出错先复现和修复。仅在暂停或冷却时用 `gate check-skip` 核实跳过。低额度或避峰期间仍可由实时可用的跨家族成员复核，`available=false` 时禁止选用。PM 亲自实跑代码、复算数据、查看实际渲染或成片。未达标用 `pm reject --task-id <编号> --attempt-id <派单编号> --reason <缺口>` 记录并返修，必要时传 `--reviewer`。通过后用 `gate check-delivery` 核对原任务与派单编号。区分机器检查、PM 验收和用户认可。
+
+7. **监控与接管** 非交互派单将进度写入 `state/monitor/`。用 `manage.py monitor --active --json` 查用量和进度，`monitor --follow` 持续刷新。用 `resume --task-id <编号> --dry-run` 核对原生会话后再接管。
+
+8. **任务记录与成本** 建卡只写 `brief.md`。用 `pm export-thread --task-id <编号>` 导出尝试、用量及复核意见，`route --report --json` 查看首过率、返修次数和净输入，`cleanup --dry-run` 预览清理范围。决策试点按 [实证方法](references/empirical-research.md) 登记十个符合条件的真实任务，脱敏记录保存在 `tasks/decision-pilot/`。
+
+9. **交付成本与可验证性试点** 另在 `tasks/delivery-pilot/` 保存记录。由 PM 运行一次 `start` 固定基线。首次非缓存主写、验收、打回、放弃与用户反馈后运行 `sync` 和 `report`。仅已登记任务可 `record`，已知观察须附 `--evidence`。按首个非缓存主写计十单，排除试点搭建、回放、测试与纯审。十单全部结束后再复盘。返修单独记录，未测留未知。遇越权或缺少证据造成误判的风险时停止登记并报告。详见 [交付评估](references/delivery-evaluation.md)。
 
 ## 1. 团队协作硬门禁（机器真源：`config/team.json`）
 
@@ -29,12 +39,13 @@ description: >-
 
 - **实时 PM 判定**：无静态兜底；完全由当前主会话入口（`sessions claim` / `COWORK_ACTIVE_PM`）按 `pm_by_main_cli` 动态确定
 - **支持只读终端探针审阅（supports_ro_bash_probe）**：claude, codex, deepseek, grok, doubao, codebuddy；**静态纯审（无 Bash 探针）**：gemini_pi, aws_quick, agy_worker
-- **活跃成员**：`antigravity`（Antigravity / `gemini`）、`claude`（Claude / `gpt`）、`codex`（Codex / `gpt`）、`deepseek`（DeepSeek / `deepseek`）、`google_flow`（Google Flow / `gemini`）、`gemini_pi`（Gemini Pi / `gemini`）、`aws_quick`（AWS Quick / `aws_quick`）、`grok`（Grok / `grok`）、`doubao`（Doubao / `doubao`）、`codebuddy`（CodeBuddy / `tencent`）、`agy_worker`（AGY / `gemini`）、`chatgpt_web`（ChatGPT Web / `gpt`）
+- **配置成员**：`antigravity`（Antigravity / `gemini`）、`claude`（Claude / `gpt`）、`codex`（Codex / `gpt`）、`deepseek`（DeepSeek / `deepseek`）、`google_flow`（Google Flow / `gemini`）、`gemini_pi`（Gemini Pi / `gemini`）、`aws_quick`（AWS Quick / `aws_quick`）、`grok`（Grok / `grok`）、`doubao`（Doubao / `doubao`）、`codebuddy`（CodeBuddy / `tencent`）、`agy_worker`（AGY / `gemini`）、`chatgpt_web`（ChatGPT Web / `gpt`）
+- **仅担任 PM 时启用** `antigravity`（Antigravity）
 - **Tier-1 核心成员**：`antigravity`（Antigravity / `gemini`）、`claude`（Claude / `gpt`）、`codex`（Codex / `gpt`）、`deepseek`（DeepSeek / `deepseek`）、`google_flow`（Google Flow / `gemini`）、`gemini_pi`（Gemini Pi / `gemini`）、`agy_worker`（AGY / `gemini`）、`chatgpt_web`（ChatGPT Web / `gpt`）
 - **Tier-2 外围可插拔成员**：`aws_quick`（AWS Quick / `aws_quick`）、`grok`（Grok / `grok`）、`doubao`（Doubao / `doubao`）、`codebuddy`（CodeBuddy / `tencent`）
 - **当前暂停成员**：无
 - **低额度预警成员**：无
-- **主会话 PM 可直接接手（仍须跨家族复核）**：无
+- **主会话 PM 可直接接手（仍须跨家族复核）**：`codex`（Codex，入口 `chatgpt`/`codex`）
 - **不调度硬边界（`fix_on_error` / `gate check-skip`）**：仅允许在成员 `paused`（已停用） 或 `cooldown`（额度耗尽冷却中） 时不调度；遇工具/超时/脚本异常一律先定位修复，禁止绕开成员
 - **审阅候选（`review_candidates`）**：`codex`、`agy_worker`、`aws_quick`、`doubao`、`grok`、`deepseek`、`codebuddy`、`claude`
 - **零超时硬边界（`forbid_caller_timeout_sec`）**：已全局禁止调用方传入 `timeout_sec`（`dispatch_cli` / `dispatch_deepseek` / `start_cli_job` / `start_deepseek_job` 传入非 `None` 的 `timeout_sec` 将直接 fail-closed 报错拦截，一律保持默认 `None` 让成员自然跑完）
@@ -61,15 +72,19 @@ description: >-
    python3 -B manage.py gate check-role --author claude --reviewer deepseek
    ```
 2. **任务分流**：当前实时 PM 判定规则、成员状态与各 `task_kind` 路由通道统一以上方自动同步区块为准（运行时以 `manage.py guide --json` 为准）。`research` / `planning` / `writing` / `doc_review` / `second_opinion` 使用本地 CLI，无需 Web 回执。同家族成员严禁互审（如 `gemini` 家族成员 `antigravity` / `agy_worker` / `gemini_pi` 产出须由非 `gemini` 家族成员独立审查，`gpt` 家族 `claude` / `codex` 同理）。遇登录失效或人机验证立即停手报告用户，图片与视频任务均禁止擅自降级。
-3. **交付前核验三项证据**：必须具备 `brief.md`、作者日志与跨家族复核文件；可选的 `thread.md` 如存在，也须为独立、非空常规文件。
+3. **交付证据** 任务卡、作者日志、复核文件须为独立非空常规文件。可选的 `thread.md` 也须符合相同要求。正文、代码和脚本逐项传 `--delivery-file`，图片和视频另传 `--web-receipt`。代码与脚本按以下顺序运行。
+
    ```bash
+   python3 -B manage.py check --json --bind "$task_id" "$attempt_id" --delivery-file "$file"
    python3 -B manage.py gate check-delivery \
-     --task-dir "<任务目录>" --author claude --reviewer deepseek \
-     --author-log "<写者日志>" --review-file "<审者回执>" \
-     --task-kind "<类型>" --task-id "<任务编号>" --attempt-id "<派单编号>"
+     --task-dir "$task_dir" --author "$author" --reviewer "$reviewer" \
+     --author-log "$author_log" --review-file "$review_file" \
+     --task-kind code --task-id "$task_id" --attempt-id "$attempt_id" \
+     --delivery-file "$file" --verify-evidence "$verify_evidence"
    ```
-   - Web-first 任务另传 `--web-receipt`；代码实测可传 `--verify-evidence`（并可加 `--require-matching-fingerprint` 强绑当前工作区指纹）。完整参数见 `python3 -B manage.py gate check-delivery --help`。
-   - **硬约束同步**：`check-delivery` 必传 `--task-kind`；运行时 PM 真源统一由 `resolve_active_pm()` 解析（`COWORK_ACTIVE_PM` 环境变量或 `team.json` 配置），严禁伪造 `--pm` 绕过兜底证据；修改 `src/cowork/` 后须先执行 `bash tools/restart_cowork_http_mcp.sh`，再运行 `python3 -B manage.py doctor --json` 核验 `ok: true` 且 `mcp_http.stale: false`。
+
+   - `verify_evidence` 使用检查返回的凭据路径。多个文件逐一追加相同参数，任务编号、派单编号、文件组和工作区版本须一致。凭据一小时后失效，内容变化须重跑。拒绝手填报告。脚本使用 `--task-kind script`。
+   - 运行时 PM 由 `resolve_active_pm()` 解析，禁止伪造 `--pm` 绕过授权。使用常驻 MCP 服务时，更新代码后在授权内运行 `bash tools/restart_cowork_http_mcp.sh`，再用 `python3 -B manage.py doctor --json` 核对服务状态。
    - MCP 派单使用 `dispatch_cli` / `dispatch_deepseek`，长任务使用 `start_cli_job` / `start_deepseek_job` 配合 `read_job`；派单时按接口要求传入 `reviewer` / `author` 与 `task_kind`，在启动前完成门禁校验。
    - 全部派单参数、日志落盘与门禁核验避坑见 `references/dispatch-and-gate-pitfalls.md`。
 

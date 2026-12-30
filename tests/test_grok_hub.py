@@ -648,7 +648,7 @@ class GrokDispatchResumeTests(unittest.TestCase):
                 "--output-format", "stream-json",
             ],
         )
-        self.assertEqual(first_cmd[-2:], ["-p", "第一轮调研"])
+        self.assertEqual(first_cmd[-2:], ["-p", "第一轮调研" + dispatch._ANNOTATION_CONSTRAINT])
         self.assertNotIn("--resume", first_cmd)
         self.assertEqual(first_cmd.count("--output-format"), 1)
         self.assertNotIn("--reasoning-effort", first_cmd)
@@ -659,7 +659,7 @@ class GrokDispatchResumeTests(unittest.TestCase):
         self.assertEqual(second_cmd.count("--resume"), 1)
         self.assertEqual(second_cmd.count("--output-format"), 1)
         self.assertLess(second_cmd.index("--resume"), second_cmd.index("--output-format"))
-        self.assertEqual(second_cmd[-2:], ["-p", "第二轮续接"])
+        self.assertEqual(second_cmd[-2:], ["-p", "第二轮续接" + dispatch._ANNOTATION_CONSTRAINT])
 
         record = sessions.get_task_session("grok-task-1", worker="grok_ro")
         self.assertIsNotNone(record)

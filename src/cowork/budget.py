@@ -203,6 +203,9 @@ def _append_event(path: Path, event: dict[str, Any]) -> None:
     _invalidate_ledger_cache(path)
 
 
+_INPUT_KEYS = ("input_tokens", "inputTokens", "prompt_tokens", "input")
+
+
 def _normalize_usage(usage: Any) -> dict[str, int]:
     if not isinstance(usage, dict):
         return {}
@@ -212,20 +215,25 @@ def _normalize_usage(usage: Any) -> dict[str, int]:
             value = usage.get(key)
             if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
                 return int(value)
-        details = usage.get("input_tokens_details")
-        if isinstance(details, dict):
-            for key in ("cached_tokens", "cache_read_tokens"):
-                value = details.get(key)
-                if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
-                    return int(value)
+        return None
+
+    def pick_details(details: dict[str, Any]) -> int | None:
+        for key in ("cached_tokens", "cache_read_tokens"):
+            value = details.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+                return int(value)
         return None
 
     result: dict[str, int] = {}
-    input_tokens = pick(("input_tokens", "inputTokens", "prompt_tokens", "input"))
+    input_tokens = pick(_INPUT_KEYS)
     cached = pick((
         "cached_input_tokens", "cache_read_input_tokens", "cache_read_tokens",
         "cacheRead", "cacheReadTokens", "cached_tokens",
     ))
+    if cached is None:
+        details = usage.get("input_tokens_details")
+        if isinstance(details, dict):
+            cached = pick_details(details)
     output_tokens = pick(("output_tokens", "outputTokens", "completion_tokens", "output"))
     net_semantics = (
         any(key in usage for key in (
@@ -321,7 +329,7 @@ def _merge_attempts(events: list[dict[str, Any]], day: str | None = None) -> lis
         if event.get("phase") == "finish":
             for key in (
                 "output_chars", "output_tokens", "duration_ms",
-                "outcome", "error", "cached", "effort_clamped",
+                "outcome", "error", "cached", "effort_clamped", "input_measured",
             ):
                 if event.get(key) is not None:
                     current[key] = event[key]
@@ -588,6 +596,19 @@ def begin_dispatch(
     }
     with _ledger_lock() as path:
         events = _read_events(path)
+        if source == "pm.current_session":
+            attempts = [row for row in _merge_attempts(events) if row.get("task_id") == task_id and not row.get("cached")]
+            if any(row.get("outcome") == "running" for row in attempts):
+                raise ValueError("任务已有进行中的执行记录")
+            authors = [row for row in attempts if infer_attempt_role(row) == "author"]
+            if authors:
+                latest = authors[-1]
+                if latest.get("member") != canonical:
+                    raise ValueError("返修不得更换主写")
+                verdict = next((e.get("outcome") for e in reversed(events)
+                                if e.get("source_attempt_id") == latest["attempt_id"]), None)
+                if latest.get("outcome") == "ok" and verdict != "failed":
+                    raise ValueError("已有待验收或已通过的主写记录")
         _enforce_limits(canonical, event, events, data)
         _append_event(path, event)
     return event["attempt_id"]
@@ -619,6 +640,10 @@ def finish_dispatch(
         event["error"] = error
     if "input_tokens" in normalized:
         event["input_tokens"] = normalized["input_tokens"]
+        event["input_measured"] = any(
+            isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0
+            for value in ((usage or {}).get(key) for key in _INPUT_KEYS)
+        )
     if "cached_input_tokens" in normalized:
         event["cached_input_tokens"] = normalized["cached_input_tokens"]
     if "uncached_input_tokens" in normalized:

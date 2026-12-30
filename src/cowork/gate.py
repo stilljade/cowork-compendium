@@ -77,6 +77,22 @@ def nonempty(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def _check_verification(data: dict[str, Any]) -> None:
+    if "tests" in data and not isinstance(data["tests"], dict):
+        raise GateInputError("verification evidence tests must be a JSON object")
+    tests = data.get("tests") if isinstance(data.get("tests"), dict) else {}
+    for obj in (data, tests):
+        if "ok" in obj and type(obj["ok"]) is not bool:
+            raise GateInputError("verification evidence ok must be a boolean")
+        if "returncode" in obj and type(obj["returncode"]) is not int:
+            raise GateInputError("verification evidence returncode must be an integer (top-level or in tests)")
+    codes = [obj["returncode"] for obj in (data, tests) if "returncode" in obj]
+    if any(obj.get("ok") is False for obj in (data, tests)) or any(code != 0 for code in codes):
+        raise ValueError("verification evidence must report ok=true or returncode=0 (top-level or in tests)")
+    if "ok" not in data and not codes:
+        raise GateInputError("verification evidence requires ok, returncode or tests.returncode")
+
+
 def web_receipt(
     path: str | Path | None,
     author_family: str,
@@ -167,7 +183,7 @@ def _check_role(author, reviewer, pm, fallback_reason, fallback_evidence, team, 
     if author == reviewer:
         raise ValueError("author and reviewer must differ")
     for ident in (author, reviewer):
-        is_paused, reason = _quota.is_member_paused(ident, team)
+        is_paused, reason = _quota.is_member_paused(ident, team, active_pm=active_pm)
         if is_paused:
             suffix = f": {reason}" if reason else ""
             raise ValueError(f"member {ident} is paused{suffix}")
@@ -339,6 +355,7 @@ def _check_delivery_impl(
     chatgpt_web_evidence: str | Path | None = None,
     task_id: str | None = None,
     attempt_id: str | None = None,
+    delivery_files=None,
 ) -> dict[str, Any]:
     team = load_team() if team is None else team
     if not nonempty(task_kind) or task_kind not in get_kinds():
@@ -371,6 +388,14 @@ def _check_delivery_impl(
     verdict = _review_verdict(Path(review_file))
     if verdict and verdict.startswith(("REJECT", "FAIL")):
         raise GateInputError(f"review file verdict is {verdict}; pass the approving review for this attempt")
+    from .annotation_guard import check_files
+
+    credentials = [path for _, path in files]
+    credentials.extend((verify_evidence, fallback_evidence, web_receipt, google_flow_evidence, chatgpt_web_evidence))
+    if delivery_files and web_receipt and task_kind in get_kinds(TaskGroup.WEB_FIRST.value):
+        receipt = json_evidence(web_receipt) or {}
+        credentials.extend((receipt.get('frozen_file'), receipt.get('evidence_file')))
+    check_files(task_kind, delivery_files, credentials)
     if task_kind in get_kinds(TaskGroup.WEB_FIRST.value):
         check_review(
             task_kind=task_kind,
@@ -386,6 +411,8 @@ def _check_delivery_impl(
         )
     if require_matching_fingerprint and verify_evidence is None:
         raise GateInputError("verification evidence with workspace fingerprint is required")
+    if task_kind in ("code", "script") and verify_evidence is None:
+        raise GateInputError("verification evidence is required for code/script delivery")
     if verify_evidence is not None:
         try:
             data = json_evidence(verify_evidence)
@@ -393,29 +420,15 @@ def _check_delivery_impl(
             data = None
         if data is None:
             raise GateInputError("verification evidence must be a nonempty regular non-symlink JSON object file")
-        if require_matching_fingerprint:
-            from .cli import workspace_fingerprint
-            recorded = data.get("workspace_fingerprint")
-            current = workspace_fingerprint()
-            if (not isinstance(recorded, dict) or not isinstance(current, dict)
-                or not isinstance(recorded.get("git_head"), str)
-                or re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", recorded["git_head"]) is None
-                or not isinstance(recorded.get("dirty_sha256"), str)
-                or re.fullmatch(r"[0-9a-f]{64}", recorded["dirty_sha256"]) is None
-                or type(recorded.get("dirty_files")) is not int or recorded["dirty_files"] < 0
-                or type(current.get("dirty_files")) is not int or current["dirty_files"] < 0
-                or any(recorded[k] != current.get(k) for k in ("git_head", "dirty_sha256", "dirty_files"))):
-                raise GateInputError("verification evidence workspace fingerprint is missing, invalid or mismatched")
-        tests = data.get("tests")
-        codes = [obj["returncode"] for obj in (data, tests) if isinstance(obj, dict) and "returncode" in obj]
-        if "ok" not in data and not codes:
-            raise GateInputError("verification evidence requires ok, returncode or tests.returncode")
-        if "ok" in data and type(data["ok"]) is not bool:
-            raise GateInputError("verification evidence ok must be a boolean")
-        if any(type(code) is not int for code in codes):
-            raise GateInputError("verification evidence returncode must be an integer (top-level or in tests)")
-        if data.get("ok") is not True and 0 not in codes:
-            raise ValueError("verification evidence must report ok=true or returncode=0 (top-level or in tests)")
+        from . import verification
+        try:
+            if task_kind in ("code", "script"):
+                verification.verify(data, Path(verify_evidence), task_dir, task_id, attempt_id, delivery_files)
+            elif require_matching_fingerprint and data.get("workspace_fingerprint") != verification.fingerprint():
+                raise ValueError("workspace fingerprint mismatch")
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            raise GateInputError(f"verification evidence rejected: {exc}") from exc
+        _check_verification(data)
     return result
 
 

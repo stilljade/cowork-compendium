@@ -50,7 +50,7 @@ def resolve_active_pm(
     if env_pm is not None:
         if env_pm not in members:
             raise ValueError("active PM must be a known member")
-        if quota.is_member_paused(env_pm, team)[0]:
+        if quota.is_member_paused(env_pm, team, active_pm=env_pm)[0]:
             if required:
                 raise ValueError(f"active PM {env_pm} is paused")
             return None
@@ -61,7 +61,7 @@ def resolve_active_pm(
     if mapped is not None:
         if mapped not in members:
             raise ValueError("active PM must be a known member")
-        if quota.is_member_paused(mapped, team)[0]:
+        if quota.is_member_paused(mapped, team, active_pm=mapped)[0]:
             if required:
                 raise ValueError(f"active PM {mapped} is paused")
             return None
@@ -502,6 +502,11 @@ def load_team(path: Path | str | None = None) -> dict[str, Any]:
         not key.strip() or not isinstance(pm, str) or pm not in members for key, pm in routing.items()
     ):
         raise ValueError("invalid pm_by_main_cli")
+    pm_only = policies.get("pm_only_members", [])
+    if not isinstance(pm_only, list) or any(
+        not isinstance(ident, str) or ident not in routing.values() for ident in pm_only
+    ):
+        raise ValueError("invalid pm_only_members")
     direct = policies.get("pm_direct_author_by_main_cli", {})
     if not isinstance(direct, dict) or any(
         not isinstance(key, str) or not key.strip()

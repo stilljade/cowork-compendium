@@ -5,21 +5,39 @@ import re
 import tempfile
 from pathlib import Path
 
-from . import budget, gate, quota
+from . import auto_route, budget, gate, quota, sessions
 from .config import ROOT, load_team, resolve_active_pm
 from .taxonomy import TASK_SPECS, TaskKind
 
 
 def configure(parser):
     actions = parser.add_subparsers(dest="action", required=True)
-    for name in ("start", "board", "reject", "export-thread"):
+    for name in ("start", "board", "reject", "export-thread", "run", "dispatch", "decide", "finish"):
         sub = actions.add_parser(name)
-        sub.add_argument("--task-id", required=name != "board")
+        sub.add_argument("--task-id", required=name not in ("board", "decide"))
         sub.add_argument("--json", action="store_true")
-        if name == "start":
+        if name in ("start", "decide"):
             sub.add_argument("--task-kind", choices=gate.get_kinds(), required=True)
-            for field in ("goal", "scope", "deliverable", "verify", "stop", "author", "reviewer"):
+            sub.add_argument("--task-profile", required=name == "decide")
+            sub.add_argument("--risk", choices=auto_route.RISKS, default="unknown")
+            sub.add_argument("--verifiability", choices=auto_route.VERIFIABILITIES, default="unknown")
+            sub.add_argument("--isolated", action="store_true", help="范围已核实为局部、可逆且不涉及核心、外发或付费")
+            sub.add_argument("--delegate", action="store_true", help="明确指定由其他成员执行")
+        if name == "finish":
+            sub.add_argument("--attempt-id", required=True)
+            sub.add_argument("--outcome", choices=("ok", "error"), required=True)
+        if name == "start":
+            for field in ("goal", "scope", "deliverable", "verify", "stop", "reviewer"):
                 sub.add_argument("--" + field, required=True)
+            sub.add_argument("--author", default="auto", help="自动按入口选择主写，ChatGPT / Codex 默认由 Codex 在当前会话主写")
+            sub.add_argument("--mode", choices=auto_route.MODES, default="auto")
+            sub.add_argument("--cwd")
+        if name in ("run", "dispatch"):
+            sub.add_argument("--prompt", required=True)
+            sub.add_argument("--task-kind", choices=gate.get_kinds())
+            sub.add_argument("--reviewer")
+            sub.add_argument("--cwd")
+            sub.add_argument("--dry-run", "--preview", dest="dry_run", action="store_true")
         if name == "export-thread":
             sub.add_argument("--out", type=Path, help="原子写入 Markdown，默认输出到标准输出")
         if name == "reject":
@@ -59,9 +77,58 @@ def _brief_reviewer(task_id: str) -> str | None:
     return None
 
 
+def _start_auto(args):
+    fields = [("业务目标", args.goal), ("范围与禁止项", args.scope), ("产物", args.deliverable),
+              ("验收标准", args.verify), ("停止与升级条件", args.stop)]
+    if not all(value.strip() for _, value in fields):
+        raise ValueError("任务卡不能留空")
+    if not args.task_profile:
+        raise ValueError("自动路由需要 --task-profile")
+    if getattr(args, "isolated", False):
+        choice = _decide(args)
+        if choice["execution"] == "solo":
+            return dict(choice, ok=True, status="solo", dispatched=False, brief=None, task_id=args.task_id)
+    route = auto_route.select_route(
+        task_kind=args.task_kind,
+        task_profile=args.task_profile,
+        mode=args.mode,
+        risk=args.risk,
+        verifiability=args.verifiability,
+        reviewer=args.reviewer,
+        root=ROOT,
+        cwd=args.cwd,
+        delegate=getattr(args, "delegate", False),
+    )
+    contract = TASK_SPECS[TaskKind(args.task_kind)].contract
+    folder = ROOT / "tasks" / args.task_id
+    if folder.parent.is_symlink():
+        raise ValueError("拒绝软链任务目录")
+    folder.mkdir(parents=True, exist_ok=False)
+    brief = [f"# {args.task_id}", args.task_kind,
+             f"PM {route['pm']} · 主写 {route['author']} · 复核 {route['reviewer']}"]
+    brief.extend(f"## {key}\n{value}" for key, value in fields)
+    brief.append(auto_route.render_route(route))
+    brief.append("## 类型要求\n" + "、".join(contract.deliverables) + "。 " + contract.verification)
+    (folder / "brief.md").write_text("\n\n".join(brief) + "\n", encoding="utf-8")
+    return dict(
+        ok=True, author=route["author"], reviewer=route["reviewer"], pm=route["pm"],
+        task_id=args.task_id, brief=str(folder / "brief.md"), status="planned",
+        route=route, channel=route["channel"], mode=route["mode"],
+        reason_code=route["reason_code"], reason=route["reason"],
+    )
+
+
 def start(args):
+    if args.author == "auto":
+        return _start_auto(args)
     team = load_team()
     roles = gate.check_role(args.author, args.reviewer, team=team)
+    if roles["author"] == roles["pm"] and args.task_profile and args.task_kind not in auto_route.AUTO_EXCLUDED_KINDS:
+        identity = sessions.get_active_main()
+        if identity and team["policies"].get("pm_direct_author_by_main_cli", {}).get(identity[0]) == roles["pm"]:
+            if args.delegate:
+                raise ValueError("指定当前 PM 主写和 --delegate 互斥")
+            return _start_auto(args)
     active = quota.list_cooldowns(prune=False)["active"]
     for key in ("author", "reviewer"):
         if roles[key] in active and roles[key] != roles["pm"]:
@@ -183,12 +250,35 @@ def export_thread(task_id, snapshot, out=None):
     return {"ok": True, "task_id": task_id, "out": str(path)}
 
 
+def _decide(args):
+    return auto_route.decide(args.task_kind, args.task_profile, args.risk, args.verifiability,
+                             isolated=args.isolated, delegate=args.delegate)
+
+
 def run(args):
     if args.task_id is not None and not re.fullmatch(r"[\w-][\w.-]{0,159}", args.task_id):
         raise ValueError("任务编号只能包含文字、数字、点、下划线和连字符")
+    if args.action == "decide":
+        return dict(ok=True, **_decide(args))
     if args.action == "start":
         return start(args)
+    if args.action in ("run", "dispatch"):
+        return auto_route.launch_task(
+            args.task_id, args.prompt, cwd=args.cwd, task_kind=args.task_kind,
+            reviewer=args.reviewer, dry_run=args.dry_run, root=ROOT,
+        )
     snap = budget.ledger_snapshot()
+    if args.action == "finish":
+        identity = sessions.get_active_main()
+        pm = resolve_active_pm(load_team())
+        row = next((item for item in snap["attempts"] if item["attempt_id"] == args.attempt_id), None)
+        if (not row or not identity or row.get("source") != "pm.current_session"
+                or row.get("session_id") != identity[1] or row.get("task_id") != args.task_id
+                or row.get("member") != pm or row.get("outcome") != "running"
+                or load_team()["policies"]["pm_direct_author_by_main_cli"].get(identity[0]) != pm):
+            raise ValueError("只能结束本会话正在主写的任务")
+        budget.finish_dispatch(args.attempt_id, outcome=args.outcome)
+        return dict(ok=True, task_id=args.task_id, attempt_id=args.attempt_id, outcome=args.outcome, accepted=False)
     if args.action == "export-thread":
         return export_thread(args.task_id, snap, args.out)
     if args.action == "reject":

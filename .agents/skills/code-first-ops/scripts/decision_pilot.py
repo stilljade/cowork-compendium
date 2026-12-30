@@ -11,6 +11,7 @@ import re
 import sys
 import tempfile
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -34,6 +35,27 @@ LEDGER_LABELS = {
     "missing": "缺失", "incomplete": "数据不全", "estimated_only": "仅估算",
     "measured": "完整实测", "mixed": "部分实测（含估算或不全）", "acceptances_only": "仅验收记录",
 }
+OFFSET_RE = re.compile(r"([+-])(\d{2}):?(\d{2})$")
+REVIEW_KINDS = frozenset({"doc_review", "second_opinion"})
+REVIEW_PROFILES = frozenset({"doc_review", "second_opinion", "code_review", "core_review"})
+REFRAME_PROFILES = frozenset({"cross_module", "architecture", "decision", "breakthrough", "technical_plan", "requirements"})
+AUTO_EXCLUDED_ID_TOKENS = frozenset({
+    "unittest", "selftest", "test", "tests", "testing", "testcase",
+    "drill", "rehearsal", "replay", "pilot", "mock", "fixture",
+    "smoke", "dryrun", "tryout", "synthetic", "probe", "试点", "回放", "测试",
+})
+AUTO_EXCLUDED_ID_SUBSTRINGS = (
+    "decision-pilot", "delivery-pilot", "decision-eval", "delivery-eval",
+    "decision_eval", "delivery_eval", "decision-replay", "pilot-setup",
+    "pilot-build", "test-case", "synthetic-case", "dry-run", "dry_run",
+    "pure-review", "review-only", "second-opinion",
+)
+REFRAME_KEYWORDS = (
+    "跨模块", "跨子系统", "架构", "决策", "取舍", "原意分歧", "歧义",
+    "复述", "重述", "新机制", "边界调整", "冲突", "技术方案",
+    "cross-module", "architecture", "decision", "reframe",
+)
+REFRAME_NEGATIONS = ("不涉及", "无需", "不含", "不包括", "不改为", "非", "无歧义", "排除")
 
 
 def _validate_task_id(task_id: str) -> str:
@@ -107,6 +129,179 @@ def _record_stop(data: dict[str, Any], reason: str | None, task_id: str | None, 
     })
 
 
+def _parse_aware_ts(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    elif match := OFFSET_RE.search(text):
+        text = f"{text[:match.start()]}{match.group(1)}{match.group(2)}:{match.group(3)}"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None and parsed.tzinfo.utcoffset(parsed) else None
+
+
+def _is_auto_excluded_id(task_id: str) -> bool:
+    lower = task_id.lower()
+    if any(part in lower for part in AUTO_EXCLUDED_ID_SUBSTRINGS):
+        return True
+    return any(token in AUTO_EXCLUDED_ID_TOKENS for token in re.split(r"[-_.]+", lower) if token)
+
+
+def _pick_attr(row: dict[str, Any], raw_events: list[dict[str, Any]], key: str) -> Any:
+    return next((source.get(key) for source in (row, *raw_events) if isinstance(source, dict) and source.get(key) not in (None, "")), None)
+
+
+def _attempt_task_ids(row: dict[str, Any], raw_events: list[dict[str, Any]]) -> set[str]:
+    return {
+        tid for source in (row, *raw_events)
+        if isinstance(source, dict) and isinstance(tid := source.get("task_id"), str) and tid
+    }
+
+
+def _attempt_ts(row: dict[str, Any], raw_events: list[dict[str, Any]]) -> datetime | None:
+    values = [row.get("ts"), *(event.get("ts") for event in raw_events if isinstance(event, dict))]
+    parsed = [ts for value in values if (ts := _parse_aware_ts(value)) is not None]
+    return min(parsed) if parsed else None
+
+
+def _is_reviewer_attempt(row: dict[str, Any], raw_events: list[dict[str, Any]]) -> bool:
+    role = _pick_attr(row, raw_events, "role")
+    if role in ("author", "reviewer"):
+        return role == "reviewer"
+    worker = _pick_attr(row, raw_events, "worker")
+    if isinstance(worker, str) and worker.endswith("_ro"):
+        return True
+    return budget.infer_attempt_role({**row, "worker": worker}) == "reviewer"
+
+
+def _main_write_info(
+    attempts: list[dict[str, Any]],
+    raw_by_attempt: dict[str, list[dict[str, Any]]],
+) -> dict[str, dict[str, Any]]:
+    info: dict[str, dict[str, Any]] = {}
+    for row in attempts:
+        if not isinstance(row, dict) or row.get("cached"):
+            continue
+        attempt_id = str(row.get("attempt_id") or "")
+        raw_events = raw_by_attempt.get(attempt_id, [])
+        if _is_reviewer_attempt(row, raw_events):
+            continue
+        ts = _attempt_ts(row, raw_events)
+        if ts is None:
+            continue
+        meta = {
+            "task_kind": _pick_attr(row, raw_events, "task_kind"),
+            "task_profile": _pick_attr(row, raw_events, "task_profile"),
+        }
+        for tid in _attempt_task_ids(row, raw_events):
+            current = info.get(tid)
+            if current is None or ts < current["ts"] or (ts == current["ts"] and attempt_id < current["attempt_id"]):
+                info[tid] = {"ts": ts, "attempt_id": attempt_id, "meta": meta}
+    return info
+
+
+def _brief_text(root: Path, task_id: str) -> str | None:
+    try:
+        clean_id = _validate_task_id(task_id)
+        brief = budget._check_path(root / "tasks" / clean_id / "brief.md")
+        if brief.is_symlink() or not brief.is_file():
+            return None
+        return brief.read_text(encoding="utf-8")
+    except (ValueError, OSError):
+        return None
+
+
+def _brief_triggers_reframe(text: str) -> bool:
+    for line in text.splitlines():
+        lower = line.lower()
+        if not any(keyword in line or keyword in lower for keyword in REFRAME_KEYWORDS):
+            continue
+        if any(negation in line for negation in REFRAME_NEGATIONS):
+            continue
+        return True
+    return False
+
+
+def _task_requires_reframe(meta: dict[str, Any], brief_text: str) -> bool:
+    kind = str(meta.get("task_kind") or "").strip().lower()
+    profile = str(meta.get("task_profile") or "").strip().lower()
+    if kind in REVIEW_KINDS or profile in REVIEW_PROFILES or is_pilot_setup(brief_text):
+        return False
+    return profile in REFRAME_PROFILES or _brief_triggers_reframe(brief_text)
+
+
+def is_pilot_setup(brief_text: str) -> bool:
+    return bool(re.search(r"^## 数据用途\n试点搭建$", brief_text, re.MULTILINE))
+
+
+def _status(data: dict[str, Any]) -> dict[str, Any]:
+    enrolled, stopped = len(data["tasks"]), bool(data["stopped"])
+    return {
+        "limit": MAX_PILOT_TASKS,
+        "enrolled_count": enrolled,
+        "stopped": stopped,
+        "accepting_new_tasks": (not stopped) and enrolled < MAX_PILOT_TASKS,
+    }
+
+
+def sync_tasks(root_arg: str | Path | None, started_at: str) -> dict[str, Any]:
+    root = _resolve_root(str(root_arg) if root_arg is not None else None)
+    started = _parse_aware_ts(started_at)
+    if started is None:
+        raise ValueError("--started-at 必须是含时区的 ISO 时间")
+    all_attempts, _acceptances, raw_by_attempt = _load_ledger(root)
+    candidates: list[tuple[datetime, str, dict[str, Any]]] = []
+    for tid, info in _main_write_info(all_attempts, raw_by_attempt).items():
+        if info["ts"] < started or _is_auto_excluded_id(tid):
+            continue
+        brief_text = _brief_text(root, tid)
+        if brief_text is None or not _task_requires_reframe(info["meta"], brief_text):
+            continue
+        candidates.append((info["ts"], tid, info["meta"]))
+    candidates.sort(key=lambda item: (item[0], item[1]))
+
+    with _locked_store(root) as (_tasks_dir, data):
+        status = _status(data)
+        base = {
+            "ok": True, "action": "sync", "started_at": started.isoformat(),
+            "added": [], "added_count": 0, "eligible_count": len(candidates),
+            **status, "blocked_reason": None,
+        }
+        if status["stopped"]:
+            return {**base, "blocked_reason": "stopped"}
+        remaining = MAX_PILOT_TASKS - len(data["tasks"])
+        if remaining <= 0:
+            return {**base, "blocked_reason": "limit_reached"}
+        added: list[str] = []
+        now = budget._iso()
+        for ts, tid, meta in candidates:
+            if len(added) >= remaining:
+                break
+            if tid in data["tasks"]:
+                continue
+            data["tasks"][tid] = {
+                "task_id": tid,
+                "registered_at": now,
+                "signals": [],
+                "stop_triggers": [],
+                "source": "sync",
+                "first_main_write_at": ts.isoformat(),
+                "task_kind": meta.get("task_kind"),
+                "task_profile": meta.get("task_profile"),
+            }
+            added.append(tid)
+        return {
+            **base,
+            "added": added,
+            "added_count": len(added),
+            **_status(data),
+        }
+
+
 def _mutate_task(args: argparse.Namespace, *, allow_create: bool) -> dict[str, Any]:
     if allow_create and getattr(args, "replay", False):
         raise ValueError("历史回放任务不纳入前瞻 10 单试点")
@@ -162,7 +357,9 @@ def _classify_attempt(row: dict[str, Any], raw_events: list[dict[str, Any]]) -> 
     inp = int(row.get("input_tokens") or 0)
     if not _is_num(token_ev.get("input_tokens")) or inp <= 0:
         return "incomplete"
-    if bool(token_ev.get("estimated", False)):
+    if token_ev.get("input_measured") is False:
+        return "incomplete"
+    if token_ev.get("input_measured") is not True and bool(token_ev.get("estimated", False)):
         return "estimated"
     net_sources = finishes if finishes else raw_events[:1]
     has_net = any(_is_num(ev.get("uncached_input_tokens")) or _is_num(ev.get("cached_input_tokens")) for ev in net_sources)
@@ -329,6 +526,10 @@ def main(argv: list[str] | None = None) -> int:
     rep = sub.add_parser("report")
     rep.add_argument("--format", choices=("json", "text"), default="json")
 
+    syn = sub.add_parser("sync")
+    syn.add_argument("--root", default=argparse.SUPPRESS)
+    syn.add_argument("--started-at", "--since", dest="started_at", required=True)
+
     args = parser.parse_args(argv)
     try:
         if args.command in ("register", "update"):
@@ -339,6 +540,8 @@ def main(argv: list[str] | None = None) -> int:
             with _locked_store(root) as (_td, data):
                 _record_stop(data, args.reason, tid, triggers)
                 result = {"ok": True, "action": "stopped", "enrolled_count": len(data["tasks"]), "stopped": True}
+        elif args.command == "sync":
+            result = sync_tasks(args.root, args.started_at)
         else:
             result = _cmd_report(args)
             if args.format == "text":

@@ -202,8 +202,10 @@ def render_team_routing_block(team: dict[str, Any]) -> str:
         pm_line,
         f"- **支持只读终端探针审阅（supports_ro_bash_probe）**：{', '.join(k for k, v in members.items() if v.get('supports_ro_bash_probe') is True)}；"
         f"**静态纯审（无 Bash 探针）**：{', '.join(k for k, v in members.items() if v.get('supports_ro_bash_probe') is False)}",
-        f"- **活跃成员**：{_format_active_members(members)}",
+        f"- **配置成员**：{_format_active_members(members)}",
     ]
+    if policies.get("pm_only_members"):
+        lines.append("- **仅担任 PM 时启用** " + "、".join(_format_pm(m, members) for m in policies["pm_only_members"]))
     if has_tiers:
         lines.append(f"- **Tier-1 核心成员**：{_format_active_members(members, tier='core')}")
         lines.append(f"- **Tier-2 外围可插拔成员**：{_format_active_members(members, tier='peripheral')}")

@@ -43,8 +43,10 @@ class ContractAcceptanceTests(unittest.TestCase):
             root = Path(tmp)
             for name in ("brief.md", "thread.md", "author.log", "review.md"):
                 (root / name).write_text("evidence", encoding="utf-8")
+            (root / 'story.md').write_text('雨停了。', encoding='utf-8')
             delivery = dict(
                 task_dir=root,
+                delivery_files=[root / 'story.md'],
                 author="codex",
                 reviewer="deepseek",
                 author_log=root / "author.log",

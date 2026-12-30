@@ -7,7 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
@@ -15,6 +15,7 @@ if str(ROOT / "src") not in sys.path:
 
 from cowork import budget, config, dashboard, dispatch, gate, sessions
 from cowork.adapters.agy import AgyAdapter
+from tests._helpers import patch_unpaused_team
 
 
 class AgyWorkerSplitTests(unittest.TestCase):
@@ -36,7 +37,7 @@ class AgyWorkerSplitTests(unittest.TestCase):
         self.assertNotIn("pm", team)
         self.assertEqual(team["pm_by_main_cli"]["antigravity"], "antigravity")
         self.assertEqual(team["pm_by_main_cli"]["agy"], "agy_worker")
-        self.assertEqual(team["policies"]["pm_direct_author_by_main_cli"], {})
+        self.assertEqual(team["policies"]["pm_direct_author_by_main_cli"], {"chatgpt": "codex", "codex": "codex"})
         self.assertNotIn("antigravity", team["review_candidates"])
         self.assertIn("agy_worker", team["review_candidates"])
 
@@ -105,6 +106,31 @@ class AgyWorkerSplitTests(unittest.TestCase):
                     )
             # Cross-family review (agy_worker reviewing deepseek) MUST pass
             self.assertTrue(gate.check_role("deepseek", "agy_worker", pm="antigravity")["ok"])
+
+    def test_agy_one_shot_preserves_add_dir_and_effective_prompt(self) -> None:
+        patch_unpaused_team(self, headless=True)
+        extra = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        expected_prompt = dispatch._finalize_dispatch_prompt(
+            "agy_rw", "p", task_kind="code", team=dispatch.load_team(),
+        )
+        with patch.dict(os.environ, {"COWORK_ACTIVE_PM": "antigravity"}), \
+             patch.object(sessions, "get_active_main", return_value=None), \
+             patch.object(dispatch, "resolve_bin", return_value="/fake/agy"), \
+             patch.object(
+                 dispatch, "_run_command",
+                 return_value=Mock(returncode=0, stdout="ok", stderr=""),
+             ) as run:
+            result = dispatch.dispatch_cli(
+                "agy_rw", "p", add_dirs=[str(extra)], reviewer="deepseek",
+                task_kind="code", task_profile="development", terminal=False,
+            )
+        self.assertEqual(result, "ok")
+        cmd = run.call_args.args[0]
+        add_index = cmd.index("--add-dir")
+        self.assertEqual(cmd[add_index + 1], str(extra))
+        print_index = cmd.index("--print")
+        self.assertEqual(cmd[print_index + 1], expected_prompt)
+        self.assertTrue(cmd[print_index + 1].endswith("p" + dispatch._ANNOTATION_CONSTRAINT))
 
     def test_worker_mode_and_interactive_resume_flags(self) -> None:
         team = config.load_team()

@@ -46,7 +46,7 @@ def _load_mcp(test):
 
 class DispatchTests(unittest.TestCase):
     def setUp(self):
-        patch_unpaused_team(self, headless=True, pm="deepseek")  # Codex is a worker in this scenario.
+        patch_unpaused_team(self, headless=True, pm="deepseek")
         self.quota_temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.quota_temp.cleanup)
         patcher = patch.object(dispatch.quota, "COOLDOWN_FILE", Path(self.quota_temp.name) / "quota.json")
@@ -356,7 +356,7 @@ class DispatchTests(unittest.TestCase):
 
 class McpAsyncDispatchTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        patch_unpaused_team(self, headless=True, pm="deepseek")  # Codex is a worker in this scenario.
+        patch_unpaused_team(self, headless=True, pm="deepseek")
 
     async def test_worker_budget_preflight(self):
         from cowork import mcp_server as m

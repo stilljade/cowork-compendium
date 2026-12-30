@@ -46,16 +46,19 @@ class Parser(argparse.ArgumentParser):
 _SYNTAX_CACHE: dict[tuple[str, int, int, int, int], str | None] = {}
 
 
-_FINGERPRINT_UNTRACKED_PREFIXES = (b"src/", b"tests/", b"config/", b"tools/")
+_FINGERPRINT_UNTRACKED_PREFIXES = (b"src/", b"tests/", b"config/", b"tools/", b"scripts/", b".agents/skills/", b"skills/")
 _FINGERPRINT_UNTRACKED_FILES = frozenset({b"manage.py"})
 
 
 def workspace_fingerprint(root: Path = ROOT) -> dict[str, Any] | None:
     """Hash tracked worktree changes and untracked core source/config/test files without updating the git index."""
-    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    env = dict(PATH=os.defpath, LC_ALL="C", GIT_OPTIONAL_LOCKS="0", GIT_CONFIG_GLOBAL=os.devnull,
+               GIT_CONFIG_NOSYSTEM="1", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_NO_REPLACE_OBJECTS="1")
     try:
         def git(*args: str) -> bytes:
-            return subprocess.check_output(["git", "-C", str(root), *args], env=env, stderr=subprocess.DEVNULL)
+            return subprocess.check_output(["git", "-C", str(root), "-c", "core.fsmonitor=false",
+                                            "-c", "core.hooksPath=" + os.devnull, *args],
+                                           env=env, stderr=subprocess.DEVNULL, timeout=30)
         output = git("status", "--porcelain=v2", "--branch", "--untracked-files=all", "-z")
         records = output.split(b"\0")
         head = "(initial)"
@@ -92,7 +95,8 @@ def workspace_fingerprint(root: Path = ROOT) -> dict[str, Any] | None:
                 paths.add(fields[10])
             elif record.startswith(b"? "):
                 untracked = record[2:]
-                if untracked in _FINGERPRINT_UNTRACKED_FILES or untracked.startswith(_FINGERPRINT_UNTRACKED_PREFIXES):
+                if (untracked in _FINGERPRINT_UNTRACKED_FILES or untracked.startswith(_FINGERPRINT_UNTRACKED_PREFIXES)
+                        or untracked.lower().endswith((b".py", b".sh", b".bash", b".zsh", b".js", b".ts", b".rb", b".swift"))):
                     paths.add(untracked)
             i += 1
         if head == "(initial)":
@@ -143,12 +147,14 @@ def status(main_cli: str | None = None, main_session_id: str | None = None) -> d
     dynamic_low = quota_snap.get("low_quota") if isinstance(quota_snap.get("low_quota"), dict) else {}
     member_modes = quota_snap.get("member_modes") if isinstance(quota_snap.get("member_modes"), dict) else {}
     dynamic_paused = quota_snap.get("paused_members") if isinstance(quota_snap.get("paused_members"), dict) else {}
-    paused_map = quota.effective_paused_members(team, dynamic_paused=dynamic_paused)
+    entry = resolve_main_cli(main_cli, main_session_id)
+    active_pm = resolve_active_pm(team, main_cli=entry, required=False)
+    paused_map = quota.effective_paused_members(team, dynamic_paused=dynamic_paused, active_pm=active_pm)
     paused_members = {ident: info["reason"] for ident, info in paused_map.items()}
     low_map = quota.effective_low_quota(team, dynamic_low=dynamic_low)
     low_quota_members = {ident: _format_low_quota_note(info) for ident, info in low_map.items()}
     members_availability = quota.member_availability(
-        team, cooldowns=active_cooldowns, dynamic_low=dynamic_low, dynamic_paused=dynamic_paused,
+        team, active_pm=active_pm, cooldowns=active_cooldowns, dynamic_low=dynamic_low, dynamic_paused=dynamic_paused,
     )
     for ident, mode_info in member_modes.items():
         if ident in members_availability and isinstance(mode_info, dict):
@@ -172,8 +178,6 @@ def status(main_cli: str | None = None, main_session_id: str | None = None) -> d
                 members_availability[ident]["active_mode"] = active_entry
     routing_live = quota.live_routing(team, availability=members_availability)
     review_live = quota.live_review_candidates(team, availability=members_availability)
-    entry = resolve_main_cli(main_cli, main_session_id)
-    active_pm = resolve_active_pm(team, main_cli=entry, required=False)
     _, pm_direct_mode = (
         quota.extract_member_mode_slots(active_pm, member_modes.get(active_pm))
         if active_pm
@@ -257,6 +261,18 @@ def _discover_test_targets() -> list[str]:
     return targets
 
 
+class _CheckBinding(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        groups = getattr(namespace, self.dest, None) or []
+        if self.nargs == 2:
+            groups.append((tuple(values), []))
+        elif groups:
+            groups[-1][1].append(values)
+        else:
+            raise argparse.ArgumentError(self, "--delivery-file must follow --bind TASK_ID ATTEMPT_ID")
+        setattr(namespace, self.dest, groups)
+
+
 def check() -> dict[str, Any]:
     started = time.perf_counter()
     result = status()
@@ -305,8 +321,12 @@ def check() -> dict[str, Any]:
     result["tests"] = {
         "runner": "unittest",
         "files": len(test_files),
+        "ran": test_result.testsRun if test_result is not None else 0,
         "returncode": test_returncode,
         "skipped": skipped,
+        "failures": len(test_result.failures) if test_result is not None else 0,
+        "errors": len(test_result.errors) if test_result is not None else 0,
+        "unexpected_successes": len(test_result.unexpectedSuccesses) if test_result is not None else 0,
         "output": output.getvalue(),
         "stderr": stderr.getvalue(),
     }
@@ -1178,10 +1198,12 @@ def pack_context(
 
 def _gate_error_hint(cmd: str | None, reason: str) -> str:
     text = reason.lower()
+    if "仅在担任当前 PM 时启用" in reason:
+        return "桌面端只在担任 PM 时启用。独立 AGY 通过 agy_worker 调度。"
     if "is paused" in text or "已暂停" in text:
         return "该成员已暂停。可改派其他可用成员，或通过 `manage.py member on <member>` 恢复启用。"
     if "verification evidence" in text:
-        return "重新运行验证，把通过的 JSON 写入非空常规文件（不要用软链），再通过 --verify-evidence 传入。"
+        return "代码交付请运行 manage.py check --json --bind TASK_ID ATTEMPT_ID --delivery-file FILE，以返回的 verify_evidence 路径传入 --verify-evidence，并匹配原任务、派单及完整文件组。"
     if "authentication or captcha" in text:
         return "停止派单并报告认证或验证码问题。"
     if "same-family" in text or "author and reviewer must differ" in text:
@@ -1216,6 +1238,7 @@ def _build_gate_parser() -> Parser:
             p.add_argument("--platform", choices=gate.PLATFORMS, default="generic")
             p.add_argument("--task-kind", required=True, choices=gate.KINDS)
             p.add_argument("--web-receipt")
+            p.add_argument("--delivery-file", dest="delivery_files", action="append", help="实际交付文件，可重复指定")
             p.add_argument("--require-matching-fingerprint", action="store_true")
             p.add_argument("--task-id", help="Defaults to the task directory name unless attempt-id is supplied")
             p.add_argument("--attempt-id", help="Exact dispatch attempt for acceptance attribution")
@@ -2623,6 +2646,11 @@ def main(argv: list[str] | None = None) -> int:
     ):
         p = sub.add_parser(name, help=help_text)
         p.add_argument("--json", action="store_true")
+        if name == "check":
+            p.add_argument("--bind", nargs=2, metavar=("TASK_ID", "ATTEMPT_ID"), dest="bindings",
+                           action=_CheckBinding, help="开始一组交付绑定，可重复；通过后返回一小时有效的 verify_evidence")
+            p.add_argument("--delivery-file", metavar="FILE", dest="bindings", action=_CheckBinding,
+                           help="追加本组工作区交付文件，可重复")
         if name == "init":
             p.add_argument("--dry-run", action="store_true", help="仅扫描并展示已有/推荐 CLI 清单，不修改 config/team.json")
             p.add_argument("--yes", "-y", action="store_true", help="非交互模式：自动启用本机已安装 CLI 并隐藏未安装 CLI")
@@ -2859,6 +2887,9 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             if args.out:
                 result = {k: v for k, v in result.items() if k != "content"}
+        elif args.bindings:
+            from .verification import run
+            result = run(args.bindings)
         else:
             result = check()
     except (ValueError, OSError, UnicodeError, TypeError, RuntimeError) as exc:

@@ -388,13 +388,13 @@ class AWSQuickDispatchResumeTests(unittest.TestCase):
         self.assertEqual(first_cmd[first_cmd.index("--thinking") + 1], "medium")
         self.assertEqual(first_cmd.count("--json"), 1)
         self.assertNotIn("--conversation-id", first_cmd)
-        self.assertEqual(first_cmd[-1], "第一轮调研")
+        self.assertEqual(first_cmd[-1], "第一轮调研" + dispatch._ANNOTATION_CONSTRAINT)
 
         self.assertEqual(second_cmd[second_cmd.index("--mode") + 1], "balanced")
         self.assertEqual(second_cmd[second_cmd.index("--thinking") + 1], "medium")
         self.assertEqual(second_cmd[second_cmd.index("--conversation-id") + 1], "conv-e2e-123")
         self.assertEqual(second_cmd.count("--json"), 1)
-        self.assertEqual(second_cmd[-1], "第二轮续接")
+        self.assertEqual(second_cmd[-1], "第二轮续接" + dispatch._ANNOTATION_CONSTRAINT)
 
         record = sessions.get_task_session("aq-task-1", worker="aws_quick")
         self.assertIsNotNone(record)
@@ -448,7 +448,7 @@ class AWSQuickDispatchResumeTests(unittest.TestCase):
             if tok == "--attach" and idx + 1 < len(cmd)
         ]
         self.assertEqual(attach_pairs, [str(file_a), str(dir_b)])
-        self.assertEqual(cmd[-1], "请分析这两个附件")
+        self.assertEqual(cmd[-1], "请分析这两个附件" + dispatch._ANNOTATION_CONSTRAINT)
 
         # String instead of sequence should be rejected
         with self.assertRaisesRegex(ValueError, "attach_paths 必须是路径序列"):

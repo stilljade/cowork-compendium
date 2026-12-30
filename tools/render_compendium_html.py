@@ -82,9 +82,9 @@ def load_cooldowns(now: datetime | None = None) -> dict[str, dict[str, Any]]:
     return quota.list_cooldowns(path=_resolve_quota_path(), now=now, prune=False)['active']
 
 
-def _apply_dynamic_pauses(team: dict[str, Any], *, quota_path: Path | None = None) -> dict[str, Any]:
+def _apply_dynamic_pauses(team: dict[str, Any], *, active_pm: str | None, quota_path: Path | None = None) -> dict[str, Any]:
     target = _resolve_quota_path(quota_path)
-    paused_map = quota.effective_paused_members(team, path=target)
+    paused_map = quota.effective_paused_members(team, path=target, active_pm=active_pm)
     merged = copy.deepcopy(team)
     for mid, cfg in merged['members'].items():
         if not isinstance(cfg, dict) or cfg.get('hidden') is True:
@@ -370,19 +370,19 @@ def collaboration(team, pm, direct):
     leader = label(name(team['members'][pm])) if pm in team['members'] else '当前主会话 PM'
     role = '主会话直接主写' if direct else '分派一名主写'
     return flow(f'''
-    request([收到需求]) --> clear{{目标和验收明确吗？}}
+    request([收到需求]) --> entry[读取入口规则并声明主会话] --> clear{{目标和验收明确吗？}}
     clear -->|否| ask[澄清一个问题] --> clear
-    clear -->|是| scope{{需拍板吗？}}
-    scope -->|完整需求、跨模块或改价| confirm[等待确认] --> simple
-    scope -->|否| simple{{步骤确定、低返工且无外部影响？}}
-    simple -->|是| solo[单兵执行] --> verify
-    simple -->|否| team[团队协作：查可用性、声明主会话]
+    clear -->|是| scope[核对实时状态与授权] --> simple{{pm decide 是否需要团队复核？}}
+    simple -->|否| solo[单兵执行或本地脚本] --> localCheck[实测用户路径并核对结果] --> deliver
+    simple -->|是| team[指定跨家族复核人]
     team --> card["{leader} 拆一张任务卡"] --> gate{{人员与门禁通过？}}
     gate -->|否| block[报告阻塞，确认处理]:::mark --> gate
     gate -->|是| work["{role}"] --> done{{执行成功？}}
-    done -->|否| swap{{有其他可用成员？}}
-    swap -->|有| replace[核对失败原因再换方法或换人] --> gate
-    swap -->|无| backup[凭授权和证据核验 PM 兜底资格] --> approved{{允许接手？}}
+    done -->|否| swap{{成员暂停或额度冷却？}}
+    swap -->|否| repair[先复现并修复故障] --> gate
+    swap -->|是| replace[gate check-skip 核实状态] --> other{{有其他可用成员？}}
+    other -->|有| gate
+    other -->|无| backup[凭授权和证据核验 PM 兜底资格] --> approved{{允许接手？}}
     approved -->|否| block
     approved -->|是| rescue[记录角色切换并执行] --> review
     done -->|是| review[排除本人、同家族和不可用成员]
@@ -396,7 +396,7 @@ def collaboration(team, pm, direct):
     changed -->|是| limit
     changed -->|否| verify
     accepted -->|是| deliveryGate["gate check-delivery 校验交付门禁与 attempt-id"] --> deliver([一次交付：结论、证据、未覆盖]):::mark
-    ''', '任务卡写清目标、边界、产物、验收、停止条件和负责人。用 pm board 核对进度和返工成本。交付须提供 brief.md、作者日志和复核文件，可用 pm export-thread 导出可选的 thread.md。同一文件一人写，PM 不自调 CLI。Gemini.app / Pi 入口Gemini Pi可兼任主写，仍须跨家族只读复核。')
+    ''', '任务卡写清目标、边界、产物、验收、停止条件和负责人。用 pm board 核对进度和返工成本。交付须提供 brief.md、作者日志和复核文件，可用 pm export-thread 导出可选的 thread.md。同一文件一人写，PM 不自调 CLI。当前会话主写资格按入口确定，团队交付须跨家族独立复核。')
 
 
 def session_flow():
@@ -464,7 +464,7 @@ def route_flow(team, owners):
         channels = routes.get(task, [])
         if not channels:
             continue
-        lines.append(f'kind -->|{TASK[task]}| {task}Role["团队态由Gemini Pi主写 + 跨家族复核"] --> {task}["首选 {channel(channels[0])}"] --> media')
+        lines.append(f'kind -->|{TASK[task]}| {task}Role["按配置选择视觉渠道并跨家族复核"] --> {task}["首选 {channel(channels[0])}"] --> media')
         others = '、'.join(map(channel, channels[1:]))
         if others:
             lines.append(f'{task}Role -->|直接选择| {task}Direct["直接选择 {others}"] --> media')
@@ -502,13 +502,13 @@ def model_flow(team):
                   'allowed -->|是| override[指定项优先，其他项按任务匹配] --> matchTask',
                   'custom -->|否| matchTask{未指定项有任务规则？}',
                   'matchTask -->|有| routed[采用任务预设配置]', 'matchTask -->|无| fallback[沿用成员默认预设]',
-                  'routed --> diagnosis["验收历史仅用于只读诊断"]',
+                  'routed --> diagnosis["自动路由在证据不足时保留预设"]',
                   'fallback --> diagnosis',
                   'diagnosis --> budget[自动最高 high 且不超过成员上限]',
                   'budget --> autoModel{gemini-flash？}', 'autoModel -->|是| omit[不传独立思考参数] --> run',
                   'autoModel -->|否| run([按最终配置执行])', 'allowed -->|显式 xhigh 或 max| blocked[无可信授权，中台拒绝]:::mark'])
     return flow('\n'.join(lines),
-                BUDGET_POLICY + '图下表格为各成员常规任务预设值；验收历史仅用于只读诊断，交互式续接保留原会话模型/深度（长篇叙事任务除外）。细分任务见成员详情。',
+                BUDGET_POLICY + '图下表格为各成员常规任务预设值。自动路由综合任务风险、可验证性与历史实测结果。交互式续接保留原会话模型/深度（长篇叙事任务除外）。细分任务见成员详情。',
                 '<div class="model-rules">' + ''.join(rules) + '</div>')
 
 
@@ -577,8 +577,8 @@ def advanced(team, guide, ids, entry, pm, current, total, turns):
                            'worker_effort_levels', 'fast_mode', 'model_by_task_kind',
                            'effort_by_task_kind', 'task_profiles') if key in member['web']}
         public['members'][mid] = item
-    summaries = {'dispatch': '先查可用性，再声明主会话。团队任务只指定一位主写。',
-                 'gates': '不得自审或同家族互审。PM 兜底主写需要授权和证据。',
+    summaries = {'dispatch': '先声明主会话并核对实时状态，再运行 pm decide。团队任务只指定一位主写。',
+                 'gates': '团队交付须跨家族复核。代码和脚本用 check --bind 绑定任务、派单和实际交付文件。',
                  'autonomy': '只读检查可直接执行；提交、推送和发布须单独授权。',
                  'delivery': '说明结论、分工、验证证据与未覆盖项。',
                  'references': '公域内容按平台规范调研与审稿。',
@@ -596,7 +596,10 @@ def advanced(team, guide, ids, entry, pm, current, total, turns):
 def render_html(team: dict[str, Any], guide: dict[str, Any], bindings: dict[str, Any], *,
                 generated: str | None = None, cooldowns: dict[str, Any] | None = None,
                 now: datetime | None = None) -> str:
-    team = _apply_dynamic_pauses(team)
+    owners = channel_owners(team['members'])
+    entry, current, total, turns = session_summary(bindings, owners)
+    pm = resolve_active_pm(team, main_cli=entry, required=False)
+    team = _apply_dynamic_pauses(team, active_pm=pm)
     members = team['members']
     if cooldowns is None:
         cooldowns = load_cooldowns(now)
@@ -604,9 +607,6 @@ def render_html(team: dict[str, Any], guide: dict[str, Any], bindings: dict[str,
         mid for mid in dict.fromkeys([*ORDER, *members])
         if members.get(mid, {}).get('cli') and members.get(mid, {}).get('hidden') is not True
     ]
-    owners = channel_owners(members)
-    entry, current, total, turns = session_summary(bindings, owners)
-    pm = resolve_active_pm(team, main_cli=entry, required=False)
     direct = bool(pm) and team.get('policies', {}).get('pm_direct_author_by_main_cli', {}).get(entry) == pm
     cards, panels = member_views(team, ids, pm, direct, current, total, cooldowns)
     folds = tools_view(team, ids, cooldowns) + mechanisms(team, owners, pm, direct, current, total, turns)

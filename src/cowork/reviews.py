@@ -44,24 +44,6 @@ _DEEPSEEK_JOB_FIELDS = frozenset({
 })
 
 
-def _review_attempt_role(
-    member: str,
-    *,
-    task_kind: str | None = None,
-    source: str | None = None,
-    kind: str | None = None,
-) -> str:
-    if kind == "deepseek":
-        return "reviewer"
-    if (
-        member in ("codex_ro", "deepseek_ro")
-        or task_kind in ("doc_review", "second_opinion")
-        or source in ("dispatch_deepseek", "codex_review")
-    ):
-        return "reviewer"
-    return "author"
-
-
 def _active_state_dir() -> Path:
     if STATE_DIR != _config.STATE_DIR:
         return STATE_DIR
@@ -287,7 +269,11 @@ def _spawn_job(payload_data: dict, limit: int | None, full_error: str = "后台�
                 state_dir = _active_state_dir()
                 if state_dir != _config.STATE_DIR:
                     env["COWORK_STATE_DIR"] = str(state_dir)
-                env["COWORK_QUOTA_FILE"] = str(quota.COOLDOWN_FILE)
+                target = quota._path(None)
+                if target.resolve() == quota._DEFAULT_COOLDOWN_FILE.resolve():
+                    env.pop("COWORK_QUOTA_FILE", None)
+                else:
+                    env["COWORK_QUOTA_FILE"] = str(target)
                 attempt_id = payload_data.get("attempt_id") if isinstance(payload_data, dict) else None
                 if attempt_id:
                     env["COWORK_JOB_ATTEMPT_ID"] = attempt_id
@@ -482,11 +468,9 @@ def start_job(kind: str, **request) -> dict:
         request=request,
         prompt_text=prompt_text,
         source=source,
-        role=_review_attempt_role(
-            member_for_budget,
-            task_kind=request.get("task_kind"),
-            source=source,
-            kind=kind,
+        role="reviewer" if kind == "deepseek" else _dispatch._attempt_role(
+            member_for_budget, task_kind=request.get("task_kind"),
+            source=source, reviewer=request.get("reviewer"),
         ),
         payload={"kind": kind, "request": request},
         limit=limit,

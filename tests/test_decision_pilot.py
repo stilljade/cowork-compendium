@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from tests import pilot_scripts
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -18,7 +19,7 @@ if str(REPO_ROOT / "src") not in sys.path:
 
 from cowork import budget  # noqa: E402
 
-SCRIPT_PATH = REPO_ROOT / ".agents" / "skills" / "code-first-ops" / "scripts" / "decision_pilot.py"
+SCRIPT_PATH = pilot_scripts() / "decision_pilot.py"
 
 
 def _write_brief(root: Path, task_id: str) -> Path:

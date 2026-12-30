@@ -78,7 +78,7 @@ class InitAutoDiscoverTests(unittest.TestCase):
         self.assertIn("codex", [m["id"] for m in res["hidden"]])
 
         loaded = config.load_team(self.team_path)
-        self.assertNotIn("pm", loaded)  # No static fallback PM written to team.json
+        self.assertNotIn("pm", loaded)
         self.assertTrue(loaded["members"]["codex"].get("hidden"))
         self.assertTrue(loaded["members"]["codex"].get("paused"))
         self.assertTrue(loaded["members"]["grok"].get("hidden"))

@@ -63,13 +63,13 @@ class CompendiumTest(unittest.TestCase):
         page = self.render()
         graphs = [html.unescape(s) for s in re.findall('<template>(.*?)</template>', page, re.S)]
         expected = [
-            ('单兵执行', '核对失败原因再换方法或换人', '同一假设连修两次', 'pm reject', 'gate check-delivery'),
+            ('pm decide', '单兵执行', '先复现并修复故障', 'gate check-skip', '同一假设连修两次', 'pm reject', 'gate check-delivery'),
             ('一次性派单', 'Gemini Pi必传 task_id', 'fresh_session=True', 'Codex / Claude / Gemini Pi / Antigravity',
              '按最后使用时间保留 14 天', '超时或其他失败'),
             ('Google Flow', '直接选择 ChatGPT Web', '不可从 Google Flow 自动降级', '视频禁止降级',
-             '认证或人工验证', '本地脚本', '团队态由Gemini Pi主写 + 跨家族复核'),
+             '认证或人工验证', '本地脚本', '按配置选择视觉渠道并跨家族复核'),
             ('Claude', 'Codex', 'AGY', 'Gemini Pi', 'DeepSeek', '固定 deepseek-reasoner', '拒绝无效覆盖',
-             '验收历史仅用于只读诊断', '交互式续接保留原会话模型/深度（长篇叙事任务除外）'),
+             '自动路由在证据不足时保留预设', '交互式续接保留原会话模型/深度（长篇叙事任务除外）'),
             ('当前会话绑定统计', '冷启动与续接用量', '可比用量、耗时与验收记录才是收益证据'),
         ]
         self.assertEqual(len(graphs), len(expected))
@@ -78,7 +78,13 @@ class CompendiumTest(unittest.TestCase):
                 self.assertIn(term, graph)
             self.assertIn('-->|', graph)
         self.assertNotIn('已审两轮', graphs[0])
-        self.assertIn('Gemini.app / Pi 入口Gemini Pi可兼任主写，仍须跨家族只读复核', page)
+        self.assertIn('当前会话主写资格按入口确定，团队交付须跨家族独立复核', page)
+        self.assertIn('Codex · 兼任主写', page)
+        self.assertNotIn('Gemini Pi · 兼任主写', page)
+        for entry in ('chatgpt', 'codex', 'antigravity', 'agy'):
+            scenario = self.render({'active_main': {'main_cli': entry, 'main_session_id': 'demo'}, 'bindings': {}})
+            self.assertEqual('主会话直接主写' in scenario, entry in ('chatgpt', 'codex'), entry)
+            self.assertEqual('Antigravity App · Antigravity 担任 PM' in scenario, entry == 'antigravity')
         self.assertNotIn('只重建一次', graphs[1])
         self.assertIn('预设值', page)
         self.assertNotIn('Gemini Pi 两轮回取暗号', graphs[4])

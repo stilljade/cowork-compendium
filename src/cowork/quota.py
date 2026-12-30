@@ -505,7 +505,7 @@ def _now(value: datetime | None) -> datetime:
 
 def _path(path: Path | None) -> Path:
     override = os.environ.get("COWORK_QUOTA_FILE")
-    target = Path(override) if override else (Path(path) if path is not None else COOLDOWN_FILE)
+    target = Path(path) if path is not None else (Path(override) if override else COOLDOWN_FILE)
     target = target.absolute()
     # Reject symlinks in every existing component, including parent directories.
     cursor = Path(target.anchor)
@@ -607,6 +607,8 @@ def _write_full_state(
     paused_members: dict[str, Any] | None = None,
 ) -> None:
     target = _path(target)
+    if _is_test_runner_unisolated(target):
+        raise ValueError("测试不得写入中台实际额度文件")
     payload: dict[str, Any] = {"cooldowns": cooldowns}
     if low_quota:
         payload["low_quota"] = low_quota
@@ -1559,6 +1561,7 @@ def effective_paused_members(
     *,
     path: Path | None = None,
     dynamic_paused: dict[str, Any] | None = None,
+    active_pm=_KEEP,
 ) -> dict[str, dict[str, Any]]:
     resolved_team = load_team() if team is None else team
     if dynamic_paused is None:
@@ -1600,6 +1603,15 @@ def effective_paused_members(
                 "source": "config",
                 "updated_at": None,
             }
+    restricted = resolved_team.get("policies", {}).get("pm_only_members", ())
+    if restricted and active_pm is _KEEP:
+        from .config import resolve_main_cli
+        active_pm = os.environ.get("COWORK_ACTIVE_PM")
+        if active_pm is None:
+            active_pm = resolved_team.get("pm_by_main_cli", {}).get(resolve_main_cli(None, None))
+    for ident in restricted:
+        if ident != active_pm and ident in resolved_team["members"]:
+            merged.setdefault(ident, dict(paused=True, reason="仅在担任当前 PM 时启用", source="pm_policy", updated_at=None))
     return merged
 
 
@@ -1609,11 +1621,12 @@ def is_member_paused(
     *,
     path: Path | None = None,
     dynamic_paused: dict[str, Any] | None = None,
+    active_pm=_KEEP,
 ) -> tuple[bool, str]:
     resolved_team = load_team() if team is None else team
     canonical = _canonical(member, resolved_team)
     paused_map = effective_paused_members(
-        resolved_team, path=path, dynamic_paused=dynamic_paused,
+        resolved_team, path=path, dynamic_paused=dynamic_paused, active_pm=active_pm,
     )
     info = paused_map.get(canonical)
     if info is not None:
@@ -1657,6 +1670,8 @@ def _apply_member_pause(
         prev_map = effective_paused_members(resolved_team, dynamic_paused=paused_records)
         previous_paused = canonical in prev_map
         target_paused = (not previous_paused) if paused is None else paused
+        if not target_paused and prev_map.get(canonical, {}).get("source") == "pm_policy":
+            raise ValueError("该成员仅在担任当前 PM 时启用")
 
         if target_paused is False and is_hidden:
             raise ValueError(
@@ -1944,6 +1959,7 @@ def active_avoid_window(member_cfg: dict[str, Any], *, now: datetime | None = No
 
 def member_availability(team: dict[str, Any] | None = None, *, path: Path | None = None,
                         now: datetime | None = None,
+                        active_pm=_KEEP,
                         cooldowns: dict[str, Any] | None = None,
                         dynamic_low: dict[str, Any] | None = None,
                         dynamic_paused: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
@@ -1963,7 +1979,7 @@ def member_availability(team: dict[str, Any] | None = None, *, path: Path | None
             raw_paused = snapshot.get("paused_members")
             dynamic_paused = raw_paused if isinstance(raw_paused, dict) else {}
     paused_map = effective_paused_members(
-        resolved_team, path=path, dynamic_paused=dynamic_paused,
+        resolved_team, path=path, dynamic_paused=dynamic_paused, active_pm=active_pm,
     )
     low_map = effective_low_quota(resolved_team, dynamic_low=dynamic_low)
     result: dict[str, dict[str, Any]] = {}
@@ -2262,11 +2278,44 @@ DEFAULT_AUTO_COOLDOWN_MINUTES = 60
 _MIN_AUTO_COOLDOWN_MINUTES = 5
 _MAX_AUTO_COOLDOWN_DAYS = 7
 
+_QUOTA_EXHAUSTED_PATTERN = re.compile(
+    r"\b(?:quota(?:[_\s-]+exhausted|\s+(?:is|has\s+been)\s+exhausted)|out\s+of\s+quota)\b",
+    re.IGNORECASE,
+)
+_NEGATED_QUOTA_PREFIX_RE = re.compile(
+    r"(?:^|[\s(\[{,:;])(?:not|no|never|without|cannot|can['’]t|won['’]t|don['’]t|doesn['’]t|didn['’]t|isn['’]t|aren['’]t|wasn['’]t|hasn['’]t|haven['’]t|non[-_])"
+    r"(?:\s+(?:a|an|the|this|that|your|our|my|any|account|google|gemini|openai|grok|api|daily|monthly|weekly|usage|model|http(?:/\d(?:\.\d)?)?|status(?:_?code)?|error(?:_?code)?|429:?))*\s*$",
+    re.IGNORECASE,
+)
+_NEGATED_ZH_PREFIX_RE = re.compile(
+    r"(?:未曾|并未|尚未|不曾|不再|并非|不是|没有|不存在|暂无|并无|无需|不会|未|没)"
+    r"(?:出现|发生|遇到|命中|达到|产生)?\s*$"
+)
 _QUOTA_EXHAUSTION_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?:http\s*status\s*:?\s*|status[\"']?\s*[:=]\s*|\berror_code[\"']?\s*[:=]\s*|\b)429\b[^.\n]{0,80}(?:too\s+many|rate|limit|quota|credit|额度|限流)", re.IGNORECASE),
-    re.compile(r"\b(?:http\s*429|429\s+too\s+many\s+requests)\b", re.IGNORECASE),
+    re.compile(
+        r"(?:http(?:/\d(?:\.\d)?)?\s*(?:status(?:\s*code)?\s*:?\s*)?|(?:http_?)?status(?:_?code)?[\"']?\s*[:=]\s*|\berror(?:_?code)?[\"']?\s*[:=\s]\s*|\bcode[\"']?\s*[:=]\s*)429\b"
+        r"[^.\n]{0,80}(?:too\s+many|rate[_\s-]?limit|usage\s+limit|quota|credit|exhausted|exceeded|额度|限流|超限)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:\b(?:http(?:/\d(?:\.\d)?)?\s*429|429\s*(?:[:\-—]\s*)?(?:too\s+many\s+requests|rate[_\s-]?limit(?:ed|\s+exceeded)?|resource[_\s-]?exhausted|quota[_\s-]?(?:exceeded|exhausted)))\b"
+        r"|\b429\s*(?:[:\-—]\s*)?(?:额度已用尽|额度不足|触发限流|限流))",
+        re.IGNORECASE,
+    ),
     re.compile(r"you(?:'|’)ve\s+hit\s+your\s+usage\s+limit", re.IGNORECASE),
-    re.compile(r"\b(?:usage\s+limit(?:\s+reached|\s+exceeded)?|rate[_\s-]?limit[_\s-]?exceeded|quota[_\s-]?exceeded|insufficient[_\s-]?quota|resource[_\s-]?exhausted|too\s+many\s+requests)\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:"
+        r"(?:hit|reached|exceeded)\s+(?:your\s+|the\s+)?usage\s+limit"
+        r"|usage[_\s-]+limit(?:\s+(?:is|has\s+been))?[_\s-]+(?:reached|exceeded|exhausted)"
+        r"|rate[_\s-]?limit[_\s-]?exceeded"
+        r"|quota[_\s-]?exceeded"
+        r"|insufficient[_\s-]?quota"
+        r"|resource[_\s-]?exhausted"
+        r"|too\s+many\s+requests"
+        r")\b",
+        re.IGNORECASE,
+    ),
+    _QUOTA_EXHAUSTED_PATTERN,
     re.compile(r"\b(?:insufficient\s+balance|balance\s+is\s+insufficient|out\s+of\s+credits|credits?\s+exhausted|credit\s+limit\s+exceeded)\b", re.IGNORECASE),
     re.compile(r"(?:429\s*额度已用尽|额度已用尽|额度不足|余额不足|超出配额|配额已用尽|触发限流|请求频率超限|调用额度已耗尽)"),
 )
@@ -2291,11 +2340,7 @@ _CLOCK_RESET_RE = re.compile(
 
 
 def _is_test_runner_unisolated(path: Path | None) -> bool:
-    if (
-        path is not None
-        or os.environ.get("COWORK_QUOTA_FILE")
-        or COOLDOWN_FILE != _DEFAULT_COOLDOWN_FILE
-    ):
+    if _path(path).resolve() != _DEFAULT_COOLDOWN_FILE.resolve():
         return False
     if _TEST_SUITE_ACTIVE or "pytest" in sys.modules:
         return True
@@ -2315,8 +2360,10 @@ def detect_quota_exhaustion(text: str | None) -> str | None:
     if "处于额度冷却期" in text or "已自动登记" in text:
         return None
     for pattern in _QUOTA_EXHAUSTION_PATTERNS:
-        match = pattern.search(text)
-        if match:
+        for match in pattern.finditer(text):
+            prefix = text[max(0, match.start() - 64):match.start()]
+            if _NEGATED_QUOTA_PREFIX_RE.search(prefix) or _NEGATED_ZH_PREFIX_RE.search(prefix):
+                continue
             snippet = " ".join(match.group(0).split())
             return snippet[:120]
     return None

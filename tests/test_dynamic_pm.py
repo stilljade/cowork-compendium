@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 import sys
@@ -24,24 +25,27 @@ class DynamicPMTests(unittest.TestCase):
     def test_status_role_dispatch(self):
         team = config.load_team()
         direct_map = team['policies'].get('pm_direct_author_by_main_cli', {})
-        self.assertEqual(direct_map, {})
-        # No static fallback PM: without an active session, status reports pm=None and gates fail closed.
+        self.assertEqual(direct_map, {'codex': 'codex', 'chatgpt': 'codex'})
         self.assertIsNone(cli.status()['pm'])
         with self.assertRaisesRegex(ValueError, '未声明当前主会话 PM'):
             gate.check_role('deepseek', 'codex')
         for entry, pm in (('claude', 'claude'), ('agy', 'agy_worker'), ('antigravity', 'antigravity'),
-                          ('codex', 'codex'), ('deepseek', 'deepseek'), ('gemini.app', 'gemini_pi'),
+                          ('codex', 'codex'), ('chatgpt', 'codex'), ('deepseek', 'deepseek'), ('gemini.app', 'gemini_pi'),
                           ('pi', 'gemini_pi')):
             with self.subTest(entry=entry):
                 self.active.return_value = (entry, 'test')
                 st = cli.status()
                 self.assertEqual(st['pm'], pm)
-                self.assertFalse(st['pm_direct_author_enabled'])
+                self.assertEqual(st['pm_direct_author_enabled'], entry in direct_map)
                 role_author, role_reviewer = ('codex', 'agy_worker') if pm == 'deepseek' else ('deepseek', 'codex')
                 self.assertEqual(gate.check_role(role_author, role_reviewer)['pm'], pm)
-                # PM strictly cannot author without explicit fallback reason + evidence
-                with self.assertRaisesRegex(ValueError, 'PM author'):
-                    gate.check_role(pm, 'codex' if pm == 'deepseek' else 'deepseek')
+                if entry in direct_map:
+                    self.assertTrue(gate.check_role(pm, 'deepseek')['ok'])
+                    with self.assertRaisesRegex(ValueError, 'same-family'):
+                        gate.check_role(pm, 'claude')
+                else:
+                    with self.assertRaisesRegex(ValueError, 'PM author'):
+                        gate.check_role(pm, 'codex' if pm == 'deepseek' else 'deepseek')
                 if pm != 'antigravity':
                     member = 'codex_ro' if pm == 'codex' else ('deepseek_ro' if pm == 'deepseek' else ('agy_ro' if pm == 'agy_worker' else pm))
                     with self.assertRaisesRegex(ValueError, 'PM author|self-CLI'):
@@ -50,9 +54,31 @@ class DynamicPMTests(unittest.TestCase):
         self.active.return_value = ('unknown', 'test')
         self.assertIsNone(cli.status()['pm'])
 
+    def test_desktop_is_enabled_only_as_active_pm(self):
+        for entry in ("chatgpt", "codex", "antigravity", "agy", "claude", "unknown"):
+            self.active.return_value = (entry, "thread")
+            status = cli.status()
+            self.assertEqual(status["members"]["antigravity"]["available"], entry == "antigravity")
+            self.assertTrue(status["members"]["agy_worker"]["available"])
+            self.assertEqual("antigravity" in status["paused_members"], entry != "antigravity")
+            if entry != "antigravity" and entry != "unknown":
+                for author, reviewer in (("antigravity", "deepseek"), ("deepseek", "antigravity")):
+                    with self.assertRaisesRegex(ValueError, "paused"):
+                        gate.check_role(author, reviewer)
+        self.active.return_value = ("codex", "thread")
+        other = cli.status(main_cli="antigravity", main_session_id="explicit")
+        self.assertTrue(other["members"]["antigravity"]["available"])
+        self.assertTrue(gate.check_skip_member("antigravity")["ok"])
+        with self.assertRaisesRegex(ValueError, "PM"):
+            cli.quota.set_member_paused("antigravity", False)
+        self.assertTrue(gate.check_role("agy_worker", "deepseek")["ok"])
+
     def test_direct_delivery_still_requires_independent_review(self):
         for name in ('brief.md', 'log', 'review'):
             (self.root / name).write_text('verified')
+        (self.root / 'result.py').write_text('value = 1')
+        verify = self.root / 'verify.json'
+        verify.write_text(json.dumps({'ok': True, 'tests': {'ran': 1, 'returncode': 0, 'skipped': 0}}))
         self.active.return_value = ('codex', 'old')
         for entry, expected_pm in (
             ('gemini.app', 'gemini_pi'),
@@ -67,14 +93,14 @@ class DynamicPMTests(unittest.TestCase):
             # Without fallback reason + evidence, PM direct delivery MUST be blocked
             with self.assertRaisesRegex(ValueError, 'PM author'):
                 gate.check_delivery(self.root, expected_pm, 'grok_ro', self.root / 'log',
-                                    self.root / 'review', 'code', **args)
-            # With explicit emergency fallback reason + evidence + cross-family review, delivery passes
-            self.assertTrue(gate.check_delivery(
-                self.root, expected_pm, 'grok_ro', self.root / 'log',
-                self.root / 'review', 'code',
-                fallback_reason='all_workers_unavailable', fallback_evidence=self.root / 'log',
-                **args,
-            )['ok'])
+                                    self.root / 'review', 'code', delivery_files=[self.root / 'result.py'],
+                                    verify_evidence=verify, **args)
+            fallback = dict(fallback_reason='all_workers_unavailable', fallback_evidence=self.root / 'log')
+            self.assertTrue(gate.check_role(expected_pm, 'grok_ro', **fallback, **args)['ok'])
+            with self.assertRaisesRegex(gate.GateInputError, 'trusted check'):
+                gate.check_delivery(self.root, expected_pm, 'grok_ro', self.root / 'log',
+                                    self.root / 'review', 'code', delivery_files=[self.root / 'result.py'],
+                                    verify_evidence=verify, **fallback, **args)
             for reviewer in ('antigravity', 'gemini_pi', 'agy_worker'):
                 with self.assertRaises(ValueError):
                     gate.check_role(

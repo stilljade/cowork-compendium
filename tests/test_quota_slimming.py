@@ -122,7 +122,7 @@ class QuotaSlimmingTests(unittest.TestCase):
                 st = cli.status(main_cli="antigravity", main_session_id="quota-test")
                 self.assertNotIn("codex", st["low_quota_members"])
                 self.assertFalse(st["pm_direct_author_enabled"])
-                self.assertFalse(cli.status(main_cli="codex", main_session_id="quota-test")["pm_direct_author_enabled"])
+                self.assertTrue(cli.status(main_cli="codex", main_session_id="quota-test")["pm_direct_author_enabled"])
 
         with tempfile.TemporaryDirectory() as tmp:
             for idx, mutate in enumerate([
@@ -280,6 +280,21 @@ class QuotaSlimmingTests(unittest.TestCase):
                 self.assertTrue(s_job.call_args.kwargs["include_diff"])
 
         asyncio.run(verify_mcp_forwarding())
+
+
+
+    def test_explicit_quota_file_wins_over_inherited_worker_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory).resolve() / "parent.json"
+            target = parent.with_name("isolated.json")
+            parent.write_text('{"cooldowns":{}}')
+            raw = parent.read_bytes()
+            with patch.dict(os.environ, COWORK_QUOTA_FILE=str(parent)), patch.object(quota, "_DEFAULT_COOLDOWN_FILE", parent), patch.object(quota, "_TEST_SUITE_ACTIVE", True):
+                quota.set_low_quota("deepseek", path=target)
+                self.assertIn("deepseek", json.loads(target.read_text())["low_quota"])
+                with self.assertRaisesRegex(ValueError, "实际额度文件"):
+                    quota.set_low_quota("codex")
+                self.assertEqual(parent.read_bytes(), raw)
 
 
 if __name__ == "__main__":

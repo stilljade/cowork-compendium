@@ -605,7 +605,7 @@ class RunningTakeoverTests(unittest.TestCase):
             def probe(argv, **kw):
                 if argv == ["ps", "-o", "command=", "-p", str(proc.pid)]:
                     return subprocess.CompletedProcess(argv, 0, command, "")
-                return real_run(argv, **kw)  # Preserve real ps stat= zombie checks on Linux.
+                return real_run(argv, **kw)
             return patch.object(cli.subprocess, "run", side_effect=probe)
         with command_probe("/usr/bin/python3 manage.py mcp-server --member codex"), \
              patch.object(cli, "_stop_worker") as stop:
@@ -863,7 +863,7 @@ class RunningTakeoverTests(unittest.TestCase):
         record_session = sessions.record_task_session
 
         def slow_record_session(*args, **kwargs):
-            time.sleep(0.25)  # Parent dispatch still holds the task lock during persistence.
+            time.sleep(0.25)
             return record_session(*args, **kwargs)
 
         script = (
