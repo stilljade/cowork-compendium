@@ -2,6 +2,27 @@
 
 本文件记录 Co-Work Compendium 的对外可见变更。版本号遵循语义化版本：破坏性架构升级或主要能力迭代为主版本，向后兼容的新增能力为次版本。
 
+## v3.2.0 — 并行验证引擎、强键 Swift 缓存、跨任务队列与全链路交付门禁
+
+### Added
+
+- 新增 4 进程 LPT 分片并行验证引擎（`check_engine.py`），支持 `manage.py check --workers 4 --json` 隔离并行执行与 `--workers 1` 串行复现，严格核验测试 ID 全集一致与 0 跳过，并兼容无 `.venv` 系统 Python 与 Python 3.9。
+- 新增透明强键 Swift 编译缓存（`swift_cache.py`），零改动冻结 HUD 代码与单测，基于双模式（`-typecheck` / `-O`）7 项强键与 HMAC/二进制摘要校验复用编译产物。
+- 新增跨独立任务空闲家族并发队列调度器（`queue_scheduler.py`），支持默认 6 槽并发、APFS 大小写/Unicode/inode 写范围锁、文件路径穿越防护、终态落盘与健康熔断联动。
+- 新增高风险 `contract.json` 可选可执行反例门禁（首次写前 `pre_write` 自动拦截 + 交付前 `post_write` 强制核验）与成员滑窗健康熔断（`health_circuit`，900 秒窗口连续 3 次错误/超时触发），并在 CLI、`auto_route` 与 MCP 工具全链路透传 `allow_health_override`。
+- 新增 P2 结构化交付契约、正交角色/权限与严格复核版本绑定，以及 P3 L0 预审门禁（`gate pre-review`）和返修原因分流（`pm reject --rework-type`）。
+
+### Changed
+
+- 包元数据、运行时版本、`doctor` 输出与双语 README 徽章统一升级为 `3.2.0`。
+- 外部验证目录彻底解耦，移除历史试点脚本依赖；规则墙与协作手册瘦身并保持自动同步零漂移。
+- `manage.py accept --run-check` 自动复用 `tools/.venv` 环境；全量测试扩展至 847 项通过、0 项跳过。
+
+### Fixed
+
+- 修复异步派单占槽与写锁冲突误记账触发健康熔断的问题，并将 SQLite 占槽准入前置至 `begin_dispatch` 之前。
+- 修复 `write_scopes` 目录被普通文件顶替时 `conflicts()` 抛 `NotADirectoryError` 阻塞其他排队任务的边界缺陷，并为账本错误清理增加异常保护。
+
 ## v3.1.0 — 双质量模式、四端无头瘦身、运行中接管与轻量更新提示
 
 ### Added

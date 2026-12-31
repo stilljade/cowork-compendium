@@ -4,7 +4,7 @@
 
 把多份 AI CLI 订阅接入同一条工作流，在原生 Swift 6 macOS HUD 或零构建实时 Web SSE 控制台跟踪每次执行，用代码级交付门禁落实跨模型家族盲审。
 
-[![Version](https://img.shields.io/badge/Version-3.1.0-2563eb)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-3.2.0-2563eb)](CHANGELOG.md)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab)](pyproject.toml)
 [![macOS HUD](https://img.shields.io/badge/macOS_HUD-Swift_6_Native-f05138)](#视觉画廊)
 [![MCP](https://img.shields.io/badge/MCP-Streamable_HTTP_%2F_stdio-475569)](#mcp)

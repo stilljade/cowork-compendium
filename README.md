@@ -4,7 +4,7 @@
 
 Coordinate multiple AI CLI subscriptions, track each run in a native Swift 6 macOS HUD or a zero-build live Web SSE console, and enforce cross-family blind review with code-level delivery gates.
 
-[![Version](https://img.shields.io/badge/Version-3.1.0-2563eb)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-3.2.0-2563eb)](CHANGELOG.md)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab)](pyproject.toml)
 [![macOS HUD](https://img.shields.io/badge/macOS_HUD-Swift_6_Native-f05138)](#visual-gallery)
 [![MCP](https://img.shields.io/badge/MCP-Streamable_HTTP_%2F_stdio-475569)](#mcp)
