@@ -144,6 +144,32 @@ class UsageAndCacheTests(unittest.TestCase):
         patch_unpaused_team(self, headless=True, pm="codex")
         self.team = config.load_team()
 
+    def test_read_only_snapshot_cache_rejects_concurrent_changes(self):
+        fallback = budget._fallback_ledger_snapshot
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve() / "ledger.jsonl"
+        self.enterContext(patch.dict(os.environ, COWORK_USAGE_FILE=str(path)))
+        for delete in (False, True):
+            with self.subTest(delete=delete):
+                path.write_text(json.dumps(dict(attempt_id="a", outcome="ok")) + "\n")
+
+                def change(path, day, *, read_only):
+                    self.assertTrue(read_only)
+                    snapshot = fallback(path, day, read_only=read_only)
+                    if delete:
+                        path.unlink()
+                    else:
+                        with path.open("a") as stream:
+                            print(json.dumps(dict(attempt_id="b", outcome="ok")), file=stream)
+                    return snapshot
+
+                with patch.object(budget, "_fallback_ledger_snapshot", side_effect=change) as read:
+                    first = budget.ledger_snapshot(read_only=True)
+                    read.assert_called_once()
+                self.assertEqual([r["attempt_id"] for r in first["attempts"]], ["a"])
+                second = budget.ledger_snapshot(read_only=True)
+                self.assertEqual([r["attempt_id"] for r in second["attempts"]], [] if delete else ["a", "b"])
+                self.assertFalse(path.with_suffix(".jsonl.lock").exists())
+
     def test_normalize_usage_cross_family_cache_semantics(self):
         deepseek = budget._normalize_usage({
             "inputTokens": 100, "cacheReadTokens": 80, "outputTokens": 10,
@@ -231,6 +257,9 @@ class UsageAndCacheTests(unittest.TestCase):
             self.assertEqual(attempt["cached_input_tokens"], 60)
             self.assertEqual(attempt["uncached_input_tokens"], 100)
             self.assertEqual(attempt["output_tokens"], 20)
+            self.assertEqual(attempt["access"], "read-only")
+            self.assertTrue(attempt["input_complete"])
+            self.assertTrue(attempt["input_measured"])
             self.assertEqual(attempt["role"], "reviewer")
 
 

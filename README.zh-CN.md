@@ -8,7 +8,7 @@
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab)](pyproject.toml)
 [![macOS HUD](https://img.shields.io/badge/macOS_HUD-Swift_6_Native-f05138)](#视觉画廊)
 [![MCP](https://img.shields.io/badge/MCP-Streamable_HTTP_%2F_stdio-475569)](#mcp)
-[![Tests](https://img.shields.io/badge/Tests-760_passed-16803c)](tests/)
+[![Tests](https://img.shields.io/badge/Tests-781_passed-16803c)](tests/)
 [![License](https://img.shields.io/badge/License-MIT-475569)](LICENSE)
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [变更记录](CHANGELOG.md) · [互动图谱](docs/index.html) · [常见问题](FAQ.md)
@@ -27,7 +27,7 @@
 | 多会话反复撞上 429 | 官方额度探针、共享冷却账本 `state/quota_cooldowns.json` 和 `avoid_windows` | 其他会话能读到冷却状态，并避开配置的高峰时段。 |
 | 无头上下文膨胀，常规任务误用顶档 | 默认 `cost_effective`，限时 `high_quality`，四端精简无头启动上下文 | 基线输入 Token 降幅为 16.5% 至 63.0%，交互式会话零改动。 |
 | 后台 Agent 难以观察和干预 | Swift 6 macOS HUD、实时 Web SSE 控制台、`monitor` 和 `watch` | 可只读围观，支持的会话可用 `manage.py resume --stop-running` 运行中即时接管（Running Takeover）。 |
-| 提示词规范漂移，冗余注释堆积 | 零外部依赖的 Python 标准库内核用 `pm decide` 自动路由，`annotation_guard` 硬拦冗余注解。 | 760 项测试通过，0 项跳过。 |
+| 提示词规范漂移，冗余注释堆积 | 零外部依赖的 Python 标准库内核用 `pm decide` 自动路由，`annotation_guard` 硬拦冗余注解。 | 781 项测试通过，0 项跳过。 |
 
 **无头输入变化** · Codex -16.5% · DeepSeek 约 -39% · Claude -50.7% · Gemini Pi -63.0%。实际省量取决于本机 MCP 服务和技能数量。限时 `high_quality` 仅在 `architecture`、`core_review`、`decision`、`breakthrough` 四类关键任务开放顶档。
 
@@ -153,10 +153,25 @@ python3 -B manage.py watch --task-id "$task" --once
 python3 -B manage.py resume --task-id "$task" --stop-running
 ```
 
-将 `attempt` 设为看板返回的 `attempt_id`。实现成功后，按下方路径保存作者日志和跨家族只读复核人对实际增量的独立审查记录。两次检查须传入同一组交付文件。
+将 `attempt` 设为看板返回的主写 `attempt_id`。实现成功后保存 `tasks/$task/author.log`，再标记主写完成。
 
 ```bash
 python3 -B manage.py pm finish --task-id "$task" --attempt-id "${attempt:?}" --outcome ok
+```
+
+新任务的 `contract.json` 记录分工、项目目录和验收要求。主写完成后，用 MCP `start_cli_job` 发起独立只读复核。
+
+| 参数 | 本例取值 |
+| --- | --- |
+| `member` / `role` | `agy_ro` / `reviewer` |
+| `task_kind` / `task_profile` | `doc_review` / `core_review` |
+| `task_id` / `reviewed_attempt_id` | 原任务编号和主写尝试编号 |
+| `reviewed_files` | 下方检查使用的同一组文件 |
+| `prompt` | 核对实际文件和增量，给出明确的 `VERDICT` |
+
+用 `read_job` 取得复核原文，保存到 `tasks/$task/review.md`。仅在复核明确通过（如 `VERDICT: PASS`）后继续。
+
+```bash
 receipt=$(python3 -B manage.py check --json --bind "$task" "$attempt" --delivery-file "$file" |
   python3 -c 'import json, sys; print(json.load(sys.stdin)["verify_evidence"])')
 python3 -B manage.py gate check-delivery --task-kind code --task-dir "tasks/$task" \
@@ -165,6 +180,8 @@ python3 -B manage.py gate check-delivery --task-kind code --task-dir "tasks/$tas
   --delivery-file "$file" --verify-evidence "${receipt:?}"
 python3 -B tools/render_compendium_html.py --out docs/index.html
 ```
+
+给 `gate check-delivery` 加上 `--dry-run` 可预检并查看复核编号和文件摘要，不写入验收记录。用 `--reviewer-attempt-id` 指定复核记录。文件内容或清单变动后须重新复核。
 
 ## 仓库目录结构
 
@@ -180,6 +197,7 @@ src/cowork/
     quick.py     grok.py     pi.py
   annotation_guard.py
   auto_route.py
+  contract.py
   update_check.py
   verification.py
   dashboard.py
@@ -189,7 +207,7 @@ tools/
   workflow_entry.py
   audit_public_repo.py
   render_compendium_html.py
-tests/                         760 项测试
+tests/                         781 项测试
 ```
 
 ## 文档与模板

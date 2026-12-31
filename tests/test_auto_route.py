@@ -288,6 +288,8 @@ class AutoRouteTests(unittest.TestCase):
         brief = self.root / "tasks" / "card-stale" / "brief.md"
         original = brief.read_text(encoding="utf-8")
         brief.write_text(original.replace("主写 codex", "主写 grok"), encoding="utf-8")
+        self.assertTrue(self._run_pm(f"run --task-id card-stale --prompt 执行 --cwd {self.root} --dry-run")["ok"])
+        (brief.parent / "contract.json").unlink()
         with self.assertRaisesRegex(ValueError, "不一致"):
             self._run_pm(f"run --task-id card-stale --prompt 执行 --cwd {self.root} --dry-run")
         brief.write_text(original, encoding="utf-8")
@@ -384,6 +386,23 @@ class AutoRouteTests(unittest.TestCase):
                          (self._recipe("agy_worker", "research")["model"],
                           self._recipe("agy_worker", "research")["effort"]))
 
+    def test_text_authors_use_read_only_routes(self):
+        quota.set_cooldown("gemini_pi", "2099-01-01T00:00:00+08:00", path=self.quota_path)
+        for kind in ("planning", "writing", "novel_writing"):
+            with self.subTest(kind=kind):
+                task = "text-" + kind
+                card = self._start_auto(task, task_kind=kind, task_profile="research", reviewer="codex")
+                self.assertEqual(card["channel"], "agy_ro")
+                preview = self._run_pm(f"run --task-id {task} --prompt 创作 --dry-run")
+                self.assertEqual(preview["request"]["role"], "author")
+                path = self.root / "tasks" / task / "contract.json"
+                data = json.loads(path.read_text())
+                self.assertEqual(data["route"], card["route"])
+                data["roles"]["author"] = "deepseek"
+                path.write_text(json.dumps(data))
+                with self.assertRaisesRegex(ValueError, "contract.json"):
+                    self._run_pm(f"run --task-id {task} --prompt 创作 --dry-run")
+
     def _set_deepseek_peak_time(self):
         peak = datetime.fromisoformat("2026-12-23T10:30:00+08:00")
         self.enterContext(patch.object(quota, "_now", side_effect=lambda value: value or peak))
@@ -469,7 +488,7 @@ class AutoRouteTests(unittest.TestCase):
         )
         self.assertEqual((result["author"], result["reviewer"], result["pm"]), ("deepseek", "codex", "claude"))
         folder = self.root / "tasks" / "explicit-card"
-        self.assertEqual([path.name for path in folder.iterdir()], ["brief.md"])
+        self.assertEqual({path.name for path in folder.iterdir()}, {"brief.md", "contract.json"})
         text = (folder / "brief.md").read_text(encoding="utf-8")
         self.assertNotIn("## 自动路由", text)
         self.assertIsNone(auto_route.parse_route(text))

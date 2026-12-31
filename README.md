@@ -8,7 +8,7 @@ Coordinate multiple AI CLI subscriptions, track each run in a native Swift 6 mac
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab)](pyproject.toml)
 [![macOS HUD](https://img.shields.io/badge/macOS_HUD-Swift_6_Native-f05138)](#visual-gallery)
 [![MCP](https://img.shields.io/badge/MCP-Streamable_HTTP_%2F_stdio-475569)](#mcp)
-[![Tests](https://img.shields.io/badge/Tests-760_passed-16803c)](tests/)
+[![Tests](https://img.shields.io/badge/Tests-781_passed-16803c)](tests/)
 [![License](https://img.shields.io/badge/License-MIT-475569)](LICENSE)
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [Changelog](CHANGELOG.md) · [Interactive Compendium](docs/index.html) · [FAQ](FAQ.md)
@@ -27,7 +27,7 @@ Follow a task from dispatch to completion · [1080p demo](docs/assets/showcase/d
 | Sessions repeat the same 429 | Official quota probes, shared `state/quota_cooldowns.json` and `avoid_windows` | Other sessions see the cooldown and avoid dispatch during configured peak hours. |
 | Headless context grows and routine jobs use premium tiers | Default `cost_effective`, timed `high_quality` and lean startup on four CLIs | Baseline input tokens fell 16.5% to 63.0%. Interactive sessions are unchanged. |
 | Background agents are hard to inspect | Swift 6 macOS HUD, live Web SSE console, `monitor` and `watch` | Inspect a live run read-only or take over a supported session with `manage.py resume --stop-running` (Running Takeover). |
-| Prompt rules drift and redundant comments accumulate | A standard-library-only Python core routes via `pm decide` and blocks redundant annotations via `annotation_guard`. | 760 tests passed, 0 skipped. |
+| Prompt rules drift and redundant comments accumulate | A standard-library-only Python core routes via `pm decide` and blocks redundant annotations via `annotation_guard`. | 781 tests passed, 0 skipped. |
 
 **Headless input delta** · Codex -16.5% · DeepSeek ≈-39% · Claude -50.7% · Gemini Pi -63.0%. Savings depend on local MCP servers and installed skills. Timed `high_quality` reserves top tiers for `architecture`, `core_review`, `decision` and `breakthrough`.
 
@@ -153,10 +153,25 @@ python3 -B manage.py watch --task-id "$task" --once
 python3 -B manage.py resume --task-id "$task" --stop-running
 ```
 
-Set `attempt` to the board's `attempt_id`. After successful implementation, save the author log and obtain an independent read-only review of the actual diff in the files below. Use the same delivery files for both checks.
+Set `attempt` to the author's `attempt_id` on the board. Save `tasks/$task/author.log` after implementation succeeds, then mark the attempt complete.
 
 ```bash
 python3 -B manage.py pm finish --task-id "$task" --attempt-id "${attempt:?}" --outcome ok
+```
+
+New cards store roles, project directory and acceptance criteria in `contract.json`. Once the author finishes, request an independent read-only review with MCP `start_cli_job`.
+
+| Parameter | Value for this example |
+| --- | --- |
+| `member` / `role` | `agy_ro` / `reviewer` |
+| `task_kind` / `task_profile` | `doc_review` / `core_review` |
+| `task_id` / `reviewed_attempt_id` | Original task ID and author’s attempt ID |
+| `reviewed_files` | Same file list as the checks below |
+| `prompt` | Review the actual files and diff. Give an explicit `VERDICT`. |
+
+Save the original review from `read_job` to `tasks/$task/review.md`. Continue only with explicit approval such as `VERDICT: PASS`.
+
+```bash
 receipt=$(python3 -B manage.py check --json --bind "$task" "$attempt" --delivery-file "$file" |
   python3 -c 'import json, sys; print(json.load(sys.stdin)["verify_evidence"])')
 python3 -B manage.py gate check-delivery --task-kind code --task-dir "tasks/$task" \
@@ -165,6 +180,8 @@ python3 -B manage.py gate check-delivery --task-kind code --task-dir "tasks/$tas
   --delivery-file "$file" --verify-evidence "${receipt:?}"
 python3 -B tools/render_compendium_html.py --out docs/index.html
 ```
+
+Use `gate check-delivery --dry-run` to preview the reviewer attempt ID and file digest without recording acceptance. Pin a review with `--reviewer-attempt-id`. Changes to file contents or the file list require a fresh review.
 
 ## Repository Layout
 
@@ -180,6 +197,7 @@ src/cowork/
     quick.py     grok.py     pi.py
   annotation_guard.py
   auto_route.py
+  contract.py
   update_check.py
   verification.py
   dashboard.py
@@ -189,7 +207,7 @@ tools/
   workflow_entry.py
   audit_public_repo.py
   render_compendium_html.py
-tests/                         760 tests
+tests/                         781 tests
 ```
 
 ## Documentation & Templates

@@ -27,6 +27,7 @@ from cowork import budget, quota, sessions
 
 _JOB_KINDS = ("cli", "deepseek")
 _CLI_JOB_FIELDS = frozenset({
+    "role", "reviewed_attempt_id", "reviewed_files",
     "task_profile", "difficulty", "risk", "long_context", "reasoning_insufficient", "same_hypothesis_failures",
     "member", "prompt", "cwd", "timeout_sec", "model", "effort", "reviewer",
     "task_kind", "platform", "fallback_reason", "fallback_evidence",
@@ -36,6 +37,7 @@ _CLI_JOB_FIELDS = frozenset({
     "fresh_session", "task_id", "allow_cache", "terminal",
 })
 _DEEPSEEK_JOB_FIELDS = frozenset({
+    "role", "reviewed_attempt_id", "reviewed_files",
     "task_profile", "difficulty", "risk", "long_context", "reasoning_insufficient", "same_hypothesis_failures",
     "task", "cwd", "timeout_sec", "effort", "author", "task_kind",
     "platform", "fallback_reason", "fallback_evidence", "channel_fallback_reason",
@@ -325,10 +327,14 @@ def _launch_budgeted_job(
             prompt_chars=len(prompt_text) if isinstance(prompt_text, str) else 0,
             source=source,
             role=role,
+            access=meta.get("permission_mode") or sessions.worker_access(member),
+            reviewed_attempt_id=request.get("reviewed_attempt_id"),
+            reviewed_files=request.get("reviewed_files"),
         )
     except (ValueError, OSError) as exc:
         return {"error": str(exc)}
 
+    request.pop("reviewed_files", None)
     started = time.perf_counter()
     spawn_kwargs = {"full_error": full_error} if full_error is not None else {}
     key, error = _spawn_job({**payload, "attempt_id": attempt_id}, limit, **spawn_kwargs)
@@ -350,6 +356,11 @@ def start_job(kind: str, **request) -> dict:
     """Start an asynchronous CLI or DeepSeek job and return a cross-connection job_id."""
     if kind not in _JOB_KINDS:
         return {"error": f"不支持的后台任务类型: {kind!r}"}
+    role = _dispatch.dispatch_role(
+        request.get("member") if kind == "cli" else "deepseek", request.get("task_kind"),
+        request.get("reviewer"), "dispatch_deepseek" if kind == "deepseek" else "cli_job", request.get("role"),
+        request.get("allowed_tools"),
+    )
     limit = request.get("timeout_sec")
     if limit is not None:
         try:
@@ -394,7 +405,7 @@ def start_job(kind: str, **request) -> dict:
         if kind == "cli":
             team, _specs, _command, meta = validate_cli_dispatch(
                 request["member"],
-                request.get("prompt"),
+                request.get("prompt"), role=role,
                 terminal=request.get("terminal", False),
                 timeout_sec=limit,
                 model=request.get("model"),
@@ -424,7 +435,7 @@ def start_job(kind: str, **request) -> dict:
             )
         else:
             _instruction, team = validate_deepseek_dispatch(
-                request.get("task"),
+                request.get("task"), role=role,
                 terminal=request.get("terminal", False),
                 timeout_sec=limit,
                 effort=request.get("effort"),
@@ -468,10 +479,7 @@ def start_job(kind: str, **request) -> dict:
         request=request,
         prompt_text=prompt_text,
         source=source,
-        role="reviewer" if kind == "deepseek" else _dispatch._attempt_role(
-            member_for_budget, task_kind=request.get("task_kind"),
-            source=source, reviewer=request.get("reviewer"),
-        ),
+        role=role,
         payload={"kind": kind, "request": request},
         limit=limit,
         id_field="job_id",

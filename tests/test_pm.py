@@ -30,7 +30,7 @@ class PMTests(unittest.TestCase):
         cmd = ("start --task-id sample --task-kind research --author deepseek --reviewer codex "
                "--goal 核算 --scope 只读 --deliverable 表格 --verify 复算 --stop 缺数据")
         self.run_pm(cmd)
-        self.assertEqual([p.name for p in (self.root / "tasks/sample").iterdir()], ["brief.md"])
+        self.assertEqual({p.name for p in (self.root / "tasks/sample").iterdir()}, {"brief.md", "contract.json"})
         with self.assertRaises(FileExistsError):
             self.run_pm(cmd)
         self.assertEqual(self.run_pm("board")["tasks"][0]["status"], "planned")
@@ -46,6 +46,10 @@ class PMTests(unittest.TestCase):
         folder = self.root / "tasks" / "sample"
         for name in ("author.log", "review.md"):
             (folder / name).write_text("已核对")
+        (folder / "review.md").write_text("VERDICT: PASS")
+        review = budget.begin_dispatch(member="codex_ro", task_id="sample", task_kind="doc_review",
+                                       role="reviewer", reviewed_attempt_id=second)
+        budget.finish_dispatch(review)
         with self.assertRaises(ValueError):
             gate.check_delivery(folder, "deepseek", "codex", folder/"author.log", folder/"review.md",
                                 "research", task_id="sample", attempt_id="wrong")

@@ -1258,6 +1258,8 @@ def _build_gate_parser() -> Parser:
             p.add_argument("--delivery-file", dest="delivery_files", action="append", help="File to verify (repeat for each deliverable)")
             p.add_argument("--require-matching-fingerprint", action="store_true")
             p.add_argument("--task-id", help="Defaults to the task directory name unless attempt-id is supplied")
+            p.add_argument("--reviewer-attempt-id")
+            p.add_argument("--dry-run", action="store_true")
             p.add_argument("--attempt-id", help="Exact dispatch attempt for acceptance attribution")
             p.add_argument("--verify-evidence", help="Passing runtime verification JSON (nonempty file, not a symlink)")
 

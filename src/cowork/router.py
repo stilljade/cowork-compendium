@@ -210,7 +210,7 @@ def _decisions(snapshot):
 
 
 def _activity_matrices(calls, decisions):
-    profiles, reviewers, review_calls = {}, {}, {}
+    profiles, reviewers, review_calls, by_attempt = {}, {}, {}, {}
 
     def profile_key(a):
         return tuple(a.get(field) for field in ("member", "task_profile", "model", "effective_effort"))
@@ -239,6 +239,8 @@ def _activity_matrices(calls, decisions):
         review["duration"] += a.get("duration_ms") or 0
         if a.get("outcome") == "ok":
             review["ok"] += 1
+            if a.get("attempt_id"):
+                by_attempt[(a["task_id"], a["attempt_id"])] = review
             for name in {a.get("member"), a.get("worker")} - {None, ""}:
                 review_calls.setdefault((a["task_id"], name), []).append((a.get("ts") or "", review))
         elif a.get("outcome") in ("error", "failed", "timeout", "spawn_error"):
@@ -248,11 +250,15 @@ def _activity_matrices(calls, decisions):
         if budget.infer_attempt_role(a) == "reviewer":
             continue
         profiles[profile_key(a)]["acceptance_" + decision["outcome"]] += 1
-        # The ledger names the reviewer but has no review attempt ID.
+        field = "passes_triggered" if decision["outcome"] == "passed" else "rejects_triggered"
+        if decision.get("reviewer_attempt_id"):
+            review = by_attempt.get((a["task_id"], decision["reviewer_attempt_id"]))
+            if review is not None:
+                review[field] += 1
+            continue
         candidates = review_calls.get((a["task_id"], decision.get("reviewer")), ())
         for ts, review in reversed(candidates):
             if not decision.get("ts") or ts <= decision["ts"]:
-                field = "passes_triggered" if decision["outcome"] == "passed" else "rejects_triggered"
                 review[field] += 1
                 break
 
@@ -268,6 +274,51 @@ def _activity_matrices(calls, decisions):
         row["avg_output_tokens"] = round(row.pop("output") / row["reviews"], 2)
         row["avg_duration_ms"] = round(row.pop("duration") / row["reviews"], 2)
     return list(profiles.values()), list(reviewers.values())
+
+
+def _version_metrics(calls, decisions):
+    accepted, first, incomplete = set(), {}, set()
+    rework = {name: set() for name in ("business", "env", "unclassified")}
+    passed = bound = 0
+    for row, event in decisions:
+        if budget.infer_attempt_role(row) != "author":
+            continue
+        task = row["task_id"]
+        first.setdefault(task, event["outcome"])
+        if event["outcome"] == "passed":
+            accepted.add(task)
+            passed += 1
+            bound += bool(event.get("reviewer_attempt_id"))
+        else:
+            category = event.get("category")
+            rework[category if category in ("business", "env") else "unclassified"].add(task)
+    net = {}
+    for row in calls:
+        task = row["task_id"]
+        if task not in accepted:
+            continue
+        values = [row.get(k) for k in budget.INPUT_TOKEN_FIELDS]
+        if (row.get("estimated") or row.get("input_measured") is False or row.get("input_complete") is False
+                or any(type(v) is not int or v < 0 for v in values) or values[0] != values[1] + values[2]):
+            incomplete.add(task)
+        else:
+            net[task] = net.get(task, 0) + values[2]
+    complete = accepted - incomplete
+    count = len(accepted)
+    first_pass = sum(first[t] == "passed" for t in accepted - rework["business"])
+    business = len(accepted & rework["business"])
+    return dict(
+        accepted_tasks=count, first_pass_tasks=first_pass,
+        first_pass_rate=round(first_pass / count, 4) if count else None,
+        business_rework_tasks=business, env_rework_tasks=len(accepted & rework["env"]),
+        unclassified_rework_tasks=len(accepted & rework["unclassified"]),
+        business_rework_rate=round(business / count, 4) if count else None,
+        total_passed_acceptances=passed, reviewer_bound_acceptances=bound,
+        reviewer_binding_rate=round(bound / passed, 4) if passed else None,
+        complete_measured_passed_tasks=len(complete), incomplete_or_estimated_tasks=len(incomplete),
+        complete_net_input_per_passed_task=(
+            round(sum(net[t] for t in complete) / len(complete), 2) if complete else None),
+    )
 
 
 def cost_efficiency_report(
@@ -320,6 +371,7 @@ def cost_efficiency_report(
     return {
         "ok": True,
         "day": day,
+        "version_metrics": _version_metrics(calls, decisions),
         "total_tasks": len(tasks),
         "passed_tasks": len(passed),
         "first_pass_tasks": first,

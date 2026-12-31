@@ -72,32 +72,37 @@ def _default_channel(session, members):
 
 
 def _project(task, attempt, external):
-    from . import auto_route, budget, sessions
+    from . import auto_route, budget, contract, sessions
     from .annotation_guard import _linked
 
     brief = ROOT / 'tasks' / task / 'brief.md'
+    card = contract.read(brief.parent)
     if _linked(brief) or brief.is_symlink():
         raise ValueError('linked project brief')
-    if not brief.is_file():
+    if not card and not brief.is_file():
         if external:
             raise ValueError('external delivery requires the registered task brief')
         return ROOT
-    text = brief.read_text(encoding='utf-8')
-    route = auto_route.parse_route(text)
-    registered = sessions.list_task_sessions(task_id=task)
+    text = '' if card else brief.read_text(encoding='utf-8')
+    route = card['route'] if card else auto_route.parse_route(text)
+    if card and card['task_kind'] not in ('code', 'script'):
+        raise ValueError('contract.json task kind mismatch')
+    registered = sessions.list_task_sessions(task_id=task, read_only=True)
     if not external:
         scopes = [r.get('project_root') for r in registered if r.get('mode') == 'workspace-write']
         defaults = [r for r in registered if _default_channel(r, _DEFAULT_WRITERS)]
+        if card:
+            scopes.append(card['cwd'])
         if defaults:
-            _, roles = auto_route.parse_brief_header(text)
+            roles = card['roles'] if card else auto_route.parse_brief_header(text)[1]
             scopes.extend(r.get('project_root') for r in defaults if r['worker_member'] == roles['author'])
         if route is not None:
             scopes.append(route.get('cwd'))
         if any(not cwd or not Path(cwd).resolve().is_relative_to(ROOT) for cwd in scopes):
             raise ValueError('external task cannot deliver hub files')
         return ROOT
-    kind, roles = auto_route.parse_brief_header(text)
-    rows = [a for a in budget.ledger_snapshot(task_id=task)['attempts']
+    kind, roles = (card['task_kind'], card['roles']) if card else auto_route.parse_brief_header(text)
+    rows = [a for a in budget.ledger_snapshot(task_id=task, read_only=True)['attempts']
             if a.get('attempt_id') == attempt and a.get('task_id') == task and a.get('task_kind') == kind
             and a.get('member') == roles['author'] and a.get('outcome') == 'ok'
             and not a.get('cached') and budget.infer_attempt_role(a) == 'author']
@@ -124,7 +129,7 @@ def _project(task, attempt, external):
         root = session.get('project_root')
         if root and root == session.get('initial_cwd') == session.get('cwd'):
             roots.add(root)
-    if len(roots) != 1 or (route is not None and route.get('cwd') not in roots):
+    if len(roots) != 1 or (card and card['cwd'] not in roots) or (route is not None and route.get('cwd') not in roots):
         raise ValueError('external delivery requires one matching registered project')
     root = Path(roots.pop())
     if (not root.is_absolute() or root.resolve(strict=True) != root or root.is_relative_to(ROOT)

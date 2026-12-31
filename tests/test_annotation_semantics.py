@@ -75,7 +75,7 @@ class SemanticsDeliveryTests(unittest.TestCase):
         self.root = Path(tmp.name)
         self.write('brief.md', 'brief')
         self.author_log = self.write('author.log', '正文')
-        self.review_file = self.write('review.md', 'PASS')
+        self.review_file = self.write('review.md', 'VERDICT: PASS')
         self.args = dict(task_dir=self.root, author='a', reviewer='b', team={},
                          author_log=self.author_log, review_file=self.review_file)
         env = mock.patch.dict(os.environ, {
@@ -213,7 +213,7 @@ class EndToEndTests(unittest.TestCase):
         self.root = Path(tmp.name)
         self.write('brief.md', 'brief')
         self.author_log = self.write('author.log', '正文')
-        self.review_file = self.write('review.md', 'PASS')
+        self.review_file = self.write('review.md', 'VERDICT: PASS')
         self.ledger = self.root / 'audit.jsonl'
 
     def write(self, name, text):

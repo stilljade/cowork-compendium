@@ -47,6 +47,10 @@ class RunnerVerificationTests(unittest.TestCase):
         self.store = verification._STORE
         for name in ('brief.md', 'author', 'review'):
             (self.root / name).write_text('approved')
+        (self.root / 'review').write_text('VERDICT: PASS')
+        self.enterContext(patch.object(gate.budget, 'ledger_snapshot', return_value=dict(acceptances=[], attempts=[
+            dict(member='one', role='author', outcome='ok', task_id=task, attempt_id=aid, task_kind=kind)
+            for task, aid, kind in ((self.root.name, 'a', 'code'), ('other', 'b', 'script'))])))
         self.first = self.root / 'first.py'
         self.second = self.root / 'second.py'
         self.third = self.root / 'third.py'

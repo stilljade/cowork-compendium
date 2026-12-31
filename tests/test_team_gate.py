@@ -35,6 +35,7 @@ class TeamGateTests(unittest.TestCase):
         os.environ.pop("COWORK_ACTIVE_PM", None)
         for name in ('brief.md', 'thread.md', 'author.log', 'review.md'):
             (self.root / name).write_text('evidence', encoding='utf-8')
+        (self.root / 'review.md').write_text('VERDICT: PASS')
         self.artifact = self.root / 'result.md'
         self.artifact.write_text('潮水退了。', encoding='utf-8')
         self.delivery = dict(task_dir=self.root, author='codex', reviewer='deepseek', author_log=self.root / 'author.log', review_file=self.root / 'review.md', delivery_files=[self.artifact])
@@ -71,13 +72,14 @@ class TeamGateTests(unittest.TestCase):
         review.write_text("[ERROR] failed\nPASS")
         with self.assertRaisesRegex(ValueError, "review file appears to be an error log, not a review"):
             team_gate.check_delivery(**self.delivery, task_kind="code")
-        review.write_text("PASS\n[ERROR] quoted example")
+        review.write_text("VERDICT: PASS\n[ERROR] quoted example")
         self.assertTrue(team_gate.check_delivery(**self._delivery_attempt(), verify_evidence=self.verify)["ok"])
 
     def _delivery_attempt(self, author="codex"):
         task_id = self.root.name
         attempt_id = budget.begin_dispatch(
-            member=author, task_kind="code", task_id=task_id, role="author"
+            member=author, worker="agy_rw" if author == "agy_worker" else "codex_rw",
+            task_kind="code", task_id=task_id, role="author"
         )
         budget.finish_dispatch(attempt_id)
         isolated_runner(self, self.root.resolve())
@@ -117,6 +119,9 @@ class TeamGateTests(unittest.TestCase):
         self._assert_delivery_status(delivery, "needs_review", 0)
         self.assertIsInstance(caught.exception, team_gate.GateInputError)
         delivery["review_file"].write_text("**VERDICT: APPROVE**\nVERDICT: REJECT\n")
+        with self.assertRaises(team_gate.GateInputError):
+            team_gate.check_delivery(**delivery, verify_evidence=self.verify)
+        delivery["review_file"].write_text("VERDICT: APPROVE")
         self.assertTrue(team_gate.check_delivery(**delivery, verify_evidence=self.verify)["ok"])
         self._assert_delivery_status(delivery, "review_passed", 0)
 
@@ -148,12 +153,28 @@ class TeamGateTests(unittest.TestCase):
                     team_gate.check_delivery(**delivery)
                 self._assert_delivery_status(delivery, "needs_review", 0)
         review.write_text("VERDICT: PASS\n" + "x" * 70000 + "\nVERDICT: REJECT")
+        with self.assertRaises(team_gate.GateInputError):
+            team_gate.check_delivery(**delivery, verify_evidence=self.verify)
+        review.write_text("VERDICT: PASSED")
         self.assertTrue(team_gate.check_delivery(**delivery, verify_evidence=self.verify)["ok"])
         self._assert_delivery_status(delivery, "review_passed", 0)
 
+    def test_verdict_rejects_negatives_anywhere_in_long_reviews(self):
+        review = self.delivery["review_file"]
+        padding = "x" * 100000 + "\n"
+        for negative in ("FAIL", "FAILED", "REJECT", "REJECTED", "REQUEST_CHANGES"):
+            for prefix in ("", padding, "VERDICT: PASS\n" + padding):
+                with self.subTest(negative=negative, prefix_length=len(prefix)):
+                    review.write_text(prefix + "VERDICT: " + negative + "\n" + padding + "VERDICT: APPROVED")
+                    with self.assertRaisesRegex(team_gate.GateInputError, negative):
+                        team_gate._review_verdict(review)
+        for value in ("PASS", "APPROVE", "APPROVED", "PASSED"):
+            review.write_text(padding + "## **Verdict: " + value.lower() + "**")
+            self.assertEqual(team_gate._review_verdict(review), value)
+
     def test_tail_window_ignores_partial_line(self):
         delivery = self._delivery_attempt()
-        delivery["review_file"].write_text("x" * 70000 + "VERDICT: FAIL\n".ljust(32 * 1024))
+        delivery["review_file"].write_text("VERDICT: PASS\n" + "x" * 70000 + "VERDICT: FAIL\n".ljust(32 * 1024))
         self.assertTrue(team_gate.check_delivery(**delivery, verify_evidence=self.verify)["ok"])
         self._assert_delivery_status(delivery, "review_passed", 0)
 
@@ -177,11 +198,13 @@ class TeamGateTests(unittest.TestCase):
         self.assertTrue(team_gate.check_delivery(**delivery, verify_evidence=self.verify)["ok"])
         self._assert_delivery_status(delivery, "review_passed", 0)
 
-    def test_legacy_review_without_verdict_passes(self):
+    def test_review_without_verdict_blocked(self):
         delivery = self._delivery_attempt()
-        delivery["review_file"].write_text("Reviewed and approved.\n")
-        self.assertTrue(team_gate.check_delivery(**delivery, verify_evidence=self.verify)["ok"])
-        self._assert_delivery_status(delivery, "review_passed", 0)
+        for text in ("Reviewed and approved.", "VERDICT: PASS_PENDING", "VERDICT: PASS\nVERDICT: REQUEST_CHANGES"):
+            delivery["review_file"].write_text(text)
+            with self.assertRaises(team_gate.GateInputError):
+                team_gate.check_delivery(**delivery, verify_evidence=self.verify)
+        self._assert_delivery_status(delivery, "needs_review", 0)
 
     def test_unsigned_failure_cannot_consume_attempt(self):
         delivery = self._delivery_attempt()

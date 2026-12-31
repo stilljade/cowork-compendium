@@ -14,6 +14,35 @@ from .base import (
 )
 
 
+_REVIEW_TOOLS = frozenset({
+    "Read", "Glob", "Grep", "LSP", "WebFetch", "WebSearch", "ToolSearch",
+    "Bash(pwd)", "Bash(ls)", "Bash(git status)", "Bash(git diff)", "Bash(git log)",
+})
+
+
+def validate_review_tools(member: str, allowed_tools: Sequence[str] | None) -> None:
+    if member != "claude":
+        raise ValueError(f"{member} 不支持只读复核")
+    if allowed_tools is not None and (
+            isinstance(allowed_tools, (str, bytes)) or not isinstance(allowed_tools, Sequence)
+            or any(not isinstance(tool, str) or tool not in _REVIEW_TOOLS for tool in allowed_tools)):
+        raise ValueError("Claude reviewer 的 allowed_tools 只能包含只读工具")
+
+
+def _review_args(args: Sequence[str]) -> list[str]:
+    result = []
+    options = iter(args)
+    for arg in options:
+        if arg == "--permission-mode":
+            next(options, None)
+        elif not arg.startswith("--permission-mode="):
+            result.append(arg)
+    result.extend(["--permission-mode", "plan"])
+    if not any(arg.partition("=")[0] in ("--disallowedTools", "--disallowed-tools") for arg in result):
+        result.extend(["--disallowedTools", "Write,Edit,NotebookEdit"])
+    return result
+
+
 def build_scope_flags(
     *,
     spec: dict,
@@ -112,6 +141,7 @@ class ClaudeAdapter(ProviderAdapter):
         effort: str | None = None,
         *,
         spec: dict,
+        role: str | None = None,
         task_kind: str | None = None,
         session: dict | None = None,
         add_dirs=None,
@@ -126,10 +156,14 @@ class ClaudeAdapter(ProviderAdapter):
         sessions=None,
         expand_path_fn=None,
     ) -> tuple[list[str], dict]:
+        reviewing = (role or spec.get("role")) == "reviewer"
+        if reviewing:
+            validate_review_tools(member, allowed_tools)
+            spec = dict(spec, base_args=_review_args(spec["base_args"]))
         kwargs = {}
         if expand_path_fn is not None:
             kwargs["expand_path_fn"] = expand_path_fn
-        return build_cli_command_pipeline(
+        command, meta = build_cli_command_pipeline(
             self, member, prompt, executable, model, effort,
             spec=spec, task_kind=task_kind, session=session,
             add_dirs=add_dirs, allowed_tools=allowed_tools,
@@ -139,6 +173,9 @@ class ClaudeAdapter(ProviderAdapter):
             same_hypothesis_failures=same_hypothesis_failures,
             sessions=sessions, **kwargs,
         )
+        if reviewing:
+            meta["permission_mode"] = "read-only"
+        return command, meta
 
     def build_scope_flags(self, *, spec, member, add_dirs, allowed_tools, expand_path_fn=expand_path):
         return build_scope_flags(

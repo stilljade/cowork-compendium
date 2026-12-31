@@ -165,6 +165,7 @@ class DeliveryVerificationTests(unittest.TestCase):
         self.task_dir = Path(scratch.name)
         for name in ('brief.md', 'thread.md', 'author.log', 'review.md'):
             (self.task_dir / name).write_text(name, encoding='utf-8')
+        (self.task_dir / 'review.md').write_text('VERDICT: PASS')
         self.receipt = self.task_dir / 'verify.json'
         self.trace = self.task_dir / 'trace.txt'
         self.trace.write_text('actual response = 42\n', encoding='utf-8')
@@ -767,6 +768,7 @@ class HardeningTests(unittest.TestCase):
             root = Path(tmp)
             for name in ('brief.md', 'thread.md', 'author', 'review'):
                 (root / name).write_text(name)
+            (root / 'review').write_text('VERDICT: PASS')
             tracked = root / 'tracked'; tracked.write_text('one')
             (root / 'src').mkdir()
             untracked_src = root / 'src' / 'new_mod.py'; untracked_src.write_text('v1')

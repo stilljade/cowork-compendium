@@ -261,6 +261,8 @@ def protocol_for(spec: dict[str, Any]) -> str | None:
 
 
 def worker_mode(member: str, spec: dict[str, Any]) -> str:
+    if member == "claude" and spec.get("role") == "reviewer":
+        return "read-only"
     if member in ("deepseek", "deepseek_ro", "aws_quick"):
         return "read-only"
     if member == "deepseek_rw":
@@ -284,6 +286,13 @@ def worker_mode(member: str, spec: dict[str, Any]) -> str:
     if member in ("doubao_rw", "codebuddy_rw", "agy_rw"):
         return "workspace-write"
     return "default"
+
+
+def worker_access(member: str, spec: dict[str, Any] | None = None) -> str:
+    mode = worker_mode(member, spec or {})
+    if mode in ("read-only", "workspace-write"):
+        return mode
+    return "read-only" if isinstance(member, str) and member.endswith("_ro") else "workspace-write"
 
 
 def resolve_project_root(cwd: str) -> str:
@@ -385,8 +394,7 @@ def active_main_info() -> dict[str, Any] | None:
     target = _check_path(_bindings_path())
     if not target.is_file():
         return None
-    with _store_lock():
-        data = _load_store()
+    data = _load_store()
     active = data.get("active_main")
     if not isinstance(active, dict):
         return None
@@ -773,6 +781,8 @@ def select_task_session(
 ) -> dict[str, Any] | None:
     """Resolve the unique current session for this worker and validate its dispatch scope."""
     rows = list_task_sessions(task_id=task_id, worker=worker)
+    if protocol == "claude" and worker == "claude":
+        rows = [row for row in rows if row.get("mode") == mode]
     if not rows:
         return None
     root = resolve_project_root(cwd)
@@ -926,11 +936,14 @@ def record_task_session(
 
 def list_task_sessions(
     *, task_id: Any = None, worker: str | None = None, mode: str | None = None,
-    project_root: str | None = None,
+    project_root: str | None = None, read_only: bool = False,
 ) -> list[dict[str, Any]]:
     filters = {"task_id": normalize_task_id(task_id), "worker": worker, "mode": mode, "project_root": project_root}
-    with _task_store_lock() as path:
-        rows = _read_task_sessions(path)
+    if read_only:
+        rows = _read_task_sessions(_task_sessions_path())
+    else:
+        with _task_store_lock() as path:
+            rows = _read_task_sessions(path)
     matching = [
         row for row in rows.values()
         if all(value is None or row.get(field) == value for field, value in filters.items())

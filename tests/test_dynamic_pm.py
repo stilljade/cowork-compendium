@@ -76,6 +76,7 @@ class DynamicPMTests(unittest.TestCase):
     def test_direct_delivery_still_requires_independent_review(self):
         for name in ('brief.md', 'log', 'review'):
             (self.root / name).write_text('verified')
+        (self.root / 'review').write_text('VERDICT: PASS')
         (self.root / 'result.py').write_text('value = 1')
         verify = self.root / 'verify.json'
         verify.write_text(json.dumps({'ok': True, 'tests': {'ran': 1, 'returncode': 0, 'skipped': 0}}))

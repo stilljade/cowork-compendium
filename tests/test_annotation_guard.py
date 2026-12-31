@@ -17,7 +17,7 @@ class DeliveryGuardTests(unittest.TestCase):
         self.root = Path(tmp.name)
         self.write('brief.md', 'brief')
         self.args = dict(task_dir=self.root, author='a', reviewer='b', team={},
-                         author_log=self.write('author.log', '正文'), review_file=self.write('review.md', 'PASS'))
+                         author_log=self.write('author.log', '正文'), review_file=self.write('review.md', 'VERDICT: PASS'))
         role = mock.patch.object(gate, 'check_role', return_value=dict(ok=True, author='a', reviewer='b'))
         role.start()
         self.addCleanup(role.stop)

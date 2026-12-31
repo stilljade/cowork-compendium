@@ -5,9 +5,8 @@ import re
 import tempfile
 from pathlib import Path
 
-from . import auto_route, budget, gate, quota, sessions
+from . import auto_route, budget, contract, gate, quota, sessions
 from .config import ROOT, load_team, resolve_active_pm
-from .taxonomy import TASK_SPECS, TaskKind
 
 
 def configure(parser):
@@ -59,12 +58,14 @@ def configure(parser):
             )
             sub.add_argument(
                 "--reviewer",
-                help="Reviewer from another model family (defaults to the reviewer in brief.md, then the active PM)",
+                help="Reviewer from another model family (defaults to the task reviewer, then the active PM)",
             )
 
 
 def _brief_reviewer(task_id: str) -> str | None:
-    """Safely extract the declared reviewer from tasks/<task_id>/brief.md."""
+    card = contract.read(ROOT / "tasks" / task_id)
+    if card:
+        return card["roles"]["reviewer"]
     brief = ROOT / "tasks" / task_id / "brief.md"
     if (
         brief.parent.parent.is_symlink()
@@ -88,9 +89,7 @@ def _brief_reviewer(task_id: str) -> str | None:
 
 
 def _start_auto(args):
-    fields = [("业务目标", args.goal), ("范围与禁止项", args.scope), ("产物", args.deliverable),
-              ("验收标准", args.verify), ("停止与升级条件", args.stop)]
-    if not all(value.strip() for _, value in fields):
+    if not all(v.strip() for v in (args.goal, args.scope, args.deliverable, args.verify, args.stop)):
         raise ValueError("任务卡不能留空")
     if not args.task_profile:
         raise ValueError("自动路由需要 --task-profile")
@@ -109,17 +108,7 @@ def _start_auto(args):
         cwd=args.cwd,
         delegate=getattr(args, "delegate", False),
     )
-    contract = TASK_SPECS[TaskKind(args.task_kind)].contract
-    folder = ROOT / "tasks" / args.task_id
-    if folder.parent.is_symlink():
-        raise ValueError("拒绝软链任务目录")
-    folder.mkdir(parents=True, exist_ok=False)
-    brief = [f"# {args.task_id}", args.task_kind,
-             f"PM {route['pm']} · 主写 {route['author']} · 复核 {route['reviewer']}"]
-    brief.extend(f"## {key}\n{value}" for key, value in fields)
-    brief.append(auto_route.render_route(route))
-    brief.append("## 类型要求\n" + "、".join(contract.deliverables) + "。 " + contract.verification)
-    (folder / "brief.md").write_text("\n\n".join(brief) + "\n", encoding="utf-8")
+    folder = contract.create(ROOT, args, route, route["cwd"], auto_route.render_route, route)
     return dict(
         ok=True, author=route["author"], reviewer=route["reviewer"], pm=route["pm"],
         task_id=args.task_id, brief=str(folder / "brief.md"), status="planned",
@@ -143,20 +132,7 @@ def start(args):
     for key in ("author", "reviewer"):
         if roles[key] in active and roles[key] != roles["pm"]:
             raise ValueError(f"{roles[key]} 冷却中，请调整分工")
-    contract = TASK_SPECS[TaskKind(args.task_kind)].contract
-    fields = [("业务目标", args.goal), ("范围与禁止项", args.scope), ("产物", args.deliverable),
-              ("验收标准", args.verify), ("停止与升级条件", args.stop)]
-    if not all(value.strip() for _, value in fields):
-        raise ValueError("任务卡不能留空")
-    folder = ROOT / "tasks" / args.task_id
-    if folder.parent.is_symlink():
-        raise ValueError("拒绝软链任务目录")
-    folder.mkdir(parents=True, exist_ok=False)
-    brief = [f"# {args.task_id}", args.task_kind,
-             f"PM {roles['pm']} · 主写 {roles['author']} · 复核 {roles['reviewer']}"]
-    brief.extend(f"## {key}\n{value}" for key, value in fields)
-    brief.append("## 类型要求\n" + "、".join(contract.deliverables) + "。 " + contract.verification)
-    (folder / "brief.md").write_text("\n\n".join(brief) + "\n", encoding="utf-8")
+    folder = contract.create(ROOT, args, roles, auto_route._normalize_cwd(args.cwd, ROOT), auto_route.render_route)
     return dict(roles, task_id=args.task_id, brief=str(folder / "brief.md"), status="planned")
 
 
@@ -247,7 +223,7 @@ def export_thread(task_id, snapshot, out=None):
     path = Path(out)
     if path.is_symlink() or any(parent.is_symlink() for parent in path.parents):
         raise ValueError("输出路径不能是软链")
-    if path.exists() and (not path.is_file() or path.samefile(brief)):
+    if path.exists() and (not path.is_file() or path.samefile(brief) or path.resolve() == brief.with_name("contract.json").resolve()):
         raise ValueError("输出必须是常规文件且不得覆盖任务卡")
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False)
@@ -299,8 +275,13 @@ def run(args):
         if not row or row["outcome"] != "ok" or row.get("cached") or not args.reason.strip():
             raise ValueError("需要同一任务的成功执行记录和明确的返修意见")
         pm = resolve_active_pm()
-        effective_reviewer = args.reviewer or _brief_reviewer(args.task_id) or pm
+        card = contract.read(ROOT / "tasks" / args.task_id)
+        declared = card["roles"]["reviewer"] if card else _brief_reviewer(args.task_id)
+        effective_reviewer = args.reviewer or declared or pm
         roles = gate.check_role(row["member"], effective_reviewer)
+        if card and (card["task_kind"] != row["task_kind"] or any(
+                roles[key] != card["roles"][key] for key in ("author", "reviewer"))):
+            raise ValueError("contract.json 与返修记录不一致")
         budget.record_acceptance(member=row["member"], task_kind=row["task_kind"], task_id=args.task_id,
                                  attempt_id=args.attempt_id, reviewer=roles["reviewer"], outcome="failed",
                                  reason=args.reason, category=getattr(args, "category", "business"),

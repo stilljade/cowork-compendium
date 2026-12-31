@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import fcntl
+import hashlib
 import io
 import json
 import logging
@@ -17,13 +18,13 @@ import stat
 import threading
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator
 
-from .config import STATE_DIR, resolve_member_id
+from .config import ROOT, STATE_DIR, resolve_member_id
 
 logger = logging.getLogger("cowork.budget")
 
@@ -203,6 +204,7 @@ def _append_event(path: Path, event: dict[str, Any]) -> None:
     _invalidate_ledger_cache(path)
 
 
+INPUT_TOKEN_FIELDS = ("input_tokens", "cached_input_tokens", "uncached_input_tokens")
 _INPUT_KEYS = ("input_tokens", "inputTokens", "prompt_tokens", "input")
 
 
@@ -264,6 +266,22 @@ def _normalize_usage(usage: Any) -> dict[str, int]:
     return result
 
 
+def delivery_digest(files: Sequence[str | Path] | None) -> str | None:
+    if not files:
+        return None
+    if isinstance(files, (str, Path)):
+        files = [files]
+    hashes = {}
+    for item in files:
+        path = Path(item).expanduser()
+        key = Path(os.path.relpath(path.resolve(strict=True), ROOT)).as_posix()
+        if path.is_symlink() or not path.is_file() or key in hashes:
+            raise ValueError("invalid or duplicate delivery file")
+        hashes[key] = hashlib.sha256(path.read_bytes()).hexdigest()
+    encoded = json.dumps(sorted(hashes.items()), separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def infer_attempt_role(row: dict[str, Any]) -> str:
     """Classify ledger rows as author work or reviewer/audit work."""
     if not isinstance(row, dict):
@@ -296,6 +314,9 @@ def _merge_attempts(events: list[dict[str, Any]], day: str | None = None) -> lis
             current = {
                 "attempt_id": attempt_id,
                 "ts": event.get("ts"),
+                "start_seq": index,
+                "finish_seq": index if event.get("phase") == "finish" or event.get("outcome") == "ok" else None,
+                "finish_ts": event.get("ts") if event.get("phase") == "finish" else None,
                 "day": event.get("day"),
                 "member": event.get("member") or "unknown",
                 "worker": event.get("worker"),
@@ -306,6 +327,11 @@ def _merge_attempts(events: list[dict[str, Any]], day: str | None = None) -> lis
                 "session_id": event.get("session_id"),
                 "source": event.get("source"),
                 "role": event.get("role"),
+                "access": event.get("access"),
+                "reviewed_attempt_id": event.get("reviewed_attempt_id"),
+                "reviewed_files_sha256": event.get("reviewed_files_sha256"),
+                "input_measured": event.get("input_measured", event.get("input_tokens") is not None),
+                "input_complete": all(event.get(k) is not None for k in INPUT_TOKEN_FIELDS),
                 "pid": event.get("pid"),
                 "requested_effort": event.get("requested_effort"),
                 "effective_effort": event.get("effective_effort"),
@@ -327,6 +353,8 @@ def _merge_attempts(events: list[dict[str, Any]], day: str | None = None) -> lis
             order.append(attempt_id)
             continue
         if event.get("phase") == "finish":
+            current["finish_seq"] = index
+            current["finish_ts"] = event.get("ts")
             for key in (
                 "output_chars", "output_tokens", "duration_ms",
                 "outcome", "error", "cached", "effort_clamped", "input_measured",
@@ -335,6 +363,7 @@ def _merge_attempts(events: list[dict[str, Any]], day: str | None = None) -> lis
                     current[key] = event[key]
             if event.get("input_tokens") is not None:
                 current["input_tokens"] = int(event["input_tokens"])
+                current["input_complete"] = all(event.get(k) is not None for k in INPUT_TOKEN_FIELDS)
                 if "estimated" in event:
                     current["estimated"] = bool(event["estimated"])
             if event.get("cached_input_tokens") is not None:
@@ -561,7 +590,23 @@ def begin_dispatch(
     task_id: str | None = None,
     session_id: str | None = None,
     role: str | None = None,
+    access: str | None = None,
+    reviewed_attempt_id: str | None = None,
+    reviewed_files: Sequence[str | Path] | None = None,
+    reviewed_files_sha256: str | None = None,
 ) -> str:
+    from .sessions import worker_access
+
+    if access is None:
+        access = worker_access(worker or member)
+    if access not in ("read-only", "workspace-write"):
+        raise ValueError("invalid access")
+    if reviewed_attempt_id is not None and (not isinstance(reviewed_attempt_id, str) or not reviewed_attempt_id.strip()):
+        raise ValueError("invalid reviewed_attempt_id")
+    if reviewed_files is not None:
+        reviewed_files_sha256 = delivery_digest(reviewed_files)
+        if not reviewed_files_sha256:
+            raise ValueError("empty reviewed_files")
     data = _load_team_for(team)
     canonical = _canonical_member(member, data)
     prompt_chars = int(prompt_chars or 0)
@@ -585,6 +630,9 @@ def begin_dispatch(
         "session_id": session_id,
         "source": source,
         "role": role,
+        "access": access,
+        "reviewed_attempt_id": reviewed_attempt_id,
+        "reviewed_files_sha256": reviewed_files_sha256,
         "pid": os.getpid(),
         "prompt_chars": prompt_chars,
         "input_tokens": estimate_tokens(prompt_chars),
@@ -700,6 +748,11 @@ def record_cache_hit(
     return event["attempt_id"]
 
 
+def consumed_review_ids(events: list[dict[str, Any]]) -> set[str]:
+    return {event["reviewer_attempt_id"] for event in events
+            if event.get("outcome") == "passed" and isinstance(event.get("reviewer_attempt_id"), str)}
+
+
 def record_acceptance(
     *,
     member: str,
@@ -715,6 +768,8 @@ def record_acceptance(
     task_profile: str | None = None,
     task_id: str | None = None,
     attempt_id: str | None = None,
+    reviewer_attempt_id: str | None = None,
+    delivery_sha256: str | None = None,
     require_match: bool = False,
 ) -> None:
     if outcome not in ("passed", "failed"):
@@ -725,6 +780,8 @@ def record_acceptance(
     canonical = _canonical_member(member, data)
     with _ledger_lock() as path:
         events = _read_events(path)
+        if outcome == "passed" and reviewer_attempt_id and reviewer_attempt_id in consumed_review_ids(events):
+            raise ValueError("reviewer_attempt_id already accepted")
         rows = _merge_attempts(events)
         used = {
             event.get("source_attempt_id")
@@ -736,6 +793,7 @@ def record_acceptance(
             if row.get("member") == canonical
             and row.get("task_kind") == task_kind
             and not row.get("cached")
+            and (outcome != "passed" or infer_attempt_role(row) == "author")
             and row.get("attempt_id") not in used
             and (attempt_id is None or row.get("attempt_id") == attempt_id)
             and (task_id is None or row.get("task_id") == task_id)
@@ -764,6 +822,8 @@ def record_acceptance(
             "effective_effort": effective_effort or (match.get("effective_effort") if match else None),
             "task_profile": task_profile or (match.get("task_profile") if match else None),
             "task_id": task_id or (match.get("task_id") if match else None),
+            "reviewer_attempt_id": reviewer_attempt_id,
+            "delivery_sha256": delivery_sha256,
             "source_attempt_id": match.get("attempt_id") if match else None,
         }
         _append_event(path, event)
@@ -886,14 +946,17 @@ def _is_open(events, attempt_id: str) -> bool:
 def _fallback_ledger_snapshot(
     path: Path,
     day: str | None,
+    *,
+    read_only: bool = False,
 ) -> dict[str, list[dict[str, Any]]]:
-    try:
-        with _ledger_lock() as locked:
-            events = _read_events(locked)
-    except OSError:
-        # Read-only ledger directories cannot create the lock file. Reading the
-        # append-only JSONL directly still preserves the fallback contract.
-        events = _read_events(path)
+    if read_only:
+        events = _read_events(_check_path(path))
+    else:
+        try:
+            with _ledger_lock() as locked:
+                events = _read_events(locked)
+        except OSError:
+            events = _read_events(path)
     acceptances = [
         event for event in events
         if isinstance(event, dict)
@@ -924,6 +987,7 @@ def ledger_snapshot(
     day: str | None = None,
     *,
     task_id: str | None = None,
+    read_only: bool = False,
 ) -> dict[str, list[dict[str, Any]]]:
     path = ledger_path()
     cache_key = (str(path), day or "")
@@ -935,7 +999,7 @@ def ledger_snapshot(
             if cached is not None and cached[0] == stat_key:
                 snap = copy.deepcopy(cached[1])
                 return _filter_snapshot_by_task(snap, task_id) if task_id is not None else snap
-    snap = _fallback_ledger_snapshot(path, day)
+    snap = _fallback_ledger_snapshot(path, day, read_only=read_only)
     if use_cache and stat_key is not None:
         post_stat = _ledger_stat_key(path)
         if post_stat is not None and post_stat == stat_key:

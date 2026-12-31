@@ -698,15 +698,28 @@ def _attempt_role(
     source: str | None = None,
     reviewer: str | None = None,
 ) -> str:
-    if task_kind == "research" and reviewer and source not in ("dispatch_deepseek", "codex_review"):
+    if (task_kind in ("research", "planning", "writing", "novel_writing")
+            and reviewer and source not in ("dispatch_deepseek", "codex_review")):
         return "author"
     if (
-        member in READ_ONLY_MEMBERS
+        member in READ_ONLY_MEMBERS or member == "aws_quick"
         or task_kind in ("doc_review", "second_opinion")
         or source in ("dispatch_deepseek", "codex_review")
     ):
         return "reviewer"
     return "author"
+
+
+def dispatch_role(member, task_kind, reviewer, source, role, allowed_tools=None):
+    if role not in (None, "author", "reviewer"):
+        raise ValueError("invalid role")
+    resolved = role or _attempt_role(member, task_kind=task_kind, reviewer=reviewer, source=source)
+    if resolved == "reviewer" and member in ("claude", "claude_adb"):
+        claude_adapter.validate_review_tools(member, allowed_tools)
+    if (resolved == "author" and task_kind in ("code", "script")
+            and sessions.worker_access(member) == "read-only"):
+        raise ValueError("code/script author requires workspace-write")
+    return resolved
 
 
 def _budget_begin(
@@ -722,6 +735,8 @@ def _budget_begin(
     session_id: str | None = None,
     attempt_id: str | None = None,
     role: str | None = None,
+    reviewed_attempt_id: str | None = None,
+    reviewed_files: Sequence[str | Path] | None = None,
 ) -> str:
     if attempt_id is not None:
         if not isinstance(attempt_id, str) or not attempt_id:
@@ -742,7 +757,8 @@ def _budget_begin(
         session_id=session_id,
         prompt_chars=len(prompt) if isinstance(prompt, str) else 0,
         source=source,
-        role=role,
+        access=meta.get("permission_mode") or sessions.worker_access(member),
+        role=role, reviewed_attempt_id=reviewed_attempt_id, reviewed_files=reviewed_files,
     )
 
 
@@ -877,6 +893,7 @@ def build_cli_command(
     task_kind: str | None = None,
     team: dict[str, Any] | None = None,
     _specs: dict[str, dict[str, Any]] | None = None,
+    role: str | None = None,
     add_dirs: Sequence[str | Path] | None = None,
     allowed_tools: Sequence[str] | None = None,
     attach_paths: Sequence[str | Path] | None = None,
@@ -896,6 +913,8 @@ def build_cli_command(
     if member not in specs:
         raise ValueError(f"不支持的成员: {member}")
     spec = specs[member]
+    if role is not None:
+        spec = dict(spec, role=role)
     adapter = _adapter_for_cli_spec(spec)
     command, meta = adapter.build_headless_command(
         member, prompt, executable, model, effort,
@@ -970,6 +989,7 @@ def _resolve_channel_fallback_reason(
 def enforce_dispatch_gates(
     member: str,
     *,
+    permission_mode: str | None = None,
     reviewer: str | None = None,
     task_kind: str | None = None,
     platform: str = "generic",
@@ -1006,7 +1026,8 @@ def enforce_dispatch_gates(
             "PM self-CLI dispatch is blocked to avoid double quota consumption; "
             "execute in current session or pass allow_self_cli=True"
         )
-    if member in WRITE_MEMBERS and task_kind != TaskKind.RESEARCH.value and reviewer is None:
+    if (member in WRITE_MEMBERS and task_kind != TaskKind.RESEARCH.value and reviewer is None
+            and not (member == "claude" and permission_mode == "read-only")):
         raise ValueError("写入类派单必须指定跨家族 reviewer")
     if reviewer is not None:
         _check_role(
@@ -1176,6 +1197,7 @@ def validate_cli_dispatch(
     member: str,
     prompt: str,
     *,
+    role: str | None = None,
     timeout_sec: int | None = None,
     model: str | None = None,
     effort: str | None = None,
@@ -1220,6 +1242,7 @@ def validate_cli_dispatch(
     if member not in DEEPSEEK_CHANNELS and member not in specs:
         raise ValueError(f"不支持的成员: {member}")
     member_id = "deepseek" if member in DEEPSEEK_CHANNELS else specs[member]["member_id"]
+    role = dispatch_role(member, task_kind, reviewer, "dispatch_cli", role, allowed_tools)
     route_meta = {}
     is_pm = member_id == resolve_active_pm(team, main_cli=entry, required=False)
     if (task_id and not is_pm and not member.endswith("_ro")
@@ -1270,6 +1293,7 @@ def validate_cli_dispatch(
         }
         meta.update(route_meta)
         return team, specs, command, meta
+    specs[member]["role"] = role
     if route_meta:
         specs[member]["rework_meta"] = route_meta
     if is_pm:
@@ -1305,6 +1329,7 @@ def validate_cli_dispatch(
     )
     enforce_dispatch_gates(
         member,
+        permission_mode=meta.get("permission_mode"),
         reviewer=reviewer,
         task_kind=task_kind,
         platform=platform,
@@ -1367,6 +1392,7 @@ def _dispatch_bound_cli(
     task_profile: str | None = None,
     reviewer: str | None = None,
     attempt_id: str | None = None,
+    role: str | None = None,
     on_lock_wait: Callable[[dict[str, Any]], None] | None = None,
     on_lock_acquired: Callable[[], None] | None = None,
 ) -> tuple[str, dict[str, Any] | None]:
@@ -1377,7 +1403,7 @@ def _dispatch_bound_cli(
     except ValueError:
         normalized_task = task_id
     discovered: dict[str, str | None] = {"session_id": None}
-    role = _attempt_role(member, task_kind=task_kind, reviewer=reviewer, source="dispatch_cli_bound")
+    role = role or _attempt_role(member, task_kind=task_kind, reviewer=reviewer, source="dispatch_cli_bound")
     _monitor_call(
         monitor.record_run_start,
         monitor_attempt,
@@ -2198,6 +2224,9 @@ def _dispatch_deepseek_headless(
     log_dir: Path | None,
     source: str,
     budget_attempt_id: str | None,
+    role: str | None = None,
+    reviewed_attempt_id: str | None = None,
+    reviewed_files: Sequence[str | Path] | None = None,
     main_identity: tuple[str, str] | None = None,
     reviewer: str | None = None,
     author: str | None = None,
@@ -2208,6 +2237,7 @@ def _dispatch_deepseek_headless(
             raise ValueError("fresh_session 必须为布尔值")
         task_id = sessions.normalize_task_id(task_id)
         mode = meta["permission_mode"]
+        role = dispatch_role(member, task_kind, reviewer, source, role)
         with ExitStack() as locks:
             locks.enter_context(sessions.task_dispatch_lock(task_id, member))
             resume_id = None
@@ -2227,10 +2257,10 @@ def _dispatch_deepseek_headless(
 
             rebuilt_reason = "fresh_session" if fresh_session else meta.get("session_rebuilt_reason")
             attempt_id = _budget_begin(
-                "deepseek", team, prompt=instruction, meta=meta,
+                member, team, prompt=instruction, meta=meta,
                 task_kind=task_kind, task_profile=task_profile, source=source,
                 task_id=task_id, attempt_id=budget_attempt_id,
-                role=_attempt_role(member, task_kind=task_kind, reviewer=reviewer, source=source),
+                role=role, reviewed_attempt_id=reviewed_attempt_id, reviewed_files=reviewed_files,
             )
             started = time.perf_counter()
             discovered: dict[str, str | None] = {"session_id": resume_id}
@@ -2241,7 +2271,7 @@ def _dispatch_deepseek_headless(
                 member=member,
                 worker="deepseek",
                 protocol="deepseek",
-                role=_attempt_role(member, task_kind=task_kind, reviewer=reviewer, source=source),
+                role=role,
                 model=meta.get("model"),
                 effort=meta.get("effective_effort"),
                 mode=mode,
@@ -2448,6 +2478,9 @@ def _dispatch_deepseek_channel(
     fresh_session: bool = False,
     allow_cache: bool = False,
     task_id: str | None = None,
+    role: str | None = None,
+    reviewed_attempt_id: str | None = None,
+    reviewed_files: Sequence[str | Path] | None = None,
     _budget_attempt_id: str | None = None,
 ) -> str:
     try:
@@ -2515,6 +2548,7 @@ def _dispatch_deepseek_channel(
         team=team, meta=meta, task_kind=task_kind, task_profile=task_profile,
         task_id=task_id, fresh_session=fresh_session, allow_cache=allow_cache,
         effective_max_chars=effective_max_chars, log_dir=log_dir,
+        role=role, reviewed_attempt_id=reviewed_attempt_id, reviewed_files=reviewed_files,
         source="dispatch_cli_deepseek", budget_attempt_id=_budget_attempt_id,
         main_identity=main_identity,
         reviewer=reviewer,
@@ -2559,8 +2593,12 @@ def dispatch_cli(
     same_hypothesis_failures: int = 0,
     fresh_session: bool = False,
     task_id: str | None = None,
+    role: str | None = None,
+    reviewed_attempt_id: str | None = None,
+    reviewed_files: Sequence[str | Path] | None = None,
     _budget_attempt_id: str | None = None,
 ) -> str:
+    role = dispatch_role(member, task_kind, reviewer, "dispatch_cli", role, allowed_tools)
     if member in DEEPSEEK_CHANNELS and terminal is False:
         try:
             explicit_main_identity = sessions.normalize_main_identity(main_cli, main_session_id)
@@ -2601,13 +2639,14 @@ def dispatch_cli(
             fresh_session=fresh_session,
             allow_cache=allow_cache,
             task_id=task_id,
+            role=role, reviewed_attempt_id=reviewed_attempt_id, reviewed_files=reviewed_files,
             _budget_attempt_id=_budget_attempt_id,
         )
     try:
         explicit_main_identity = sessions.normalize_main_identity(main_cli, main_session_id)
         main_identity = explicit_main_identity or (None if _background else sessions.get_active_main())
         team, specs, command, meta = validate_cli_dispatch(
-            member, prompt,
+            member, prompt, role=role,
             _entry=main_identity[0] if main_identity else "",
             terminal=terminal,
             timeout_sec=timeout_sec,
@@ -2659,6 +2698,7 @@ def dispatch_cli(
             member,
             prompt,
             task_kind=task_kind,
+            read_only=True if meta.get("permission_mode") == "read-only" else None,
             skip_standard_prompt=skip_standard_prompt,
             team=team,
         )
@@ -2693,7 +2733,7 @@ def dispatch_cli(
                 member, team, prompt=effective_prompt, meta=meta,
                 task_kind=task_kind, task_profile=task_profile, source="dispatch_cli_bound",
                 task_id=task_id, attempt_id=_budget_attempt_id,
-                role=_attempt_role(member, task_kind=task_kind, reviewer=reviewer, source="dispatch_cli_bound"),
+                role=role, reviewed_attempt_id=reviewed_attempt_id, reviewed_files=reviewed_files,
             )
         except (ValueError, OSError) as exc:
             return f"[ERROR] {exc}"
@@ -2725,7 +2765,7 @@ def dispatch_cli(
             task_id=task_id,
             allow_cache=allow_cache,
             task_profile=task_profile,
-            reviewer=reviewer,
+            reviewer=reviewer, role=role,
             attempt_id=attempt_id,
         )
         _budget_finish(
@@ -2744,7 +2784,7 @@ def dispatch_cli(
             member, team, prompt=effective_prompt, meta=meta,
             task_kind=task_kind, task_profile=task_profile, source="dispatch_cli",
             task_id=task_id, attempt_id=_budget_attempt_id,
-            role=_attempt_role(member, task_kind=task_kind, reviewer=reviewer, source="dispatch_cli"),
+            role=role, reviewed_attempt_id=reviewed_attempt_id, reviewed_files=reviewed_files,
         )
     except (ValueError, OSError) as exc:
         return f"[ERROR] {exc}"
@@ -2758,7 +2798,7 @@ def dispatch_cli(
         member=member,
         protocol=one_shot_protocol,
         worker=spec.get("member_id") or member,
-        role=_attempt_role(member, task_kind=task_kind, reviewer=reviewer, source="dispatch_cli"),
+        role=role,
         model=meta.get("model"),
         effort=meta.get("effective_effort"),
         mode=sessions.worker_mode(member, spec),
@@ -2878,6 +2918,7 @@ def _extract_deepseek_final_text(raw_stdout: str, returncode: int) -> tuple[bool
 def validate_deepseek_dispatch(
     task: str,
     *,
+    role: str | None = None,
     timeout_sec: int | None = None,
     effort: str | None = None,
     patch_dir: Path | None = None,
@@ -2917,7 +2958,7 @@ def validate_deepseek_dispatch(
         long_context=long_context, reasoning_insufficient=reasoning_insufficient,
         same_hypothesis_failures=same_hypothesis_failures,
     )
-    if task_kind != TaskKind.RESEARCH.value and author is None:
+    if role != "author" and task_kind != TaskKind.RESEARCH.value and author is None:
         raise ValueError("DeepSeek 非 research 派单必须显式指定 author 以核验跨家族审阅")
     if author is not None:
         check_role(
@@ -2967,11 +3008,15 @@ def dispatch_deepseek(
     long_context: bool = False,
     reasoning_insufficient: bool = False,
     same_hypothesis_failures: int = 0,
+    role: str | None = None,
+    reviewed_attempt_id: str | None = None,
+    reviewed_files: Sequence[str | Path] | None = None,
     _budget_attempt_id: str | None = None,
 ) -> str:
+    role = dispatch_role("deepseek", task_kind, None, "dispatch_deepseek", role)
     try:
         instruction, data = validate_deepseek_dispatch(
-            task,
+            task, role=role,
             terminal=terminal,
             timeout_sec=timeout_sec,
             effort=effort,
@@ -3028,6 +3073,7 @@ def dispatch_deepseek(
         team=data, meta=meta, task_kind=task_kind, task_profile=task_profile,
         task_id=task_id, fresh_session=fresh_session, allow_cache=allow_cache,
         effective_max_chars=effective_max_chars, log_dir=log_dir,
+        role=role, reviewed_attempt_id=reviewed_attempt_id, reviewed_files=reviewed_files,
         source="dispatch_deepseek", budget_attempt_id=_budget_attempt_id,
         main_identity=sessions.get_active_main(),
         author=author,

@@ -70,6 +70,19 @@ def _git(cwd: Path, *args: str, env: dict[str, str] | None = None) -> None:
 
 
 class PausedMemberHardGateTests(unittest.TestCase):
+    def test_read_only_author_cannot_start_implementation(self):
+        with patch.object(dispatch, "_run_command") as run, patch.object(reviews, "_spawn_job") as spawn:
+            for kind in ("code", "script"):
+                for member in ("deepseek_ro", "codex_ro", "agy_ro", "aws_quick"):
+                    args = dict(member=member, prompt="implement", role="author", task_kind=kind)
+                    with self.subTest(kind=kind, member=member):
+                        with self.assertRaisesRegex(ValueError, "workspace-write"):
+                            dispatch.dispatch_cli(**args)
+                        with self.assertRaisesRegex(ValueError, "workspace-write"):
+                            reviews.start_job("cli", **args)
+            run.assert_not_called()
+            spawn.assert_not_called()
+
     def test_retired_channels_are_rejected_even_with_fallback(self):
         for kind in gate.KINDS:
             for channel in ("local_qwen_image", "gemini_web"):

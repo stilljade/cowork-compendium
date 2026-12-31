@@ -366,6 +366,25 @@ class McpAsyncDispatchTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         patch_unpaused_team(self, headless=True, pm="deepseek")
 
+    async def test_review_bindings_reach_dispatch_and_delivery(self):
+        m = _load_mcp(self)
+        fields = dict(role="reviewer", reviewed_attempt_id="a1", reviewed_files=["story.md"])
+        for tool, args, target, method in (
+            (m.dispatch_cli, ("agy_ro", "review"), m._dispatch, "dispatch_cli"),
+            (m.dispatch_deepseek, ("review",), m._dispatch, "dispatch_deepseek"),
+            (m.start_cli_job, ("agy_ro", "review"), m._reviews, "start_job"),
+            (m.start_deepseek_job, ("review",), m._reviews, "start_job"),
+        ):
+            with self.subTest(tool=tool.__name__), patch.object(target, method, return_value="ok") as call:
+                await tool(*args, **fields)
+                for key, value in fields.items():
+                    self.assertEqual(call.call_args.kwargs[key], value)
+        with patch.object(m._gate, "check_delivery", return_value={"ok": True}) as check:
+            m.check_delivery("task", "codex", "deepseek", "author.log", "review.md", "writing",
+                             reviewer_attempt_id="r1", dry_run=True)
+            self.assertEqual(check.call_args.kwargs["reviewer_attempt_id"], "r1")
+            self.assertTrue(check.call_args.kwargs["dry_run"])
+
     async def test_worker_budget_preflight(self):
         from cowork import mcp_server as m
         with patch.object(m._reviews, '_spawn_job') as spawn:
@@ -550,9 +569,10 @@ class McpControlTests(unittest.TestCase):
         read_only = (
             'monitor_runs',
             'probe_team', 'read_job', 'check_role',
-            'status', 'doctor', 'check_dispatch', 'check_review', 'check_delivery',
+            'status', 'doctor', 'check_dispatch', 'check_review',
         )
         non_destructive = (
+            'check_delivery',
             'start_cli_job', 'start_deepseek_job',
             'dispatch_deepseek', 'quota', 'dispatch_cli', 'run_ego_browser',
         )

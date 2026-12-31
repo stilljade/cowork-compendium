@@ -9,9 +9,9 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .config import load_team, resolve_active_pm, resolve_main_cli, resolve_member_id
+from .config import ROOT, load_team, resolve_active_pm, resolve_main_cli, resolve_member_id
 from .taxonomy import TaskGroup, known_kinds
-from . import budget
+from . import budget, contract
 
 logger = logging.getLogger("cowork.gate")
 
@@ -41,9 +41,8 @@ VISUAL_CHANNELS = WEB_CHANNELS
 ALL_DISPATCH_CHANNELS = sorted(WEB_CHANNELS | {"local_cli"})
 PLATFORMS = ("generic", "blog", "social")
 FALLBACK_REASONS = ("quota_exhausted", "web_unavailable", "auth_or_captcha")
-_REVIEW_WINDOW = 32 * 1024
 _REVIEW_VERDICT = re.compile(
-    r"^[#*_>`\s-]*VERDICT[*_`\s]*:[*_`\s]*(APPROVED?|PASS(?:ED)?|REJECT(?:ED)?|FAIL(?:ED)?)(?=\b|_)",
+    r"^[#*_>`\s-]*VERDICT[*_`\s]*:[*_`\s]*(APPROVED?|PASS(?:ED)?|REJECT(?:ED)?|FAIL(?:ED)?|REQUEST_CHANGES)(?=\b|_+(?:\W|$))",
     re.IGNORECASE,
 )
 
@@ -302,35 +301,74 @@ def check_review(
     return {"ok": True}
 
 
-def _first_verdict(chunk: bytes) -> str | None:
-    for line in chunk.decode("utf-8-sig", errors="replace").splitlines():
-        match = _REVIEW_VERDICT.match(line)
-        if match:
-            return match[1].upper()
-    return None
-
-
-def _review_verdict(path: Path) -> str | None:
+def _review_verdict(path: Path) -> str:
+    approved = None
     try:
-        with path.open("rb") as review:
-            size = review.seek(0, 2)
-            review.seek(0)
-            head = review.read(size if size <= 2 * _REVIEW_WINDOW else _REVIEW_WINDOW)
-            if head.startswith(b"[ERROR]"):
-                raise GateInputError("review file appears to be an error log, not a review")
-            verdict = _first_verdict(head)
-            if verdict or size <= 2 * _REVIEW_WINDOW:
-                return verdict
-            # Check the preceding byte so a complete first line is retained.
-            review.seek(size - _REVIEW_WINDOW - 1)
-            preceding = review.read(1)
-            tail = review.read(_REVIEW_WINDOW)
-            if preceding not in (b"\n", b"\r"):
-                boundary = re.search(rb"[\r\n]", tail)
-                tail = tail[boundary.end():] if boundary else b""
-            return _first_verdict(tail)
-    except OSError as exc:
+        with path.open(encoding="utf-8-sig") as review:
+            for index, line in enumerate(review):
+                if index == 0 and line.lstrip().startswith("[ERROR]"):
+                    raise GateInputError("review file appears to be an error log, not a review")
+                match = _REVIEW_VERDICT.match(line)
+                if match:
+                    verdict = match[1].upper()
+                    if verdict.startswith(("REJECT", "FAIL", "REQUEST_CHANGES")):
+                        raise GateInputError(f"review file verdict is {verdict}")
+                    approved = verdict
+    except (OSError, UnicodeError) as exc:
         raise GateInputError("could not read review file") from exc
+    if not approved:
+        raise GateInputError("review file requires an explicit approving VERDICT")
+    return approved
+
+
+def _check_registered_card(folder, key):
+    if key and Path(key).name == key:
+        registered = ROOT / "tasks" / key
+        path = registered / "contract.json"
+        if (path.is_symlink() or path.exists()) and registered.resolve() != folder.resolve():
+            raise GateInputError("registered contract.json required")
+
+
+def _bind_review(folder, task_id, attempt_id, reviewer_attempt_id, author, reviewer, kind, digest, strict):
+    snapshot = budget.ledger_snapshot(read_only=True)
+    rows = snapshot["attempts"]
+    source = next((r for r in rows if r.get("attempt_id") == attempt_id), None)
+    if (not source or not attempt_id or source.get("member") != author or source.get("task_kind") != kind
+            or (task_id is not None and source.get("task_id") != task_id)
+            or source.get("cached") or source.get("outcome") != "ok"
+            or budget.infer_attempt_role(source) != "author"
+            or (kind in ("code", "script") and source.get("access") == "read-only")
+            or any(e.get("source_attempt_id") == attempt_id for e in snapshot["acceptances"])):
+        raise GateInputError("派单不存在、已验收或与任务不符")
+    _check_registered_card(folder, source.get("task_id"))
+    if not strict:
+        return None
+    author_end_ts = budget._parse_event_ts(source.get("finish_ts") or source.get("ts"))
+    if source.get("finish_seq") is None or author_end_ts is None:
+        raise GateInputError("missing author completion evidence")
+    consumed = budget.consumed_review_ids(snapshot["acceptances"])
+    latest = None
+    selected = None
+    for row in rows:
+        rid = row.get("attempt_id")
+        if rid in consumed or (reviewer_attempt_id is not None and rid != reviewer_attempt_id):
+            continue
+        ts = budget._parse_event_ts(row.get("ts"))
+        if (not rid or rid == attempt_id or not source.get("task_id") or row.get("task_id") != source["task_id"]
+                or row.get("member") != reviewer or row.get("role") != "reviewer"
+                or row.get("access") != "read-only" or row.get("cached") or row.get("outcome") != "ok"
+                or row.get("start_seq") is None or row["start_seq"] <= source["finish_seq"]
+                or ts is None or ts < author_end_ts):
+            continue
+        if latest is None or ts >= latest:
+            latest, selected = ts, row
+    if selected is None:
+        raise GateInputError("missing independent read-only reviewer attempt")
+    if selected.get("reviewed_attempt_id") != attempt_id:
+        raise GateInputError("reviewed_attempt_id mismatch")
+    if selected.get("reviewed_files_sha256") != digest:
+        raise GateInputError("reviewed_files_sha256 mismatch")
+    return selected["attempt_id"]
 
 
 def _check_delivery_impl(
@@ -355,13 +393,36 @@ def _check_delivery_impl(
     chatgpt_web_evidence: str | Path | None = None,
     task_id: str | None = None,
     attempt_id: str | None = None,
+    reviewer_attempt_id: str | None = None,
     delivery_files=None,
 ) -> dict[str, Any]:
     team = load_team() if team is None else team
     if not nonempty(task_kind) or task_kind not in get_kinds():
         raise GateInputError("unknown task kind")
-    result = check_role(author, reviewer, pm, fallback_reason, fallback_evidence, team,
-                        main_cli=main_cli, main_session_id=main_session_id)
+    try:
+        folder = Path(task_dir)
+    except TypeError as exc:
+        raise GateInputError("task directory must be a path") from exc
+    try:
+        _check_registered_card(folder, task_id or folder.name)
+        card = contract.read(folder, team)
+    except (OSError, ValueError) as exc:
+        raise GateInputError(str(exc)) from exc
+    try:
+        if card:
+            if task_id not in (None, card["task_id"]) or task_kind != card["task_kind"] or not attempt_id:
+                raise GateInputError("contract.json task mismatch, matching attempt_id required")
+            task_id = card["task_id"]
+        result = check_role(author, reviewer, pm, fallback_reason, fallback_evidence, team,
+                            main_cli=main_cli, main_session_id=main_session_id)
+        if card and any(result[key] != value for key, value in card["roles"].items()):
+            raise GateInputError("contract.json role mismatch")
+    except GateInputError:
+        raise
+    except (OSError, ValueError) as exc:
+        if card or reviewer_attempt_id is not None:
+            raise GateInputError(str(exc)) from exc
+        raise
     author, reviewer = result["author"], result["reviewer"]
     try:
         files = (
@@ -371,6 +432,8 @@ def _check_delivery_impl(
         )
     except TypeError as exc:
         raise GateInputError("task directory, author log and review file must be paths") from exc
+    if card:
+        files += (("contract", folder / "contract.json"),)
     thread = Path(task_dir) / "thread.md"
     if thread.is_symlink() or thread.exists():
         files += (("thread", thread),)
@@ -385,9 +448,7 @@ def _check_delivery_impl(
                 raise GateInputError(f"could not compare {label} and {other_label}") from exc
             if same_file:
                 raise GateInputError(label + " and " + other_label + " must be different files")
-    verdict = _review_verdict(Path(review_file))
-    if verdict and verdict.startswith(("REJECT", "FAIL")):
-        raise GateInputError(f"review file verdict is {verdict}; pass the approving review for this attempt")
+    _review_verdict(Path(review_file))
     from .annotation_guard import check_files
 
     credentials = [path for _, path in files]
@@ -396,6 +457,10 @@ def _check_delivery_impl(
         receipt = json_evidence(web_receipt) or {}
         credentials.extend((receipt.get('frozen_file'), receipt.get('evidence_file')))
     check_files(task_kind, delivery_files, credentials)
+    try:
+        digest = budget.delivery_digest(delivery_files)
+    except (OSError, ValueError) as exc:
+        raise GateInputError(str(exc)) from exc
     if task_kind in get_kinds(TaskGroup.WEB_FIRST.value):
         check_review(
             task_kind=task_kind,
@@ -429,7 +494,11 @@ def _check_delivery_impl(
         except (OSError, RuntimeError, TypeError, ValueError) as exc:
             raise GateInputError(f"verification evidence rejected: {exc}") from exc
         _check_verification(data)
-    return result
+    if attempt_id is not None or reviewer_attempt_id is not None:
+        strict = reviewer_attempt_id is not None or bool(card and card["review"]["strict_version_binding"])
+        reviewer_attempt_id = _bind_review(folder, task_id, attempt_id, reviewer_attempt_id,
+                                           author, reviewer, task_kind, digest, strict)
+    return dict(result, reviewer_attempt_id=reviewer_attempt_id, delivery_sha256=digest)
 
 
 def _record_acceptance(args, kwargs, outcome: str, reason: str | None) -> None:
@@ -458,21 +527,29 @@ def _record_acceptance(args, kwargs, outcome: str, reason: str | None) -> None:
             source="gate.check_delivery",
             task_id=task_id,
             attempt_id=kwargs.get("attempt_id"),
+            reviewer_attempt_id=kwargs.get("reviewer_attempt_id"),
+            delivery_sha256=kwargs.get("delivery_sha256"),
             require_match=kwargs.get("attempt_id") is not None,
         )
     except Exception as exc:
         if outcome == "passed" and kwargs.get("attempt_id") is not None:
+            if isinstance(exc, ValueError):
+                raise GateInputError(str(exc)) from exc
             raise
         logger.warning("acceptance record failed author=%s task_kind=%s err=%s", author, task_kind, exc)
 
 
-def check_delivery(*args, **kwargs):
+def check_delivery(*args, reviewer_attempt_id: str | None = None, dry_run: bool = False, **kwargs):
+    kwargs["reviewer_attempt_id"] = reviewer_attempt_id
     try:
         result = _check_delivery_impl(*args, **kwargs)
     except (GateInputError, TypeError):
         raise
     except Exception as exc:
-        _record_acceptance(args, kwargs, "failed", str(exc))
+        if not dry_run:
+            _record_acceptance(args, kwargs, "failed", str(exc))
         raise
-    _record_acceptance(args, kwargs, "passed", None)
+    result["dry_run"] = dry_run
+    if not dry_run:
+        _record_acceptance(args, {**kwargs, **result}, "passed", None)
     return result

@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from . import budget, cli as cowork_cli, config, dispatch, gate, quota, reviews, sessions
+from . import budget, cli as cowork_cli, config, contract, dispatch, gate, quota, reviews, sessions
 from .config import resolve_member_id
 
 MODES = ("auto", "economy", "quality")
@@ -107,9 +107,7 @@ def _eligible_candidates(status, team_raw, team_applied, task_kind, task_profile
     for channel in routing:
         if not isinstance(channel, str) or channel not in available:
             continue
-        if task_kind != "research" and (
-            channel.endswith("_ro") or channel in dispatch.READ_ONLY_MEMBERS
-        ):
+        if task_kind in ("code", "script") and sessions.worker_access(channel) == "read-only":
             continue
         try:
             member = resolve_member_id(channel, team_applied)
@@ -123,7 +121,7 @@ def _eligible_candidates(status, team_raw, team_applied, task_kind, task_profile
                 if mode == "workspace-write":
                     if task_kind not in dispatch._deepseek_write_task_kinds(team_raw):
                         continue
-                elif task_kind != "research":
+                elif task_kind in ("code", "script"):
                     continue
             except (ValueError, KeyError, TypeError):
                 continue
@@ -325,9 +323,13 @@ def prepare_launch(
     brief = folder / "brief.md"
     if brief.is_symlink() or not brief.is_file():
         raise ValueError("缺少有效的 brief.md")
-    text = brief.read_text(encoding="utf-8")
-    brief_kind, roles = parse_brief_header(text)
-    route = parse_route(text)
+    card = contract.read(folder)
+    if card:
+        brief_kind, roles, route = card["task_kind"], card["roles"], card["route"]
+    else:
+        text = brief.read_text(encoding="utf-8")
+        brief_kind, roles = parse_brief_header(text)
+        route = parse_route(text)
     if route is None:
         raise ValueError("任务卡缺少自动路由记录")
     _validate_route_record(route)
@@ -395,9 +397,9 @@ def prepare_launch(
     if author != route["author"] or author == current_pm:
         raise ValueError("主写成员身份或 PM 归属已变化")
     channel = route["channel"]
-    readonly_channel = channel.endswith("_ro") or channel in dispatch.READ_ONLY_MEMBERS
-    if readonly_channel and kind != "research":
-        raise ValueError("非研究任务禁止只读渠道作为主写")
+    readonly_channel = sessions.worker_access(channel) == "read-only"
+    if readonly_channel and kind in ("code", "script"):
+        raise ValueError("代码任务禁止只读渠道作为主写")
     try:
         channel_member = resolve_member_id(channel, team_applied)
     except (ValueError, KeyError, TypeError):
@@ -412,8 +414,8 @@ def prepare_launch(
         if channel_mode == "workspace-write":
             if kind not in dispatch._deepseek_write_task_kinds(team_raw):
                 raise ValueError(f"DeepSeek 写渠道不允许任务类型 {kind!r}")
-        elif kind != "research":
-            raise ValueError("非研究任务禁止 DeepSeek 只读渠道作为主写")
+        elif kind in ("code", "script"):
+            raise ValueError("代码任务禁止 DeepSeek 只读渠道作为主写")
     member_cfg = (team_applied.get("members") or {}).get(author)
     cli_cfg = member_cfg.get("cli") if isinstance(member_cfg, dict) else None
     profiles = cli_cfg.get("task_profiles") if isinstance(cli_cfg, dict) else None
@@ -479,6 +481,7 @@ def prepare_launch(
             )
     request: dict[str, Any] = {
         "member": channel,
+        "role": "author",
         "prompt": prompt,
         "cwd": requested_cwd,
         "task_kind": kind,
@@ -529,7 +532,7 @@ def launch_task(
         if not dry_run:
             result["attempt_id"] = budget.begin_dispatch(
                 member=route["author"], worker="current_session", task_id=task_id,
-                task_kind=route["task_kind"], task_profile=route["task_profile"], role="author",
+                task_kind=route["task_kind"], task_profile=route["task_profile"], role="author", access="workspace-write",
                 prompt_chars=len(prompt), source="pm.current_session", session_id=resolved["session_id"])
         return result
     if dry_run:
