@@ -8,7 +8,7 @@
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab)](pyproject.toml)
 [![macOS HUD](https://img.shields.io/badge/macOS_HUD-Swift_6_Native-f05138)](#视觉画廊)
 [![MCP](https://img.shields.io/badge/MCP-Streamable_HTTP_%2F_stdio-475569)](#mcp)
-[![Tests](https://img.shields.io/badge/Tests-781_passed-16803c)](tests/)
+[![Tests](https://img.shields.io/badge/Tests-824_passed-16803c)](tests/)
 [![License](https://img.shields.io/badge/License-MIT-475569)](LICENSE)
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [变更记录](CHANGELOG.md) · [互动图谱](docs/index.html) · [常见问题](FAQ.md)
@@ -27,7 +27,7 @@
 | 多会话反复撞上 429 | 官方额度探针、共享冷却账本 `state/quota_cooldowns.json` 和 `avoid_windows` | 其他会话能读到冷却状态，并避开配置的高峰时段。 |
 | 无头上下文膨胀，常规任务误用顶档 | 默认 `cost_effective`，限时 `high_quality`，四端精简无头启动上下文 | 基线输入 Token 降幅为 16.5% 至 63.0%，交互式会话零改动。 |
 | 后台 Agent 难以观察和干预 | Swift 6 macOS HUD、实时 Web SSE 控制台、`monitor` 和 `watch` | 可只读围观，支持的会话可用 `manage.py resume --stop-running` 运行中即时接管（Running Takeover）。 |
-| 提示词规范漂移，冗余注释堆积 | 零外部依赖的 Python 标准库内核用 `pm decide` 自动路由，`annotation_guard` 硬拦冗余注解。 | 781 项测试通过，0 项跳过。 |
+| 提示词规范漂移，冗余注释堆积 | 零外部依赖的 Python 标准库内核用 `pm decide` 自动路由，`annotation_guard` 硬拦冗余注解。 | 824 项测试通过，0 项跳过。 |
 
 **无头输入变化** · Codex -16.5% · DeepSeek 约 -39% · Claude -50.7% · Gemini Pi -63.0%。实际省量取决于本机 MCP 服务和技能数量。限时 `high_quality` 仅在 `architecture`、`core_review`、`decision`、`breakthrough` 四类关键任务开放顶档。
 
@@ -126,6 +126,12 @@ python3 -B manage.py pill start
 
 ### 完整团队协作闭环
 
+| 命令 | 用途 |
+| --- | --- |
+| `run` | 预览或执行任务。提供类型、档位、目标、范围、产物、验收与停止条件即可在执行时建卡。 |
+| `status --task-id` | 查看单个任务的尝试记录和正在运行的派单。 |
+| `accept --run-check` | 检查已复核的文件，按契约绑定主写和复核尝试，记录验收结果。 |
+
 在已启用独立 AGY 执行位的 Codex 会话中，将 `SESSION_ID` 设为当前会话编号。示例任务是为中文 README 链接添加回归测试。
 
 ```bash
@@ -140,9 +146,9 @@ python3 -B manage.py pm start --task-id "$task" --mode auto --reviewer agy_worke
   --deliverable "Regression test" --verify "python3 -B manage.py check --json" --stop "No commits"
 python3 -B manage.py gate check-role --author codex --reviewer agy_worker
 python3 -B manage.py quota mode --member codex --mode high_quality --duration 30m
-python3 -B manage.py pm run --task-id "$task" --prompt "Test missing files and anchors" --dry-run
-python3 -B manage.py pm run --task-id "$task" --prompt "Test missing files and anchors"
-python3 -B manage.py pm board --task-id "$task"
+python3 -B manage.py run --task-id "$task" --prompt "Test missing files and anchors" --dry-run
+python3 -B manage.py run --task-id "$task" --prompt "Test missing files and anchors"
+python3 -B manage.py status --task-id "$task" --json
 ```
 
 返回 `current_session` 时在当前会话执行。若有后台任务，可先只读查看。仅在需要停止后台执行并接管受支持的原生会话时运行最后一条。
@@ -157,9 +163,11 @@ python3 -B manage.py resume --task-id "$task" --stop-running
 
 ```bash
 python3 -B manage.py pm finish --task-id "$task" --attempt-id "${attempt:?}" --outcome ok
+python3 -B manage.py gate pre-review --task-dir "tasks/$task" --task-id "$task" \
+  --author-log "tasks/$task/author.log" --delivery-file "$file"
 ```
 
-新任务的 `contract.json` 记录分工、项目目录和验收要求。主写完成后，用 MCP `start_cli_job` 发起独立只读复核。
+新任务的 `contract.json` 记录分工、项目目录和验收要求。预审通过后，用 MCP `start_cli_job` 发起独立只读复核。
 
 | 参数 | 本例取值 |
 | --- | --- |
@@ -169,19 +177,17 @@ python3 -B manage.py pm finish --task-id "$task" --attempt-id "${attempt:?}" --o
 | `reviewed_files` | 下方检查使用的同一组文件 |
 | `prompt` | 核对实际文件和增量，给出明确的 `VERDICT` |
 
-用 `read_job` 取得复核原文，保存到 `tasks/$task/review.md`。仅在复核明确通过（如 `VERDICT: PASS`）后继续。
+用 `read_job` 取得复核原文，保存到 `tasks/$task/review.md`。仅在复核明确通过（如 `VERDICT: PASS`）后继续。执行前将 `review_attempt` 设为复核派单编号。
 
 ```bash
-receipt=$(python3 -B manage.py check --json --bind "$task" "$attempt" --delivery-file "$file" |
-  python3 -c 'import json, sys; print(json.load(sys.stdin)["verify_evidence"])')
-python3 -B manage.py gate check-delivery --task-kind code --task-dir "tasks/$task" \
-  --task-id "$task" --attempt-id "$attempt" --author codex --reviewer agy_worker \
-  --author-log "tasks/$task/author.log" --review-file "tasks/$task/review.md" \
-  --delivery-file "$file" --verify-evidence "${receipt:?}"
-python3 -B tools/render_compendium_html.py --out docs/index.html
+python3 -B manage.py accept --run-check --task-id "$task" --attempt-id "$attempt" \
+  --reviewer-attempt-id "${review_attempt:?}" --author-log "tasks/$task/author.log" \
+  --review-file "tasks/$task/review.md" --delivery-file "$file" --json
 ```
 
-给 `gate check-delivery` 加上 `--dry-run` 可预检并查看复核编号和文件摘要，不写入验收记录。用 `--reviewer-attempt-id` 指定复核记录。文件内容或清单变动后须重新复核。
+加 `--dry-run` 预览验收，不写入验收记录。文件清单或内容变化后须重新复核。同指纹的签名检查结果可在原检查签发后一小时内复用。设 `COWORK_NO_VERIFY_REUSE=1` 强制重测。
+
+用 `pm reject --rework-type` 区分局部修复 `local_fix`、补证 `missing_evidence`、推理不足 `reasoning` 和环境故障 `env`。连续两次业务返修后自动重试被阻断。局部复审用 `review_scope=local_fix`，先独立通读全部增量，再核销上轮缺口。高风险或 `review_scope=expanded` 会启用新复核会话。
 
 ## 仓库目录结构
 
@@ -207,7 +213,7 @@ tools/
   workflow_entry.py
   audit_public_repo.py
   render_compendium_html.py
-tests/                         781 项测试
+tests/                         824 项测试
 ```
 
 ## 文档与模板

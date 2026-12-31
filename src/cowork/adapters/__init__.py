@@ -35,7 +35,7 @@ ADAPTERS: dict[str, ProviderAdapter] = {
 
 
 _PROTOCOL_ALIASES: dict[str, str] = {
-    "ds": "deepseek", "deepseek_ro": "deepseek", "deepseek_rw": "deepseek",
+    "deepseek_ro": "deepseek", "deepseek_rw": "deepseek",
     "gemini_pi": "pi", "antigravity": "agy",
     "agy_worker": "agy", "agy_ro": "agy", "agy_rw": "agy",
     "aws_quick": "quick",

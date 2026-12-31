@@ -241,10 +241,10 @@ class TaskSessionInteractiveResumeTests(unittest.TestCase):
             )
         self.assertIn("--session-id sid-1", pi_cmd)
         deepseek_cmd = dispatch._interactive_command(
-            "deepseek", executable="/fake/ds", meta={"model": "deepseek-reasoner"},
+            "deepseek", executable="/fake/deepseek", meta={"model": "deepseek-reasoner"},
             cwd="/tmp", session_id="sid-2", resume=True,
         )
-        self.assertIn("--resume sid-2", deepseek_cmd)
+        self.assertIn("--permission-mode read-only --session-id sid-2 -", deepseek_cmd)
         claude_cmd = dispatch._interactive_command(
             "claude", executable="/fake/claude", meta={"model": "gpt-5", "effective_effort": "medium"},
             cwd="/tmp", session_id="sid-3", resume=True,

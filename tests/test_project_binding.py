@@ -126,6 +126,31 @@ class ProjectBindingTests(unittest.TestCase):
         self.assertEqual((report['tests']['ran'], report['tests']['skipped']), (3, 1))
         self.assertNotIn('run_id', report)
 
+    def test_external_reuse_checks_config_sources_and_workspace(self):
+        groups = self.external_run()
+        module = self.project / 'go.mod'
+        module.write_text('module example')
+        self.enterContext(patch.dict(os.environ, COWORK_NO_VERIFY_REUSE='0'))
+        with patch.object(verification, '_run_verifier', return_value=dict(runner='go', returncode=0)) as run:
+            original = verification.run(groups)
+            copy = verification.run(groups)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(copy['reused_from_run_id'], original['run_id'])
+            self.assertEqual(copy['additional_tests'], original['additional_tests'])
+            verification.verify(copy, Path(copy['verify_evidence']), self.folder, self.folder.name, 'a', [self.file])
+            module.write_text('module example2')
+            with self.assertRaisesRegex(ValueError, 'verifier mismatch'):
+                verification.verify(copy, Path(copy['verify_evidence']), self.folder, self.folder.name, 'a', [self.file])
+            self.assertNotIn('reused', verification.run(groups))
+            self.file.write_text('let value = 2;')
+            self.assertNotIn('reused', verification.run(groups))
+            self.assertEqual(run.call_count, 3)
+            other = self.project.parent / 'other'
+            other.mkdir()
+            (other / 'go.mod').write_text(module.read_text())
+            self.assertIsNone(verification._reusable(other, self.snapshot.return_value,
+                                                     verification._verifier_digest(other)))
+
     def test_external_fixed_tool_commands_and_failure(self):
         (self.project / 'package.json').write_text(json.dumps(dict(scripts=dict(test='node test.js'))))
         (self.project / 'go.mod').write_text('module example')

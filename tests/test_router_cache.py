@@ -373,7 +373,7 @@ class DeepSeekCacheTests(unittest.TestCase):
     def test_dispatch_deepseek_allow_cache_runs_twice(self):
         final = json.dumps({"type": "final", "reason": {"kind": "completed"}, "text": "DEEPSEEK_CACHED"})
         with patch.object(dispatch, "load_team", return_value=self.team), \
-             patch.object(dispatch, "resolve_bin", return_value="/fake/ds"), \
+             patch.object(dispatch, "resolve_bin", return_value="/fake/deepseek"), \
              patch.object(dispatch.subprocess, "run", return_value=Mock(returncode=0, stdout=final)) as run:
             first = dispatch.dispatch_deepseek("调研问题", task_kind="research", task_profile="research", allow_cache=True, cwd="/tmp", terminal=False)
             second = dispatch.dispatch_deepseek("调研问题", task_kind="research", task_profile="research", allow_cache=True, cwd="/tmp", terminal=False)

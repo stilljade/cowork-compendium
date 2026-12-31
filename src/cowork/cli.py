@@ -421,18 +421,7 @@ def _member_cli_installed(ident: str, entry: dict[str, Any], probe: dict[str, An
     binaries = probe.get("binaries") if isinstance(probe.get("binaries"), dict) else {}
     if isinstance(cli_cfg, dict):
         exe = cli_cfg.get("executable")
-        fallback = cli_cfg.get("fallback_executable")
-        if ident == "deepseek" or exe in ("deepseek", "ds"):
-            ds_info = probe.get("deepseek") if isinstance(probe.get("deepseek"), dict) else {}
-            chosen = ds_info.get("executable")
-            if isinstance(chosen, str) and chosen:
-                path = binaries.get(chosen) if chosen in binaries else chosen
-            else:
-                path = binaries.get("ds") or binaries.get("deepseek")
-            return bool(path), path
         path = binaries.get(exe) if isinstance(exe, str) else None
-        if not path and isinstance(fallback, str):
-            path = binaries.get(fallback)
         return bool(path), path
     if isinstance(entry.get("web"), dict) or ident != "antigravity":
         # Non-CLI web media channels (google_flow / chatgpt_web) rely on ego-browser
@@ -927,14 +916,12 @@ def doctor(*, e2e: bool = False) -> dict[str, Any]:
     if has_active_web:
         required.append("ego-browser")
     if deepseek_active:
-        required.extend(["ds", "deepseek"])
+        required.append("deepseek")
     pm_cli = team["members"][active_pm].get("cli") if active_pm in team["members"] else None
     if pm_cli and pm_cli["executable"] not in required:
         required.append(pm_cli["executable"])
     required_binaries = {k: probe["binaries"].get(k) for k in required}
-    binaries_ok = all(
-        path for name, path in required_binaries.items() if name not in ("ds", "deepseek")
-    ) and (not deepseek_active or bool(required_binaries.get("ds") or required_binaries.get("deepseek")))
+    binaries_ok = all(required_binaries.values())
     patches_ok = (not deepseek_active) or all(patches.values())
     ok = binaries_ok and patches_ok and all(d["exists"] for d in st["databases"].values())
     mcp_http = _http_mcp_health()
@@ -1240,6 +1227,13 @@ def _build_gate_parser() -> Parser:
     parser = Parser(prog="cowork gate", description="Check roles and evidence before dispatch, review, or delivery.")
     sub = parser.add_subparsers(dest="command", required=True, parser_class=Parser)
 
+    pre = sub.add_parser("pre-review")
+    pre.add_argument("--task-dir", required=True)
+    pre.add_argument("--task-id")
+    pre.add_argument("--author-log", help="Provide a separate, nonempty author log")
+    pre.add_argument("--delivery-file", dest="delivery_files", action="append",
+                     help="Repeat for each file. Required for code, scripts and writing")
+    pre.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     for name in ("check-role", "check-delivery"):
         p = sub.add_parser(name)
         p.add_argument("--author", required=True)
@@ -1462,7 +1456,10 @@ def gate_main(argv: list[str] | None = None) -> int:
         parser = _build_gate_parser()
         args = vars(parser.parse_args(argv))
         cmd = args.pop("command")
-        if cmd == "check-role":
+        if cmd == "pre-review":
+            args.pop("json", None)
+            result = gate.check_pre_review(**args)
+        elif cmd == "check-role":
             result = gate.check_role(**args)
         elif cmd == "check-delivery":
             result = gate.check_delivery(**args)
@@ -1654,11 +1651,9 @@ def _resume_executable(protocol: str, record: dict[str, Any], team: dict[str, An
         try:
             spec = dispatch._deepseek_spec(team)
             executable = dispatch.resolve_bin(spec["executable"], default_path=spec["default_path"])
-            if not executable and spec.get("fallback_executable"):
-                executable = dispatch.resolve_bin(spec["fallback_executable"])
-            return executable or spec.get("default_path") or "ds"
+            return executable or spec.get("default_path") or "deepseek"
         except Exception:
-            return "ds"
+            return "deepseek"
     specs = dispatch._cli_specs(team)
     member = record.get("worker") or record.get("member")
     spec = specs.get(member) if isinstance(member, str) else None
@@ -1848,7 +1843,7 @@ def _legacy_worker_matches(pid: int, protocol: str) -> bool:
             argv = argv[1:]
             executable = Path(argv[0]).name.removesuffix(".js")
         expected = {
-            "codex": {"codex"}, "agy": {"agy"}, "deepseek": {"ds", "deepseek", "deepseek-tui"},
+            "codex": {"codex"}, "agy": {"agy"}, "deepseek": {"deepseek"},
             "pi": {"pi", "gemini_pi"}, "claude": {"claude"}, "grok": {"grok"},
             "doubao": {"doubao"}, "codebuddy": {"codebuddy"},
         }
@@ -1907,14 +1902,14 @@ def _stop_worker(pid: int, run: dict[str, Any]) -> None:
 def _record_stopped_run(run: dict[str, Any], preview: dict[str, Any]) -> None:
     member = preview["member"]
     sid = preview["session_id"]
-    rows = sessions.list_task_sessions(task_id=preview["task_id"], worker=member)
+    rows = sessions.list_task_sessions(task_id=preview["task_id"], worker=member, role=run.get("role"))
     if any(row.get("session_id") == sid and row.get("status") == "stopped"
            and row.get("last_note") == "takeover_stopped" and not row.get("last_error") for row in rows):
         return
     sessions.record_task_session(
         preview["task_id"], member=member, worker_member=run.get("worker_member") or run.get("worker"),
         protocol=preview["protocol"], session_id=sid, session_file=preview["resume_file"],
-        mode=run.get("mode"), model=run.get("model"), effort=run.get("effort"),
+        mode=run.get("mode"), model=run.get("model"), effort=run.get("effort"), role=run.get("role"),
         cwd=preview["cwd"], status="stopped", error=None, note="takeover_stopped",
     )
 
@@ -2004,6 +1999,8 @@ def resume_task(
         if member and member.endswith(("_ro", "_rw")) and member != worker:
             raise ValueError(f"派单成员 {worker} 与指定成员 {member} 读写模式不符，拒绝接管")
         for row in _member_sessions(rows, worker, team):
+            if record.get("role") and row.get("role") and row["role"] != record["role"]:
+                continue
             if row.get("protocol") != record["protocol"]:
                 continue
             if not sessions.is_valid_session_id(record.get("session_id")):
@@ -2475,9 +2472,12 @@ Setup and checks
   taxonomy [--json]
 
 Tasks and verification
+  run --task-id <id> --prompt <text> [--dry-run]
+  status --task-id <id> [--json]
+  accept --task-id <id> --run-check
   pm decide|start|run|finish|board|reject|export-thread
   pm export-thread --task-id <id> [--out <path>] [--json]
-  gate check-role|check-dispatch|check-review|check-delivery|check-skip
+  gate pre-review|check-role|check-dispatch|check-review|check-delivery|check-skip
   pack-context --goal "Review changes" --files app.py:1-80 --include-diff
 
 Team and usage
@@ -2656,6 +2656,32 @@ def pill_main(argv: list[str] | None = None) -> int:
     return 0 if result.get("ok") else 1
 
 
+def _accept(args):
+    from . import contract, verification
+
+    if not re.fullmatch(r"[\w-][\w.-]{0,159}", args.task_id):
+        raise ValueError("无效的任务编号")
+    folder = ROOT / "tasks" / args.task_id
+    card = contract.read(folder)
+    if not card:
+        raise ValueError("accept 需要 contract.json")
+    proof = args.verify_evidence
+    if args.run_check and not proof:
+        result = verification.run([((args.task_id, args.attempt_id), args.delivery_files)])
+        if not result["ok"]:
+            return result
+        proof = result["verify_evidence"]
+        if not proof:
+            raise ValueError("缺少绑定验证凭证")
+    return gate.check_delivery(
+        task_dir=folder, task_id=args.task_id, author=card["roles"]["author"],
+        reviewer=card["roles"]["reviewer"], task_kind=card["task_kind"],
+        author_log=args.author_log, review_file=args.review_file, delivery_files=args.delivery_files,
+        attempt_id=args.attempt_id, reviewer_attempt_id=args.reviewer_attempt_id,
+        verify_evidence=proof, dry_run=args.dry_run,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="cowork",
@@ -2667,6 +2693,22 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     from . import pm
     pm.configure(sub.add_parser("pm", help="Plan tasks, dispatch work, and track attempts"))
+    run = sub.add_parser("run", help="Run an existing task or create one with acceptance criteria")
+    accept = sub.add_parser("accept", help="Verify a delivery against its contract")
+    for command in (run, accept):
+        command.add_argument("--task-id", required=True)
+        command.add_argument("--json", action="store_true")
+        command.add_argument("--dry-run", action="store_true")
+    run.add_argument("--prompt", required=True)
+    run.add_argument("--task-kind", choices=gate.get_kinds())
+    for option in ("task-profile", "goal", "scope", "deliverable", "verify", "stop", "reviewer", "cwd"):
+        run.add_argument("--" + option)
+    run.set_defaults(mode="auto", risk="unknown", verifiability="unknown")
+    for option in ("attempt-id", "reviewer-attempt-id", "author-log", "review-file"):
+        accept.add_argument("--" + option, required=True)
+    accept.add_argument("--delivery-file", action="append", dest="delivery_files", required=True)
+    accept.add_argument("--verify-evidence")
+    accept.add_argument("--run-check", action="store_true")
     for name, help_text in (
         ("init", "Detect installed CLIs and choose team members and a PM"),
         ("status", "Show team settings, the active PM, and local state"),
@@ -2684,7 +2726,7 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--json", action="store_true")
         if name == "check":
             p.add_argument("--bind", nargs=2, metavar=("TASK_ID", "ATTEMPT_ID"), dest="bindings",
-                           action=_CheckBinding, help="Bind files to a task and attempt (repeatable). Passing checks return verify_evidence valid for one hour")
+                           action=_CheckBinding, help="Bind files to a task and attempt (repeatable). Passing checks return verify_evidence valid for one hour. Set COWORK_NO_VERIFY_REUSE=1 to rerun checks")
             p.add_argument("--delivery-file", metavar="FILE", dest="bindings", action=_CheckBinding,
                            help="Add a workspace file to the current binding (repeatable)")
         if name == "init":
@@ -2695,6 +2737,7 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--add", nargs="+", default=None, help="Add members to the current team")
             p.add_argument("--remove", nargs="+", default=None, help="Hide and pause members")
         if name == "status":
+            p.add_argument("--task-id")
             p.add_argument("--main-cli")
             p.add_argument("--main-session-id")
         if name == "doctor":
@@ -2763,7 +2806,11 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("unrecognized arguments: " + " ".join(rest))
 
     try:
-        if args.command == "pm":
+        if args.command == "run":
+            result = pm.run_task(args)
+        elif args.command == "accept":
+            result = _accept(args)
+        elif args.command == "pm":
             result = pm.run(args)
             if args.action == "export-thread" and not args.out and not args.json:
                 print(result["content"], end="")
@@ -2793,6 +2840,11 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
         elif args.command == "status":
             result = status(args.main_cli, args.main_session_id)
+            if args.task_id is not None:
+                if not re.fullmatch(r"[\w-][\w.-]{0,159}", args.task_id):
+                    raise ValueError("无效的任务编号")
+                result.update(task_id=args.task_id, board=pm.board(budget.ledger_snapshot(task_id=args.task_id), args.task_id),
+                              monitor=monitor.find_matching_runs(task_id=args.task_id, active_only=True))
         elif args.command == "doctor":
             result = doctor(e2e=args.e2e)
         elif args.command == "git-preflight":
@@ -2932,6 +2984,8 @@ def main(argv: list[str] | None = None) -> int:
         hints = {
             "init": "检查 config/team.json 权限与本机 PATH 配置。",
             "pm": "检查任务编号、角色与验收记录",
+            "run": "检查任务卡、实时 PM 与可用的跨家族复核人。",
+            "accept": "核对契约、作者和复核尝试、文件及绑定凭证。",
             "status": "检查 config/team.json 的格式，以及 state 下配置的数据库是否可读。",
             "check": "先运行 status --json 排查配置和状态目录，再检查当前 Python 能否启动 unittest。",
             "doctor": "先运行 status --json 排查配置，再检查 PATH 和 config/deepseek_patches/。",

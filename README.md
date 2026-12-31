@@ -8,7 +8,7 @@ Coordinate multiple AI CLI subscriptions, track each run in a native Swift 6 mac
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab)](pyproject.toml)
 [![macOS HUD](https://img.shields.io/badge/macOS_HUD-Swift_6_Native-f05138)](#visual-gallery)
 [![MCP](https://img.shields.io/badge/MCP-Streamable_HTTP_%2F_stdio-475569)](#mcp)
-[![Tests](https://img.shields.io/badge/Tests-781_passed-16803c)](tests/)
+[![Tests](https://img.shields.io/badge/Tests-824_passed-16803c)](tests/)
 [![License](https://img.shields.io/badge/License-MIT-475569)](LICENSE)
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [Changelog](CHANGELOG.md) · [Interactive Compendium](docs/index.html) · [FAQ](FAQ.md)
@@ -27,7 +27,7 @@ Follow a task from dispatch to completion · [1080p demo](docs/assets/showcase/d
 | Sessions repeat the same 429 | Official quota probes, shared `state/quota_cooldowns.json` and `avoid_windows` | Other sessions see the cooldown and avoid dispatch during configured peak hours. |
 | Headless context grows and routine jobs use premium tiers | Default `cost_effective`, timed `high_quality` and lean startup on four CLIs | Baseline input tokens fell 16.5% to 63.0%. Interactive sessions are unchanged. |
 | Background agents are hard to inspect | Swift 6 macOS HUD, live Web SSE console, `monitor` and `watch` | Inspect a live run read-only or take over a supported session with `manage.py resume --stop-running` (Running Takeover). |
-| Prompt rules drift and redundant comments accumulate | A standard-library-only Python core routes via `pm decide` and blocks redundant annotations via `annotation_guard`. | 781 tests passed, 0 skipped. |
+| Prompt rules drift and redundant comments accumulate | A standard-library-only Python core routes via `pm decide` and blocks redundant annotations via `annotation_guard`. | 824 tests passed, 0 skipped. |
 
 **Headless input delta** · Codex -16.5% · DeepSeek ≈-39% · Claude -50.7% · Gemini Pi -63.0%. Savings depend on local MCP servers and installed skills. Timed `high_quality` reserves top tiers for `architecture`, `core_review`, `decision` and `breakthrough`.
 
@@ -126,6 +126,12 @@ python3 -B manage.py pill start
 
 ### Full Team Workflow
 
+| Command | Purpose |
+| --- | --- |
+| `run` | Preview or launch a task. Supply the task kind, profile, goal, scope, deliverable, verification and stop criteria to create a card on launch. |
+| `status --task-id` | Inspect attempts and active runs for one task. |
+| `accept --run-check` | Check the reviewed files and bind the result to the author and reviewer attempts in the contract. |
+
 Use an active Codex session with the independent AGY worker enabled. Set `SESSION_ID` to the current session ID. This example adds a regression test for Chinese README links.
 
 ```bash
@@ -140,9 +146,9 @@ python3 -B manage.py pm start --task-id "$task" --mode auto --reviewer agy_worke
   --deliverable "Regression test" --verify "python3 -B manage.py check --json" --stop "No commits"
 python3 -B manage.py gate check-role --author codex --reviewer agy_worker
 python3 -B manage.py quota mode --member codex --mode high_quality --duration 30m
-python3 -B manage.py pm run --task-id "$task" --prompt "Test missing files and anchors" --dry-run
-python3 -B manage.py pm run --task-id "$task" --prompt "Test missing files and anchors"
-python3 -B manage.py pm board --task-id "$task"
+python3 -B manage.py run --task-id "$task" --prompt "Test missing files and anchors" --dry-run
+python3 -B manage.py run --task-id "$task" --prompt "Test missing files and anchors"
+python3 -B manage.py status --task-id "$task" --json
 ```
 
 For `current_session`, do the work here. For a running background job, inspect it first. Only run the last command to stop the worker and resume its supported native session.
@@ -157,9 +163,11 @@ Set `attempt` to the author's `attempt_id` on the board. Save `tasks/$task/autho
 
 ```bash
 python3 -B manage.py pm finish --task-id "$task" --attempt-id "${attempt:?}" --outcome ok
+python3 -B manage.py gate pre-review --task-dir "tasks/$task" --task-id "$task" \
+  --author-log "tasks/$task/author.log" --delivery-file "$file"
 ```
 
-New cards store roles, project directory and acceptance criteria in `contract.json`. Once the author finishes, request an independent read-only review with MCP `start_cli_job`.
+New cards store roles, project directory and acceptance criteria in `contract.json`. Once pre-review passes, request an independent read-only review with MCP `start_cli_job`.
 
 | Parameter | Value for this example |
 | --- | --- |
@@ -169,19 +177,17 @@ New cards store roles, project directory and acceptance criteria in `contract.js
 | `reviewed_files` | Same file list as the checks below |
 | `prompt` | Review the actual files and diff. Give an explicit `VERDICT`. |
 
-Save the original review from `read_job` to `tasks/$task/review.md`. Continue only with explicit approval such as `VERDICT: PASS`.
+Save the original review from `read_job` to `tasks/$task/review.md`. Continue only with explicit approval such as `VERDICT: PASS`. Set `review_attempt` to the reviewer’s attempt ID before running this command.
 
 ```bash
-receipt=$(python3 -B manage.py check --json --bind "$task" "$attempt" --delivery-file "$file" |
-  python3 -c 'import json, sys; print(json.load(sys.stdin)["verify_evidence"])')
-python3 -B manage.py gate check-delivery --task-kind code --task-dir "tasks/$task" \
-  --task-id "$task" --attempt-id "$attempt" --author codex --reviewer agy_worker \
-  --author-log "tasks/$task/author.log" --review-file "tasks/$task/review.md" \
-  --delivery-file "$file" --verify-evidence "${receipt:?}"
-python3 -B tools/render_compendium_html.py --out docs/index.html
+python3 -B manage.py accept --run-check --task-id "$task" --attempt-id "$attempt" \
+  --reviewer-attempt-id "${review_attempt:?}" --author-log "tasks/$task/author.log" \
+  --review-file "tasks/$task/review.md" --delivery-file "$file" --json
 ```
 
-Use `gate check-delivery --dry-run` to preview the reviewer attempt ID and file digest without recording acceptance. Pin a review with `--reviewer-attempt-id`. Changes to file contents or the file list require a fresh review.
+Use `--dry-run` to preview acceptance without recording it. Changes to the file list or contents require another review. A matching signed check can be reused until one hour after the original check. Set `COWORK_NO_VERIFY_REUSE=1` to rerun the suite.
+
+For rework, use `pm reject --rework-type` with `local_fix`, `missing_evidence`, `reasoning` or `env`. Two consecutive non-environment rejections stop automatic retries. For a local follow-up, use `review_scope=local_fix` and inspect the entire diff before checking prior findings. High risk or `review_scope=expanded` starts a fresh review session.
 
 ## Repository Layout
 
@@ -207,7 +213,7 @@ tools/
   workflow_entry.py
   audit_public_repo.py
   render_compendium_html.py
-tests/                         781 tests
+tests/                         824 tests
 ```
 
 ## Documentation & Templates

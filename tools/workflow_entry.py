@@ -18,7 +18,7 @@ SOURCES = ('AGENTS.md', SKILL, 'config/team.json', 'config/guide.json')
 BEGIN = '<!-- COWORK-WORKFLOW:BEGIN -->'
 END = '<!-- COWORK-WORKFLOW:END -->'
 CLIENTS = {
-    '.deepseek/AGENTS.md': ('deepseek', 'ds'),
+    '.deepseek/AGENTS.md': ('deepseek',),
     '.gemini/config/GEMINI.md': ('antigravity', 'agy'),
     '.codex/AGENTS.md': ('codex', 'chatgpt'),
     '.claude/CLAUDE.md': ('claude',),

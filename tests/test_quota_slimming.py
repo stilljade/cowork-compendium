@@ -64,7 +64,7 @@ class QuotaSlimmingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             log_dir = Path(tmp) / "deepseek_logs"
             with patch.object(quota, "check_available"), \
-                 patch.object(dispatch, "resolve_bin", return_value="/fake/ds"), \
+                 patch.object(dispatch, "resolve_bin", return_value="/fake/deepseek"), \
                  patch.object(dispatch.subprocess, "run", return_value=Mock(returncode=0, stdout=final, stderr="")):
                 summary = dispatch.dispatch_deepseek(
                     "review", author="codex", task_kind="code", task_profile="development",
@@ -245,7 +245,7 @@ class QuotaSlimmingTests(unittest.TestCase):
 
             deepseek_final = json.dumps({"type": "final", "reason": {"kind": "completed"}, "text": "APPROVE"})
             with patch.object(quota, "check_available"), \
-                 patch.object(dispatch, "resolve_bin", return_value="/fake/ds"), \
+                 patch.object(dispatch, "resolve_bin", return_value="/fake/deepseek"), \
                  patch.object(dispatch.subprocess, "run", return_value=Mock(returncode=0, stdout=deepseek_final, stderr="")) as run:
                 out_deepseek = dispatch.dispatch_deepseek(
                     "仅核查 demo.py 第 2-3 行",

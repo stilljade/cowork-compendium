@@ -1908,6 +1908,8 @@ class PillSwiftSourceTests(unittest.TestCase):
         if not swiftc and Path("/usr/bin/swiftc").is_file():
             swiftc = "/usr/bin/swiftc"
         if not swiftc:
+            if sys.platform == "darwin":
+                self.fail("macOS 缺少 swiftc 工具链，无法完成 Swift 编译校验")
             return
         cache_root = ROOT / "state"
         cache_root.mkdir(parents=True, exist_ok=True)
@@ -2007,6 +2009,8 @@ class PillSwiftSourceTests(unittest.TestCase):
         if not swiftc and Path("/usr/bin/swiftc").is_file():
             swiftc = "/usr/bin/swiftc"
         if not swiftc:
+            if sys.platform == "darwin":
+                self.fail("macOS 缺少 swiftc 工具链，无法完成 Swift 编译校验")
             return
         cache_root = ROOT / "state"
         cache_root.mkdir(parents=True, exist_ok=True)

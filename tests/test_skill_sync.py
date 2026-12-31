@@ -33,6 +33,9 @@ class TestCodeFirstSkillSync(unittest.TestCase):
         self.team = load_team_config(DEFAULT_TEAM_PATH)
         self.skill_text = DEFAULT_SKILL_PATH.read_text(encoding="utf-8")
 
+    def test_rule_wall_size(self):
+        self.assertLess(len((REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")) + len(self.skill_text), 6000)
+
     def test_skill_is_in_sync_with_team_json(self) -> None:
         ok, detail = check_skill_sync(self.skill_text, self.team)
         self.assertTrue(ok, msg=f"SKILL.md drifted from config/team.json:\n{detail}")

@@ -38,6 +38,8 @@ MAX_RECENT_RUNS = 50
 ACTIVE_RUN_STATUSES = ("running", "queued_for_lock")
 EVENTS_MAX_BYTES = 2 * 1024 * 1024
 EVENTS_KEEP_LINES = 500
+LIVE_MAX_BYTES = 1024 * 1024
+LIVE_KEEP_BYTES = 256 * 1024
 _MAX_SUMMARY_CHARS = 160
 _DEFAULT_MONITOR_DIR = MONITOR_DIR
 _DEFAULT_STATE_DIR = STATE_DIR
@@ -203,6 +205,26 @@ def _append_live(directory: Path, message: str) -> None:
         stream.write(f"{_clock()} {clean}\n")
         stream.flush()
         os.fsync(stream.fileno())
+        if stream.tell() <= LIVE_MAX_BYTES:
+            return
+    with path.open("rb") as stream:
+        length = stream.seek(0, os.SEEK_END)
+        offset = max(0, length - LIVE_KEEP_BYTES)
+        stream.seek(offset)
+        tail = stream.read()
+    start = tail.find(b"\n") + 1 if offset else 0
+    if start < len(tail):
+        tail = tail[start:]
+    else:
+        tail = tail.decode("utf-8", "ignore").encode("utf-8")
+    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as tmp:
+        try:
+            tmp.write(tail)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
 
 
 def _clean_summary(text: Any) -> str | None:

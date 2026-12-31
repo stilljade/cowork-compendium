@@ -308,6 +308,14 @@ def resolve_project_root(cwd: str) -> str:
     return str(path)
 
 
+def _binding_key(scope: dict[str, Any], role: str | None = None) -> str:
+    fields = [scope.get(name) for name in ("main_cli", "main_session_id", "worker", "mode", "project_root")]
+    if role is not None:
+        fields.append(role)
+    material = json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
+
+
 def binding_scope(
     main_identity: tuple[str, str],
     member: str,
@@ -318,21 +326,18 @@ def binding_scope(
     project_root = resolve_project_root(cwd)
     mode = worker_mode(member, spec)
     worker = member
-    material = json.dumps(
-        [main_cli, main_session_id, worker, mode, project_root],
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
-    key = hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
-    return key, {
+    role = spec.get("role") or ""
+    scope = {
         "main_cli": main_cli,
         "main_session_id": main_session_id,
         "worker": worker,
         "worker_member": spec.get("member_id") or worker,
         "mode": mode,
+        "role": role,
         "project_root": project_root,
         "initial_cwd": _canonical_cwd(cwd),
     }
+    return _binding_key(scope, role), scope
 
 
 def _load_store() -> dict[str, Any]:
@@ -383,11 +388,48 @@ def _save_store(data: dict[str, Any]) -> None:
         raise
 
 
-def get_binding(key: str) -> dict[str, Any] | None:
+def _legacy_role_allowed(row: dict[str, Any], role: str) -> bool:
+    if row.get("role"):
+        return row["role"] == role
+    return role == "author" or (role == "reviewer" and row.get("mode") != "workspace-write")
+
+
+def _legacy_binding_key(bindings: dict, key: str, scope: dict[str, Any]) -> str | None:
+    role = scope.get("role")
+    if not role or key != _binding_key(scope, role):
+        return None
+    old_key = _binding_key(scope)
+    old = bindings.get(old_key)
+    if not isinstance(old, dict) or not _legacy_role_allowed(old, role):
+        return None
+    other = "reviewer" if role == "author" else "author"
+    if not old.get("role") and _binding_key(scope, other) in bindings:
+        return None
+    return old_key
+
+
+def _binding_for_update(bindings: dict, key: str, scope: dict[str, Any]) -> dict[str, Any]:
+    old_key = _legacy_binding_key(bindings, key, scope)
+    legacy = bindings.pop(old_key) if old_key else {}
+    record = bindings.get(key, legacy)
+    return record if isinstance(record, dict) else {}
+
+
+def get_binding(key: str, scope: dict[str, Any] | None = None) -> dict[str, Any] | None:
     with _store_lock():
-        data = _load_store()
-    record = data["bindings"].get(key)
-    return dict(record) if isinstance(record, dict) else None
+        bindings = _load_store()["bindings"]
+    if key in bindings:
+        record = bindings[key]
+        return dict(record) if isinstance(record, dict) else None
+    if scope is not None:
+        old_key = _legacy_binding_key(bindings, key, scope)
+        return dict(bindings[old_key]) if old_key else None
+    for old_key, row in bindings.items():
+        if isinstance(row, dict) and old_key == _binding_key(row):
+            for role in ("author", "reviewer"):
+                if _legacy_binding_key(bindings, key, dict(row, role=role)) == old_key:
+                    return dict(row)
+    return None
 
 
 def active_main_info() -> dict[str, Any] | None:
@@ -555,9 +597,7 @@ def update_success(
     now = _now()
     with _store_lock():
         data = _load_store()
-        existing = data["bindings"].get(key)
-        if not isinstance(existing, dict):
-            existing = {}
+        existing = _binding_for_update(data["bindings"], key, scope)
         session_changed = bool(
             (existing.get("session_id") and existing.get("session_id") != session_id)
             or rebuilt_reason
@@ -615,9 +655,7 @@ def remember_session(
     now = _now()
     with _store_lock():
         data = _load_store()
-        existing = data["bindings"].get(key)
-        if not isinstance(existing, dict):
-            existing = {}
+        existing = _binding_for_update(data["bindings"], key, scope)
         session_changed = bool(
             (existing.get("session_id") and existing.get("session_id") != session_id)
             or rebuilt_reason
@@ -650,13 +688,16 @@ def remember_session(
     return record
 
 
-def mark_invalid(key: str, reason: str, *, rebuilt_reason: str | None = None) -> None:
+def mark_invalid(key: str, reason: str, *, rebuilt_reason: str | None = None,
+                 scope: dict[str, Any] | None = None) -> None:
     now = _now()
     with _store_lock():
         data = _load_store()
-        record = data["bindings"].get(key)
-        if not isinstance(record, dict):
+        record = _binding_for_update(data["bindings"], key, scope or {})
+        if not record:
             return
+        if scope:
+            record.update(scope)
         record["status"] = "invalid"
         record["session_id"] = None
         record["last_error"] = str(reason)[:500]
@@ -691,8 +732,10 @@ def _task_store_lock() -> Iterator[Path]:
 
 
 def _task_key(row: dict[str, Any]) -> str:
-    return json.dumps([row.get(key) for key in ("task_id", "worker", "mode", "project_root")],
-                      ensure_ascii=False, separators=(",", ":"))
+    scope = [row.get(key) for key in ("task_id", "worker", "mode", "project_root")]
+    if row.get("role"):
+        scope.append(row["role"])
+    return json.dumps(scope, ensure_ascii=False, separators=(",", ":"))
 
 
 def _canonical_cwd(cwd: str) -> str:
@@ -756,14 +799,25 @@ def _write_task_sessions(path: Path, rows: dict[str, dict[str, Any]]) -> None:
             tmp_path.unlink(missing_ok=True)
 
 
+def _task_role_rows(rows: list[dict[str, Any]], role: str | None) -> list[dict[str, Any]]:
+    if role is None:
+        return rows
+    exact = [row for row in rows if (row.get("role") or "") == role]
+    if exact or not role or any(row.get("role") for row in rows):
+        return exact
+    return [row for row in rows if _legacy_role_allowed(row, role)]
+
+
 def get_task_session(
     task_id: Any, *, worker: str | None = None, mode: str | None = None,
-    project_root: str | None = None,
+    project_root: str | None = None, role: str | None = None,
 ) -> dict[str, Any] | None:
     normalized = normalize_task_id(task_id)
     if normalized is None:
         return None
-    rows = list_task_sessions(task_id=normalized, worker=worker, mode=mode, project_root=project_root)
+    rows = _task_role_rows(list_task_sessions(task_id=normalized, worker=worker), role)
+    rows = [row for row in rows if (mode is None or row.get("mode") == mode)
+            and (project_root is None or row.get("project_root") == project_root)]
     return rows[0] if rows else None
 
 
@@ -777,10 +831,10 @@ def _matches_agy_session(row: dict[str, Any], worker: str, worker_member: str, m
 
 def select_task_session(
     task_id: str, *, worker: str, worker_member: str, protocol: str, mode: str, cwd: str,
-    model: str | None, effort: str | None, keep_terminal_route: bool = False,
+    model: str | None, effort: str | None, keep_terminal_route: bool = False, role: str = "",
 ) -> dict[str, Any] | None:
     """Resolve the unique current session for this worker and validate its dispatch scope."""
-    rows = list_task_sessions(task_id=task_id, worker=worker)
+    rows = _task_role_rows(list_task_sessions(task_id=task_id, worker=worker), role or "")
     if protocol == "claude" and worker == "claude":
         rows = [row for row in rows if row.get("mode") == mode]
     if not rows:
@@ -845,6 +899,7 @@ def record_task_session(
     worker: str | None = None,
     worker_member: str | None = None,
     mode: str | None = None,
+    role: str | None = None,
     owner_main: tuple[str, str] | None = None,
     usage: dict[str, Any] | None = None,
     cwd: str | None = None,
@@ -868,7 +923,7 @@ def record_task_session(
     worker = worker or member
     scope = {
         "task_id": normalized, "worker": worker, "worker_member": worker_member or member,
-        "mode": mode or worker_mode(worker, {}),
+        "mode": mode or worker_mode(worker, {}), "role": role or "",
         "project_root": resolve_project_root(cwd) if cwd else None,
         "cwd": _canonical_cwd(cwd) if cwd else None,
     }
@@ -877,11 +932,21 @@ def record_task_session(
     with _task_store_lock() as path:
         rows = _read_task_sessions(path)
         existing = rows.get(key, {})
+        if role:
+            legacy_key = _task_key(dict(scope, role=""))
+            legacy = rows.get(legacy_key)
+            if legacy and not legacy.get("role"):
+                del rows[legacy_key]
+                if not existing and legacy.get("session_id") == session_id and _legacy_role_allowed(legacy, role):
+                    existing = legacy
         if not existing and protocol == "agy":
             candidates = [
                 row_key for row_key, row in rows.items()
                 if row.get("task_id") == normalized
                 and _matches_agy_session(row, worker, scope["worker_member"], scope["mode"])
+                and ((row.get("role") or "") == scope["role"]
+                     or (not row.get("role") and row.get("session_id") == session_id
+                         and _legacy_role_allowed(row, scope["role"])))
             ]
             if len(candidates) == 1:
                 existing = rows.pop(candidates[0])
@@ -936,7 +1001,7 @@ def record_task_session(
 
 def list_task_sessions(
     *, task_id: Any = None, worker: str | None = None, mode: str | None = None,
-    project_root: str | None = None, read_only: bool = False,
+    project_root: str | None = None, read_only: bool = False, role: str | None = None,
 ) -> list[dict[str, Any]]:
     filters = {"task_id": normalize_task_id(task_id), "worker": worker, "mode": mode, "project_root": project_root}
     if read_only:
@@ -946,7 +1011,8 @@ def list_task_sessions(
             rows = _read_task_sessions(path)
     matching = [
         row for row in rows.values()
-        if all(value is None or row.get(field) == value for field, value in filters.items())
+        if (role is None or (row.get("role") or "") == role)
+        and all(value is None or row.get(field) == value for field, value in filters.items())
     ]
     return sorted(matching, key=lambda row: row.get("updated_ts") or 0, reverse=True)
 

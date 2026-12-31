@@ -214,7 +214,7 @@ class BudgetDispatchIntegrationTests(unittest.TestCase):
             "type": "final", "sessionId": "session-deepseek-budget", "reason": {"kind": "completed"}, "text": "ok",
         })
         with patch.object(dispatch, "load_team", return_value=team), \
-             patch.object(dispatch, "resolve_bin", return_value="/fake/ds"), \
+             patch.object(dispatch, "resolve_bin", return_value="/fake/deepseek"), \
              patch.object(dispatch.subprocess, "run", return_value=Mock(returncode=0, stdout=final)):
             self.assertEqual(
                 dispatch.dispatch_deepseek("task", author="codex", task_kind="code", task_profile="development", task_id="deepseek-test", terminal=False),

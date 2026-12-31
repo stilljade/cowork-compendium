@@ -261,7 +261,7 @@ class TeamGateTests(unittest.TestCase):
         for kind in ("image", "video"):
             receipt.write_text(json.dumps({**data, "author_family": "gemini"}))
             with self.assertRaises(ValueError):
-                team_gate.check_delivery(**{**self.delivery, "author": "gemini_web", "reviewer": "ds"},
+                team_gate.check_delivery(**{**self.delivery, "author": "gemini_web", "reviewer": "deepseek"},
                                          task_kind=kind, web_receipt=str(receipt))
         for change in ({'channel': 'local_qwen_image'}, {'channel': 'gemini_web'}, {'channel': 'gemini_web_a'}, {'channel': 'gemini_web_b'},
                        {'task_id': 'old-task'}, {'frozen_file': str(self.root / 'review.md')},

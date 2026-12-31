@@ -84,13 +84,8 @@ def read(folder: Path, team=None) -> dict | None:
         raise ValueError(f"invalid contract.json: {exc}") from exc
 
 
-def create(root, args, roles, cwd, render_route, route=None):
-    data = dict(version=1, task_id=args.task_id, task_kind=args.task_kind,
-                roles={key: roles[key] for key in _ROLES}, goal=args.goal, scope=args.scope,
-                outputs=args.deliverable, checks=_checks(args.task_kind, args.verify),
-                review=_REVIEW, stop_conditions=args.stop, cwd=cwd, route=route)
-    _validate(data, args.task_id, config.load_team())
-    data["sha256"] = _digest(data)
+def render_brief(data, render_route):
+    route = data["route"]
     brief = [f"# {data['task_id']}", data["task_kind"],
              "PM {pm} · 主写 {author} · 复核 {reviewer}".format(**data["roles"]),
              "## 业务目标\n" + data["goal"], "## 范围与禁止项\n" + data["scope"],
@@ -100,6 +95,16 @@ def create(root, args, roles, cwd, render_route, route=None):
         brief.append(render_route(data["route"]))
     spec = TASK_SPECS[TaskKind(data["task_kind"])].contract
     brief.append("## 类型要求\n" + "、".join(data["checks"]["expected_deliverables"]) + "。 " + spec.verification)
+    return "\n\n".join(brief) + "\n"
+
+
+def create(root, args, roles, cwd, render_route, route=None):
+    data = dict(version=1, task_id=args.task_id, task_kind=args.task_kind,
+                roles={key: roles[key] for key in _ROLES}, goal=args.goal, scope=args.scope,
+                outputs=args.deliverable, checks=_checks(args.task_kind, args.verify),
+                review=_REVIEW, stop_conditions=args.stop, cwd=cwd, route=route)
+    _validate(data, args.task_id, config.load_team())
+    data["sha256"] = _digest(data)
     folder = root / "tasks" / args.task_id
     if folder.parent.is_symlink():
         raise ValueError("拒绝软链任务目录")
@@ -109,6 +114,6 @@ def create(root, args, roles, cwd, render_route, route=None):
     with tempfile.TemporaryDirectory(dir=folder.parent) as staging:
         staged = Path(staging)
         (staged / "contract.json").write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        (staged / "brief.md").write_text("\n\n".join(brief) + "\n", encoding="utf-8")
+        (staged / "brief.md").write_text(render_brief(data, render_route), encoding="utf-8")
         staged.rename(folder)
     return folder

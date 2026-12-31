@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import logging
@@ -369,6 +370,95 @@ def _bind_review(folder, task_id, attempt_id, reviewer_attempt_id, author, revie
     if selected.get("reviewed_files_sha256") != digest:
         raise GateInputError("reviewed_files_sha256 mismatch")
     return selected["attempt_id"]
+
+
+def check_pre_review(task_dir, *, task_id=None, author_log=None, delivery_files=None):
+    from . import annotation_guard, config
+
+    folder = Path(task_dir)
+    brief = folder / "brief.md"
+    credentials = [brief, folder / "contract.json"]
+    checks, failures = [], []
+
+    def check(label, action):
+        try:
+            result = action()
+        except (OSError, ValueError, TypeError, SyntaxError, RuntimeError, KeyError, AttributeError) as exc:
+            failures.append({"check": label, "error": str(exc)})
+            return None
+        checks.append(label)
+        return result
+
+    def read_card():
+        if task_id is not None and task_id != folder.name:
+            raise ValueError("task_id mismatch")
+        _check_registered_card(folder, folder.name)
+        if annotation_guard._linked(brief):
+            raise ValueError("linked task directory")
+        return contract.read(folder)
+
+    def read_evidence(path):
+        if not evidence(path) or annotation_guard._linked(path) or path.stat().st_nlink != 1:
+            raise ValueError(f"{path} must be a nonempty unlinked regular file")
+        text = path.read_text(encoding="utf-8-sig")
+        if not text.strip():
+            raise ValueError(f"{path} is blank")
+        return text
+
+    card = check("contract.json", read_card)
+    text = check("brief.md", lambda: read_evidence(brief))
+    if card and text:
+        def match_brief():
+            from .auto_route import render_route
+
+            if not text.startswith(contract.render_brief(card, render_route).rstrip()):
+                raise ValueError("brief.md conflicts with contract.json")
+        check("brief contract", match_brief)
+
+    def read_log():
+        if not isinstance(author_log, (str, Path)) or not str(author_log).strip():
+            raise ValueError("--author-log is required")
+        log = Path(author_log)
+        if any(p.exists() and log.samefile(p) for p in credentials):
+            raise ValueError("author_log must be separate from task files")
+        read_evidence(log)
+        credentials.append(log)
+
+    def read_kind():
+        from .auto_route import parse_brief_header
+
+        kind = card["task_kind"] if card else parse_brief_header(text or "")[0]
+        if kind not in get_kinds():
+            raise ValueError("unknown task kind")
+        return kind
+
+    check("author_log", read_log)
+    kind = check("task_kind", read_kind)
+
+    if isinstance(delivery_files, (str, Path)):
+        delivery_files = [delivery_files]
+
+    def scan():
+        annotation_guard.check_files(kind, delivery_files, credentials)
+        paths = [Path(item) for item in delivery_files or ()]
+        for path in paths:
+            if path.stat().st_nlink != 1:
+                raise ValueError(f"{path} must not be hard-linked")
+        return paths
+
+    paths = check("annotation_guard", scan) if kind else None
+    if paths is not None:
+        check("delivery_digest", lambda: budget.delivery_digest(delivery_files))
+    for path in paths or ():
+        if path.suffix.lower() in (".py", ".pyi", ".pyw"):
+            check(f"ast {path}", lambda: ast.parse(path.read_bytes(), filename=str(path)))
+        if path.suffix.lower() == ".json":
+            check(f"json {path}", lambda: json.loads(path.read_text(encoding="utf-8-sig")))
+            if path.absolute().parent.name == "config" and path.name in ("team.json", "guide.json"):
+                if path.name == "guide.json":
+                    check(f"guide {path}", lambda: config.load_guide(path))
+                check(f"team {path}", lambda: config.load_team(path) if path.name == "team.json" else config.load_team())
+    return {"ok": not failures, "checks": checks, "failures": failures}
 
 
 def _check_delivery_impl(

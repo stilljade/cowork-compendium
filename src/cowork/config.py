@@ -864,6 +864,8 @@ def resolve_member_id(dispatch_name: str, team: dict[str, Any] | None = None) ->
     """Map a CLI dispatch variant (e.g. claude_adb, codex_ro) to its canonical member id."""
     team = load_team() if team is None else team
     members = team["members"]
+    if dispatch_name == "ds" and "deepseek" in members:
+        return "deepseek"
     if dispatch_name in members:
         return dispatch_name
     for ident, cfg in members.items():

@@ -52,6 +52,7 @@ def configure(parser):
         if name == "reject":
             sub.add_argument("--attempt-id", required=True)
             sub.add_argument("--reason", required=True)
+            sub.add_argument("--rework-type", choices=budget.REWORK_TYPES)
             sub.add_argument(
                 "--category", choices=("business", "env"), default="business",
                 help="Use business for work quality (default) or env for tooling and environment failures",
@@ -88,7 +89,7 @@ def _brief_reviewer(task_id: str) -> str | None:
     return None
 
 
-def _start_auto(args):
+def _start_auto(args, *, card_root=None):
     if not all(v.strip() for v in (args.goal, args.scope, args.deliverable, args.verify, args.stop)):
         raise ValueError("任务卡不能留空")
     if not args.task_profile:
@@ -108,13 +109,34 @@ def _start_auto(args):
         cwd=args.cwd,
         delegate=getattr(args, "delegate", False),
     )
-    folder = contract.create(ROOT, args, route, route["cwd"], auto_route.render_route, route)
+    folder = contract.create(card_root or ROOT, args, route, route["cwd"], auto_route.render_route, route)
     return dict(
         ok=True, author=route["author"], reviewer=route["reviewer"], pm=route["pm"],
         task_id=args.task_id, brief=str(folder / "brief.md"), status="planned",
         route=route, channel=route["channel"], mode=route["mode"],
         reason_code=route["reason_code"], reason=route["reason"],
     )
+
+
+def run_task(args):
+    if not re.fullmatch(r"[\w-][\w.-]{0,159}", args.task_id) or not args.prompt.strip():
+        raise ValueError("无效的任务编号或空 prompt")
+    folder = ROOT / "tasks" / args.task_id
+    fields = (args.task_kind, args.task_profile, args.goal, args.scope, args.deliverable, args.verify, args.stop)
+    create = not folder.exists() and not folder.is_symlink() and all(fields)
+    if create and folder.parent.is_symlink():
+        raise ValueError("拒绝软链任务目录")
+    if create and args.dry_run:
+        with tempfile.TemporaryDirectory() as temp:
+            return _launch(args, Path(temp), create)
+    return _launch(args, ROOT, create)
+
+
+def _launch(args, root, create):
+    if create:
+        _start_auto(args, card_root=root)
+    return auto_route.launch_task(args.task_id, args.prompt, cwd=args.cwd, task_kind=args.task_kind,
+                                  reviewer=args.reviewer, dry_run=args.dry_run, root=root)
 
 
 def start(args):
@@ -285,6 +307,7 @@ def run(args):
         budget.record_acceptance(member=row["member"], task_kind=row["task_kind"], task_id=args.task_id,
                                  attempt_id=args.attempt_id, reviewer=roles["reviewer"], outcome="failed",
                                  reason=args.reason, category=getattr(args, "category", "business"),
+                                 rework_type=getattr(args, "rework_type", None),
                                  source="pm.reject", require_match=True)
         snap = budget.ledger_snapshot()
     return {"ok": True, "pm": resolve_active_pm(required=False), "tasks": board(snap, args.task_id)}

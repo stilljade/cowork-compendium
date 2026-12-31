@@ -61,7 +61,12 @@ sys.exit(cli.main(['status', '--json']))
         with self.assertRaises(ValueError):
             config.resolve_member_id("nonexistent", team)
 
-    def test_ds_alias_and_family(self):
+    def test_historical_ds_identity_and_family(self):
+        team = config.load_team()
+        self.assertNotIn("ds", team["pm_by_main_cli"])
+        self.assertNotIn("aliases", team["members"]["deepseek"])
+        with self.assertRaises(ValueError):
+            config.resolve_member_id("ds", {"members": {}})
         self.assertEqual(config.resolve_member_id("ds"), "deepseek")
         self.assertEqual(gate.check_role("gemini_pi", "ds")["reviewer"], "deepseek")
         for author, reviewer in [("antigravity", "gemini_pi"), ("ds", "deepseek")]:
@@ -72,14 +77,14 @@ sys.exit(cli.main(['status', '--json']))
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "team.json"
             for field, member in (("aliases", "deepseek"), ("reviewer_families", "gemini_pi")):
-                for value in (None, [], "ds", [" "], [1]):
+                for value in (None, [], "alias", [" "], [1]):
                     with self.subTest(field=field, value=value):
                         team = config.load_team()
                         team["members"][member][field] = value
                         path.write_text(json.dumps(team))
                         with self.assertRaisesRegex(ValueError, field):
                             config.load_team(path)
-            for aliases in (["deepseek"], ["ds"], ["web", "web"]):
+            for aliases in (["deepseek"], ["openai_codex"], ["web", "web"]):
                 with self.subTest(aliases=aliases):
                     team = config.load_team()
                     team["members"]["claude"]["aliases"] = aliases
@@ -106,25 +111,30 @@ sys.exit(cli.main(['status', '--json']))
         dispatch.validate_deepseek_dispatch("task", task_kind="code", task_profile="development", author="codex")
         dispatch.validate_deepseek_dispatch("task", task_kind="research", task_profile="research")
 
-    def test_ds_and_deepseek_commands(self):
-        for name in ("ds", "deepseek"):
-            exe = "/usr/local/bin/" + name
-            command, _ = dispatch.build_deepseek_command(exe, "low")
-            expected = [exe] + (["deepseek"] if name == "ds" else [])
-            expected += ["--profile", "headless", "--patch", str(config.DEEPSEEK_PATCH_DIR / "low.yml"),
-                         "--patch", str(config.DEEPSEEK_PATCH_DIR / "headless_slim.yml"),
-                         "--permission-mode", "read-only", "--json", "-"]
-            self.assertEqual(command, expected)
+    def test_official_deepseek_command(self):
+        spec = dispatch._deepseek_spec(config.load_team())
+        self.assertEqual(spec["executable"], "deepseek")
+        self.assertEqual(spec["default_path"], "/usr/local/bin/deepseek")
+        self.assertNotIn("fallback_executable", spec)
+        command, _ = dispatch.build_deepseek_command(spec["default_path"], "low")
+        self.assertEqual(command, [
+            "/usr/local/bin/deepseek", "--profile", "headless", "--patch", str(config.DEEPSEEK_PATCH_DIR / "low.yml"),
+            "--patch", str(config.DEEPSEEK_PATCH_DIR / "headless_slim.yml"),
+            "--permission-mode", "read-only", "--json", "-",
+        ])
 
-    def test_doctor_alternatives(self):
-        for missing, selected in [(set(), "ds"), ({"ds"}, "deepseek"), ({"deepseek"}, "ds"),
-                                  ({"ds", "deepseek"}, None), ({"ego-browser"}, "ds")]:
+    def test_doctor_requires_official_deepseek(self):
+        for missing in (set(), {"deepseek"}, {"ego-browser"}):
             def resolve(name, **kwargs):
+                self.assertNotEqual(name, "ds")
                 return None if name in missing else name
-            with patch.object(dispatch, "resolve_bin", side_effect=resolve), \
+            with self.subTest(missing=missing), patch.object(dispatch, "resolve_bin", side_effect=resolve), \
                  patch.object(cli, "_http_mcp_health", return_value={"ok": True}):
-                self.assertEqual(dispatch.probe_team()["deepseek"]["executable"], selected)
-                self.assertEqual(cli.doctor()["ok"], bool(selected and "ego-browser" not in missing))
+                result = cli.doctor()
+                self.assertNotIn("ds", result["binaries"])
+                self.assertNotIn("ds", result["required_binaries"])
+                self.assertEqual(result["required_binaries"]["deepseek"], None if "deepseek" in missing else "deepseek")
+                self.assertEqual(result["ok"], not missing)
 
     def test_deepseek_patches_present(self):
         for level in ("off", "low", "high", "max"):
@@ -560,13 +570,13 @@ class CliTests(unittest.TestCase):
 
         forbidden = r"[　-〿一-鿿＀-￯]"
         commands = (
-            "pm", "init", "status", "check", "doctor", "git-preflight", "guide",
+            "pm", "run", "accept", "init", "status", "check", "doctor", "git-preflight", "guide",
             "taxonomy", "budget", "route", "ui", "cleanup", "gate", "quota",
             "member", "sessions", "pill", "monitor", "resume", "watch", "pack-context",
         )
         subcommands = {
             "pm": ("start", "board", "reject", "export-thread", "run", "dispatch", "decide", "finish"),
-            "gate": ("check-role", "check-delivery", "check-dispatch", "check-review", "check-skip"),
+            "gate": ("pre-review", "check-role", "check-delivery", "check-dispatch", "check-review", "check-skip"),
             "quota": ("status", "set", "clear", "low", "clear-low", "mode", "clear-mode", "pause", "resume", "toggle"),
             "member": ("off", "disable", "pause", "on", "enable", "resume", "toggle", "status"),
             "sessions": ("claim", "status", "usage", "tasks"),
@@ -611,7 +621,7 @@ class CliTests(unittest.TestCase):
             probe.assert_not_called()
 
     def test_doctor_http_mcp_health(self):
-        binaries = dict.fromkeys(("agy", "claude", "codex", "ds", "deepseek", "ego-browser"), "/bin/test")
+        binaries = dict.fromkeys(("agy", "claude", "codex", "deepseek", "ego-browser"), "/bin/test")
         with tempfile.TemporaryDirectory() as tmp, patch.object(cli, "STATE_DIR", Path(tmp)), \
              patch.object(cli, "status", return_value={"databases": {}, "pm": "claude"}), \
              patch.object(cli.dispatch, "probe_team", return_value={"binaries": binaries}), \

@@ -342,19 +342,18 @@ class DispatchTests(unittest.TestCase):
 
     def test_deepseek_sync_dispatch(self):
         final = json.dumps({'type': 'final', 'reason': {'kind': 'completed'}, 'text': ' answer '})
-        for paths in (['/fake/ds'], [None, '/fake/deepseek'], [None, None]):
-            with self.subTest(paths=paths), patch.object(dispatch, 'resolve_bin', side_effect=paths) as resolve, \
+        for path in ('/fake/deepseek', None):
+            with self.subTest(path=path), patch.object(dispatch, 'resolve_bin', return_value=path) as resolve, \
                  patch.object(dispatch.subprocess, 'run', return_value=Mock(returncode=0, stdout=final)) as run:
                 result = dispatch.dispatch_deepseek('task', effort='low', task_kind='research', terminal=False)
-                self.assertEqual([c.args[0] for c in resolve.call_args_list], ['ds', 'deepseek'][:len(paths)])
-                if paths[-1] is None:
+                resolve.assert_called_once_with('deepseek', default_path='/usr/local/bin/deepseek')
+                if path is None:
                     self.assertIn('[ERROR]', result)
                     run.assert_not_called()
                     continue
                 self.assertEqual(result, 'answer')
                 cmd = run.call_args.args[0]
-                prefix = ['/fake/ds', 'deepseek'] if paths[0] else ['/fake/deepseek']
-                self.assertEqual(cmd, prefix + [
+                self.assertEqual(cmd, [path,
                     '--profile', 'headless', '--patch', str(config.DEEPSEEK_PATCH_DIR / 'low.yml'),
                     '--patch', str(config.DEEPSEEK_PATCH_DIR / 'headless_slim.yml'),
                     '--permission-mode', 'read-only', '--json', '-',
@@ -931,9 +930,12 @@ class McpControlTests(unittest.TestCase):
             self.assertTrue(stale['stale'])
             self.assertNotEqual(stale['boot_sha256'], stale['disk_sha256'])
 
-    def test_sync_dispatch_docstrings_guide_to_async_jobs(self):
+    def test_sync_dispatch_descriptions_guide_to_async_jobs(self):
         m = _load_mcp(self)
         tools = {tool.name: tool.description or '' for tool in asyncio.run(m.mcp.list_tools())}
+        for name in ('dispatch_deepseek', 'start_deepseek_job'):
+            self.assertIn('通过 deepseek ', tools[name])
+            self.assertIn('read-only', tools[name])
         for name, async_tool in (('dispatch_cli', 'start_cli_job'), ('dispatch_deepseek', 'start_deepseek_job')):
             self.assertIn('<45s', tools[name])
             self.assertIn('high', tools[name])

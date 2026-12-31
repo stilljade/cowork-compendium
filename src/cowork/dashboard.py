@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import copy
+from functools import lru_cache
 import json
 import os
 import re
@@ -13,7 +15,7 @@ from collections.abc import Mapping
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from . import budget, cli, config, monitor, pm, provider_quota, quota, router
+from . import budget, cli, config, monitor, pm, provider_quota, quota, router, sessions
 
 _AGY_TRANSCRIPT_LOCK = threading.Lock()
 # path_str -> (st_ino, st_mtime_ns, st_size, byte_offset, list[(timestamp_epoch, day_str, uncached_in, cached_in, out_tok)])
@@ -211,7 +213,6 @@ def _live_tail(lines: int) -> list[str]:
     if lines <= 0:
         return []
     path = monitor._check_path(monitor._monitor_dir() / "live.log")
-    # live.log is append-only. Read backwards so a refresh doesn't scan its history.
     try:
         with path.open("rb") as stream:
             position = stream.seek(0, 2)
@@ -361,9 +362,33 @@ def _member_quota(key: str, entry: Mapping, cooldown: object, limits: Mapping,
     }
 
 
-def build_overview_payload(*, day: str | None = None, runs_limit: int = 30, live_lines: int = 40) -> dict:
-    status = cli.status()
-    team = config.load_team()
+_STATIC_LOCK = threading.Lock()
+_STATIC_CACHE: tuple[tuple, dict] | None = None
+_OVERVIEW_LOCK = threading.Lock()
+
+
+def _static_aggregate(day: str | None, signature: tuple) -> dict:
+    global _STATIC_CACHE
+    key = (day, signature)
+    with _STATIC_LOCK:
+        if _STATIC_CACHE is None or _STATIC_CACHE[0] != key:
+            snapshot = budget.ledger_snapshot()
+            _STATIC_CACHE = key, {
+                "budget": budget.summarize(day, snapshot=snapshot),
+                "board": pm.board(snapshot),
+                "report": router.cost_efficiency_report(day=day, snapshot=snapshot),
+                "token_timeline": _build_token_timeline(snapshot, extra_antigravity_rows=[]),
+            }
+        return _STATIC_CACHE[1]
+
+
+def build_overview_payload(*, day: str | None = None, runs_limit: int = 30, live_lines: int = 40,
+                           _static_key: tuple | None = None) -> dict:
+    aggregate = _static_aggregate(day, _static_key if _static_key is not None else _static_signature())
+    if _static_key is None:
+        aggregate = copy.deepcopy(aggregate)
+    team = config.load_team() if _static_key is None else _overview_team(_stamp(config.TEAM_FILE))
+    active_pm = config.resolve_active_pm(team, required=False)
     quota_snap = quota.list_cooldowns(prune=False)
     cooldowns = quota_snap.get("active") if isinstance(quota_snap.get("active"), Mapping) else {}
     dynamic_low = quota_snap.get("low_quota") if isinstance(quota_snap.get("low_quota"), Mapping) else {}
@@ -377,8 +402,7 @@ def build_overview_payload(*, day: str | None = None, runs_limit: int = 30, live
         dynamic_low=dict(dynamic_low),
         dynamic_paused=dict(dynamic_paused),
     )
-    snapshot = budget.ledger_snapshot()
-    summary = budget.summarize(day, snapshot=snapshot)
+    summary = aggregate["budget"]
     by_member = summary.get("by_member") if isinstance(summary.get("by_member"), Mapping) else {}
     acceptance_by_member = (
         summary.get("acceptance", {}).get("by_member")
@@ -467,7 +491,7 @@ def build_overview_payload(*, day: str | None = None, runs_limit: int = 30, live
             "low_quota": low_info,
             "active_mode": active_mode,
             "availability": availability.get(key),
-            "is_pm": key == status["pm"],
+            "is_pm": key == active_pm,
             "today": member_today,
             "quota": _member_quota(
                 key, entry, cooldown, limits, member_today,
@@ -483,12 +507,13 @@ def build_overview_payload(*, day: str | None = None, runs_limit: int = 30, live
             if run.get("pid_alive") is not False:
                 run["status"] = "running"
         run["tokens"] = budget._normalize_usage(run.get("usage"))
-    token_timeline = _build_token_timeline(snapshot, extra_antigravity_rows=agy_rows)
+    token_timeline = aggregate["token_timeline"]
+    if agy_rows:
+        token_timeline = _add_transcript_usage(copy.deepcopy(token_timeline), agy_rows)
     return {
         "ok": True, "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
-        "active_pm": status["pm"], "members": members, "runs": runs,
-        "board": pm.board(snapshot),
-        "report": router.cost_efficiency_report(day=day, snapshot=snapshot), "budget": summary,
+        "active_pm": active_pm, "members": members, "runs": runs,
+        **aggregate,
         "token_timeline": token_timeline,
         "live_tail": _live_tail(live_lines),
     }
@@ -634,24 +659,6 @@ def _build_token_timeline(
         if extra_antigravity_rows is not None
         else _antigravity_recent_usage_rows(now=local_now)
     )
-    if agy_timeline_rows:
-        agy_rows_hourly = member_buckets.get("antigravity")
-        if agy_rows_hourly is None:
-            agy_rows_hourly = [_empty_timeline_bucket(hour_value) for hour_value in hours]
-            member_buckets["antigravity"] = agy_rows_hourly
-        for ts_epoch, _row_day, uncached, cached, output_tokens in agy_timeline_rows:
-            dt = datetime.fromtimestamp(ts_epoch).astimezone(local_now.tzinfo)
-            hour = dt.replace(minute=0, second=0, microsecond=0)
-            bucket_index = index_by_hour.get(hour)
-            if bucket_index is None:
-                continue
-            tokens = uncached + cached + output_tokens
-            for target in (buckets[bucket_index], agy_rows_hourly[bucket_index]):
-                target["tokens"] += tokens
-                target["cached"] += cached
-                target["uncached"] += uncached
-                target["output"] += output_tokens
-                target["calls"] += 1
     by_member = {
         member: {
             "total_tokens": sum(bucket["tokens"] for bucket in member_hourly),
@@ -660,7 +667,7 @@ def _build_token_timeline(
         }
         for member, member_hourly in sorted(member_buckets.items())
     }
-    return {
+    timeline = {
         "bucket_minutes": 60,
         "window_hours": 24,
         "total_tokens": sum(bucket["tokens"] for bucket in buckets),
@@ -668,6 +675,33 @@ def _build_token_timeline(
         "buckets": buckets,
         "by_member": by_member,
     }
+    return _add_transcript_usage(timeline, agy_timeline_rows)
+
+
+def _add_transcript_usage(timeline: dict, rows: list) -> dict:
+    if not rows:
+        return timeline
+    buckets = timeline["buckets"]
+    member = timeline["by_member"].setdefault("antigravity", {
+        "total_tokens": 0, "total_calls": 0,
+        "buckets": [dict(b, tokens=0, cached=0, uncached=0, output=0, calls=0) for b in buckets],
+    })
+    indices = {bucket["hour"]: i for i, bucket in enumerate(buckets)}
+    for ts, _, uncached, cached, output in rows:
+        index = indices.get(datetime.fromtimestamp(ts).strftime("%Y-%m-%dT%H:00"))
+        if index is None:
+            continue
+        tokens = uncached + cached + output
+        for target in (timeline, member):
+            target["total_calls"] += 1
+            target["total_tokens"] += tokens
+            bucket = target["buckets"][index]
+            bucket["tokens"] += tokens
+            bucket["cached"] += cached
+            bucket["uncached"] += uncached
+            bucket["output"] += output
+            bucket["calls"] += 1
+    return timeline
 
 
 def _task_id(value: object) -> str:
@@ -954,94 +988,182 @@ def validate_local_write_request(headers: Mapping[str, str]) -> None:
         raise PermissionError("拒绝跨站请求")
 
 
-def _signature() -> tuple:
-    folder = monitor._monitor_dir()
-    result = []
-    for path in (folder / "runs.json", folder / "live.log", budget.ledger_path(), quota._path(None), config.TEAM_FILE):
-        try:
-            stat = path.stat()
-            result.append((stat.st_mtime_ns, stat.st_size))
-        except FileNotFoundError:
-            result.append(None)
-    result.append(budget.today())
+def _stamp(path: Path) -> tuple:
     try:
-        snap = quota.list_cooldowns(prune=False)
-        active = snap.get("active")
-        active_low = snap.get("low_quota")
-        active_modes = snap.get("member_modes")
-        active_paused = snap.get("paused_members")
+        stat = path.stat()
+    except FileNotFoundError:
+        return path, None
+    return path, stat.st_ino, stat.st_mtime_ns, stat.st_size
+
+
+@lru_cache(maxsize=1)
+def _overview_team(stamp: tuple) -> dict:
+    return config.load_team()
+
+
+def _static_signature() -> tuple:
+    team_stamp = _stamp(config.TEAM_FILE)
+    team = _overview_team(team_stamp)
+    windows = tuple((key, window["window"]) for key, entry in team["members"].items()
+                    if (window := quota.active_avoid_window(entry)))
+    try:
+        state = quota.list_cooldowns(prune=False)
     except (OSError, ValueError, TypeError):
-        active = {}
-        active_low = {}
-        active_modes = {}
-        active_paused = {}
-    cooldown_snapshot = tuple(sorted(
-        (key, value.get("reset_at") if isinstance(value, dict) else None)
-        for key, value in (active.items() if isinstance(active, dict) else ())
-    ))
-    low_entries = tuple(sorted(
-        (
-            key,
-            value.get("reason") if isinstance(value, dict) else None,
-            value.get("reset_at") if isinstance(value, dict) else None,
-        )
-        for key, value in (active_low.items() if isinstance(active_low, dict) else ())
-    ))
-    mode_entries_list: list[tuple[object, ...]] = []
-    if isinstance(active_modes, dict):
-        for key, value in active_modes.items():
-            q_slot, pm_slot = quota.extract_member_mode_slots(key, value)
-            if q_slot is not None and pm_slot is not None:
-                mode_entries_list.append((
-                    key,
-                    q_slot.get("mode"),
-                    q_slot.get("reset_at"),
-                    pm_slot.get("mode"),
-                    pm_slot.get("reset_at"),
-                ))
-            elif (single := (q_slot or pm_slot)) is not None:
-                mode_entries_list.append((
-                    key,
-                    single.get("mode"),
-                    single.get("reset_at"),
-                ))
-            else:
-                mode_entries_list.append((
-                    key,
-                    value.get("mode") if isinstance(value, dict) else None,
-                    value.get("reset_at") if isinstance(value, dict) else None,
-                ))
-    mode_entries = tuple(sorted(mode_entries_list))
-    paused_entries = tuple(sorted(
-        (
-            "paused",
-            key,
-            value.get("paused") if isinstance(value, dict) else None,
-            value.get("reason") if isinstance(value, dict) else None,
-        )
-        for key, value in (active_paused.items() if isinstance(active_paused, dict) else ())
-    ))
-    extra_entries = (*mode_entries, *paused_entries)
-    low_snapshot = (*low_entries, *extra_entries) if extra_entries else low_entries
-    result.append(cooldown_snapshot)
-    result.append(low_snapshot)
-    result.append(monitor.running_liveness_signature())
-    result.append(provider_quota.cache_signature())
-    result.append(_antigravity_transcript_signature())
-    result.append(datetime.now().astimezone().strftime("%Y-%m-%dT%H"))
-    return tuple(result)
+        state = {}
+    return (
+        _stamp(budget.ledger_path()), _stamp(quota._path(None)), team_stamp,
+        _stamp(pm.ROOT / "tasks"), budget.today(),
+        json.dumps(state, sort_keys=True), (provider_quota.cache_signature(), tuple(
+            (name, row.get("balance_amount"), row.get("balance_currency"), row.get("balance_cap"), row.get("source"))
+            for name, row in sorted(provider_quota.get_cached_quotas().items())
+        )),
+        (os.environ.get("COWORK_ACTIVE_PM"), sessions.get_active_main(), windows),
+        datetime.now().astimezone().strftime("%Y-%m-%dT%H"),
+    )
+
+
+def _signature() -> tuple:
+    return (*_static_signature(), _stamp(monitor._monitor_dir() / "runs.json"),
+            monitor.running_liveness_signature(), _antigravity_transcript_signature())
+
+
+def _json_bytes(value) -> bytes:
+    return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+
+
+def _pick(row: Mapping, keys: str) -> dict:
+    return {key: row[key] for key in keys.split() if row.get(key) is not None}
+
+
+def _pill_bytes(payload: dict, full_size: int) -> bytes:
+    limit = max(6144, (full_size - 1) // 10)
+    view = {key: payload[key] for key in ("ok", "active_pm", "generated_at")}
+    view["report"] = _pick(payload["report"], "ok cache_hit_ratio total_input_tokens total_cached_input_tokens "
+                           "total_uncached_input_tokens first_pass_rate total_calls")
+    usage = "input_tokens cached_input_tokens uncached_input_tokens output_tokens"
+    budget_data = payload["budget"]
+    view["budget"] = {"day": budget_data["day"], "totals": _pick(budget_data["totals"], "calls " + usage)}
+    members = view["members"] = []
+    for item in payload["members"]:
+        row = _pick(item, "id name family paused paused_reason is_pm")
+        row["today"] = {k: v for k, v in item["today"].items() if v is not None}
+        row["quota"] = _pick(item["quota"], "state remaining_ratio cap_dimension used cap balance_amount "
+                             "balance_currency balance_cap cooldown_reset_at cooldown_recorded_at cooldown_reason")
+        if item.get("cooldown"):
+            row["cooldown"] = _pick(item["cooldown"], "reset_at reason recorded_at")
+        for part in (row, row["quota"], row.get("cooldown", {})):
+            for key in ("paused_reason", "reason", "cooldown_reason"):
+                if key in part:
+                    part[key] = part[key][:100]
+        members.append(row)
+    timeline = view["token_timeline"] = dict(payload["token_timeline"])
+    timeline["by_member"] = dict(timeline["by_member"])
+    for key, series in timeline["by_member"].items():
+        timeline["by_member"][key] = dict(series, buckets=[
+            {k: v for k, v in b.items() if v and k not in ("hour", "label")} for b in series["buckets"]
+        ])
+    runs = view["runs"] = []
+    recent = 0
+    for item in payload["runs"]:
+        if item.get("status") != "running":
+            if recent >= 3:
+                continue
+            recent += 1
+        row = _pick(item, "attempt_id session_id raw_status task_id member worker worker_member role mode model "
+                    "effort status outcome pid pid_alive started_at started_ts updated_at updated_ts last_event "
+                    "duration_ms error ended_at")
+        for key in ("usage", "tokens"):
+            if isinstance(item.get(key), Mapping):
+                row[key] = _pick(item[key], usage)
+        for key in ("last_event", "error"):
+            if key in row:
+                row[key] = row[key][:120]
+        runs.append(row)
+    view["live_tail"] = [line[-160:] for line in payload["live_tail"][-4:]]
+    data = _json_bytes(view)
+    if len(data) <= limit:
+        return data
+    timeline["buckets"] = [{k: v for k, v in b.items() if v and k != "hour"} for b in timeline["buckets"]]
+    for member in members:
+        member["today"] = {k: v for k, v in member["today"].items() if v}
+    data = _json_bytes(view)
+    if len(data) <= limit:
+        return data
+    for series in timeline["by_member"].values():
+        series.pop("buckets")
+    view["live_tail"] = view["live_tail"][-1:]
+    view["runs"] = [_pick(r, "attempt_id member worker task_id role status pid_alive updated_ts tokens")
+                    for r in runs if r.get("status") == "running"]
+    data = _json_bytes(view)
+    if len(data) <= limit:
+        return data
+    timeline["by_member"] = {}
+    view["members"] = [dict(_pick(m, "id name paused is_pm"), quota=_pick(m["quota"], "state remaining_ratio"))
+                       for m in members]
+    view["runs"] = [_pick(r, "attempt_id member status pid_alive") for r in view["runs"]]
+    data = _json_bytes(view)
+    if len(data) <= limit:
+        return data
+    for key in ("live_tail", "runs", "members"):
+        while view[key] and len(data) > limit:
+            view[key].pop()
+            data = _json_bytes(view)
+    if len(data) > limit:
+        raise ValueError("pill summary exceeds size limit")
+    return data
+
+
+class _OverviewSnapshot:
+    def __init__(self, signature: tuple):
+        self.signature = signature
+        self.payload = build_overview_payload(_static_key=signature[:-3], live_lines=0)
+        self.payload.pop("live_tail")
+        self.prefix = _json_bytes(self.payload)[:-1] + b',"live_tail":'
+        self.version = None
+
+    def refresh(self, log_stamp: tuple) -> None:
+        version = self.signature, log_stamp
+        if self.version != version:
+            tail = self.payload["live_tail"] = _live_tail(40)
+            self.body = self.prefix + _json_bytes(tail) + b"}"
+            self.event = "event: overview\ndata: " + self.body.decode() + "\n\n"
+            self.pill = None
+            self.version = version
+
+
+_OVERVIEW_CACHE: _OverviewSnapshot | None = None
+
+
+def _shared_overview(view: str | None = None):
+    global _OVERVIEW_CACHE
+    with _OVERVIEW_LOCK:
+        signature = _signature()
+        while _OVERVIEW_CACHE is None or _OVERVIEW_CACHE.signature != signature:
+            candidate = _OverviewSnapshot(signature)
+            current = _signature()
+            if current == signature:
+                _OVERVIEW_CACHE = candidate
+            signature = current
+        snapshot = _OVERVIEW_CACHE
+        snapshot.refresh(_stamp(monitor._monitor_dir() / "live.log"))
+        if view == "stream":
+            return snapshot.version, snapshot.event
+        if view == "pill":
+            if snapshot.pill is None:
+                snapshot.pill = _pill_bytes(snapshot.payload, len(snapshot.body))
+            return snapshot.pill
+        return snapshot.body
 
 
 async def _events(request):
     previous = None
     last_sent = time.monotonic()
     while not await request.is_disconnected():
-        signature = await asyncio.to_thread(_signature)
-        if previous != signature:
-            previous = signature
-            payload = await asyncio.to_thread(build_overview_payload)
+        version, event = await asyncio.to_thread(_shared_overview, "stream")
+        if previous != version:
+            previous = version
             last_sent = time.monotonic()
-            yield f"event: overview\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+            yield event
         elif time.monotonic() - last_sent >= 15:
             last_sent = time.monotonic()
             yield ": ping\n\n"
@@ -1050,7 +1172,7 @@ async def _events(request):
 
 def register_routes(mcp_server, *, start_poller: bool = False) -> None:
     from starlette.requests import Request
-    from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
+    from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 
     if start_poller:
         provider_quota.ensure_poller_started()
@@ -1079,7 +1201,11 @@ def register_routes(mcp_server, *, start_poller: bool = False) -> None:
 
     @mcp_server.custom_route("/api/overview", methods=["GET"])
     async def overview(request: Request):
-        return JSONResponse(await asyncio.to_thread(build_overview_payload), headers=no_store)
+        views = request.query_params.getlist("view")
+        if views and views != ["pill"]:
+            return JSONResponse({"ok": False, "reason": "invalid view"}, status_code=400, headers=no_store)
+        body = await asyncio.to_thread(_shared_overview, "pill" if views else None)
+        return Response(body, media_type="application/json", headers=no_store)
 
     @mcp_server.custom_route("/api/history", methods=["GET"])
     async def history(request: Request):

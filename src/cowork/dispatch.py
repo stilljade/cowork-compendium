@@ -1058,10 +1058,7 @@ def probe_team(team: dict[str, Any] | None = None) -> dict[str, Any]:
         binaries[exe_name] = resolve_bin(exe_name, default_path=cli_cfg.get("default_path"))
     binaries["adb"] = resolve_bin("adb")
     binaries["ego-browser"] = resolve_bin("ego-browser")
-    fallback = _deepseek_spec(data)["fallback_executable"]
-    if fallback:
-        binaries[fallback] = resolve_bin(fallback)
-    deepseek_bin = binaries.get("ds") or binaries.get("deepseek")
+    deepseek_bin = binaries.get("deepseek")
     return {
         "binaries": binaries,
         "deepseek": {"ok": deepseek_bin is not None, "executable": deepseek_bin},
@@ -1137,7 +1134,7 @@ def _validate_deepseek_channel(
             )
     cli_cfg = ((team.get("members") or {}).get("deepseek") or {}).get("cli") or {}
     command, meta = build_deepseek_command(
-        cli_cfg.get("executable", "ds"),
+        cli_cfg.get("executable", "deepseek"),
         effort,
         task_profile=task_profile, difficulty=difficulty, risk=risk,
         long_context=long_context, reasoning_insufficient=reasoning_insufficient,
@@ -1174,23 +1171,53 @@ def _is_env_reject_event(event: dict[str, Any]) -> bool:
     return reason.startswith(("verification evidence must ", "spawn_error", "timeout>", "[env]"))
 
 
-def _rework_reject_count(task_id: str | None, member_id: str) -> int:
+class ReworkCircuitOpen(ValueError):
+    pass
+
+
+def _rework_history(task_id, member_id):
     if not task_id:
-        return 0
-    try:
-        snapshot = budget.ledger_snapshot()
-        reviewers = {a.get("attempt_id") for a in snapshot.get("attempts", ())
-                     if budget.infer_attempt_role(a) == "reviewer"}
-        return len({
-            event["source_attempt_id"] for event in snapshot["acceptances"]
-            if event.get("task_id") == task_id and event.get("member") == member_id
-            and event.get("outcome") == "failed" and event.get("source_attempt_id")
-            and event["source_attempt_id"] not in reviewers
-            and not _is_env_reject_event(event)
-        })
-    except Exception:
-        # A missing or corrupt ledger must not block dispatch.
-        return 0
+        return 0, None
+    snapshot = budget.ledger_snapshot(task_id=task_id)
+    reviewers = {a.get("attempt_id") for a in snapshot.get("attempts", ())
+                 if budget.infer_attempt_role(a) == "reviewer"}
+    seen = set()
+    latest = None
+    rejects = 0
+    for event in reversed(snapshot["acceptances"]):
+        aid = event.get("source_attempt_id")
+        if event.get("task_id") != task_id or not aid or aid in reviewers or aid in seen:
+            continue
+        if event.get("member") != member_id or event.get("outcome") == "passed":
+            break
+        if event.get("outcome") != "failed":
+            continue
+        seen.add(aid)
+        kind = "env" if _is_env_reject_event(event) else event.get("rework_type") or "reasoning"
+        latest = latest or kind
+        if kind != "env":
+            rejects += 1
+    return rejects, latest
+
+
+def _rework_reject_count(task_id: str | None, member_id: str) -> int:
+    return _rework_history(task_id, member_id)[0]
+
+
+_REVIEW_PREFIX = "[复核反偏见规则] 先独立通读本次全量 diff 排查新引入回归与安全边界，再逐项核销上轮缺口；禁止默认沿用上轮结论。"
+
+
+def review_policy(role, risk, scope, fresh, prompt):
+    if scope not in (None, "local_fix", "expanded"):
+        raise ValueError("invalid review_scope")
+    if not isinstance(fresh, bool):
+        raise ValueError("fresh_session 必须为布尔值")
+    if role == "reviewer":
+        fresh = fresh or risk == "high" or scope == "expanded"
+        if scope == "local_fix" and not fresh and isinstance(prompt, str) and prompt.strip():
+            if not prompt.lstrip().startswith(("-", _REVIEW_PREFIX)):
+                prompt = _REVIEW_PREFIX + "\n" + prompt
+    return fresh, prompt
 
 
 def validate_cli_dispatch(
@@ -1224,6 +1251,7 @@ def validate_cli_dispatch(
     long_context: bool = False,
     reasoning_insufficient: bool = False,
     same_hypothesis_failures: int = 0,
+    allow_rework_override: bool = False,
     fresh_session: bool = False,
     task_id: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]], list[str], dict[str, str]]:
@@ -1233,7 +1261,7 @@ def validate_cli_dispatch(
     _validate_context_files(context_files)
     if not isinstance(fresh_session, bool):
         raise ValueError("fresh_session 必须为布尔值")
-    sessions.normalize_task_id(task_id)
+    task_id = sessions.normalize_task_id(task_id)
     identity = sessions.normalize_main_identity(main_cli, main_session_id)
     if _entry is None:
         identity = identity or sessions.get_active_main()
@@ -1245,19 +1273,42 @@ def validate_cli_dispatch(
     role = dispatch_role(member, task_kind, reviewer, "dispatch_cli", role, allowed_tools)
     route_meta = {}
     is_pm = member_id == resolve_active_pm(team, main_cli=entry, required=False)
-    if (task_id and not is_pm and not member.endswith("_ro")
-            and task_kind not in ("doc_review", "second_opinion")
-            and type(same_hypothesis_failures) is int and same_hypothesis_failures == 0
-            and (member not in DEEPSEEK_CHANNELS or _deepseek_channel_permission_mode(member, team) == "workspace-write")):
-        rejects = _rework_reject_count(task_id, member_id)
-        if rejects:
-            same_hypothesis_failures = 1
+    if type(allow_rework_override) is not bool:
+        raise ValueError("allow_rework_override 必须为布尔值")
+    if type(same_hypothesis_failures) is not int or same_hypothesis_failures < 0:
+        raise ValueError("same_hypothesis_failures 必须为非负整数")
+    rejects, latest = _rework_history(task_id, member_id) if role == "author" else (0, None)
+    failures = max(rejects, same_hypothesis_failures)
+    if failures >= 2:
+        if not allow_rework_override:
+            raise ReworkCircuitOpen(f"rework_circuit_open: {task_id}/{member_id} 连续业务返修或同一假设失败 {failures} 次，请 PM 介入")
+        route_meta.update(rework_override=True, rework_reject_count=rejects)
+        same_hypothesis_failures = 0
+    if latest and not is_pm:
+        route_meta["rework_reject_count"] = rejects
+        if failures >= 2 or latest in ("env", "local_fix", "missing_evidence"):
+            reasoning_insufficient = False
+            if not fresh_session:
+                route_meta["rework_strategy"] = "warm_same_tier"
+                previous = sessions.get_task_session(task_id, worker=member, role=role)
+                if previous:
+                    entry_cfg = team["members"][member_id]
+                    cfg = entry_cfg["cli"]
+                    tier = (previous.get("model"), previous.get("effort"))
+                    if not adapter_base.can_reuse_tier(
+                        cfg, tier, member_id=member_id, member_mode=entry_cfg.get("_active_member_mode"),
+                        task_kind=task_kind, task_profile=task_profile, long_context=long_context,
+                    ):
+                        route_meta["rework_strategy"] = "rebuild"
+                    elif member in DEEPSEEK_CHANNELS:
+                        deepseek = dict(entry_cfg, cli=dict(cfg, _warm_tier=tier))
+                        team = dict(team, members=dict(team["members"], deepseek=deepseek))
+                    else:
+                        specs[member]["cli_cfg"] = dict(cfg, _warm_tier=tier)
+        else:
+            same_hypothesis_failures = rejects
             reasoning_insufficient = True
-            route_meta.update(rework_escalated=True, rework_reject_count=rejects, route_reason=f"rework:{rejects}")
-            if rejects >= 2:
-                route_meta["rework_warning"] = (
-                    f"同成员 {member_id} 在任务 {task_id} 已连续业务返修 {rejects} 次，建议跨成员换人或拆单"
-                )
+            route_meta.update(rework_escalated=True, rework_strategy="escalate", route_reason=f"rework:{rejects}")
     if member in DEEPSEEK_CHANNELS:
         command, meta = _validate_deepseek_channel(
             member,
@@ -1404,6 +1455,7 @@ def _dispatch_bound_cli(
         normalized_task = task_id
     discovered: dict[str, str | None] = {"session_id": None}
     role = role or _attempt_role(member, task_kind=task_kind, reviewer=reviewer, source="dispatch_cli_bound")
+    spec = dict(spec, role=role)
     _monitor_call(
         monitor.record_run_start,
         monitor_attempt,
@@ -1512,21 +1564,22 @@ def _dispatch_bound_cli(
 
 def _select_dispatch_task_session(
     task_id: str, *, worker: str, worker_member: str, protocol: str, mode: str,
-    cwd: str, meta: dict[str, Any],
+    cwd: str, meta: dict[str, Any], role: str = "",
 ) -> dict[str, Any] | None:
-    automatic_route = bool(meta.get("rework_escalated") or meta.get("auto_economy_reason"))
+    rebuild = meta.get("rework_strategy") == "rebuild"
+    automatic_route = bool(rebuild or meta.get("rework_escalated") or meta.get("auto_economy_reason"))
     model, effort = meta.get("model"), meta.get("effective_effort")
     # Validate the binding scope and session ID before considering a route change.
     record = sessions.select_task_session(
         task_id, worker=worker, worker_member=worker_member, protocol=protocol,
-        mode=mode, cwd=cwd, model=model, effort=effort, keep_terminal_route=automatic_route,
+        mode=mode, cwd=cwd, model=model, effort=effort, keep_terminal_route=automatic_route, role=role,
     )
     if automatic_route and record is not None and (record.get("model"), record.get("effort")) != (model, effort):
         # AGY can resume an existing session across directories. Rebuilding it requires the same cwd.
         if protocol == "agy" and record.get("cwd") != str(Path(cwd).expanduser().resolve()):
             raise ValueError(f"任务 {task_id} 的 {worker} cwd 不匹配；如需另起，请传 fresh_session=True")
         reason = "rework_escalated" if meta.get("rework_escalated") else "auto_economy"
-        meta["session_rebuilt_reason"] = reason
+        meta["session_rebuilt_reason"] = "rework_tier_changed" if rebuild else reason
         logger.info(
             "Rebuilding task session task_id=%s worker=%s reason=%s model/effort=%s/%s -> %s/%s",
             task_id, worker, reason, record.get("model"), record.get("effort"), model, effort,
@@ -1576,6 +1629,7 @@ def _dispatch_bound_cli_impl(
         raise ValueError("fresh_session 必须为布尔值")
     key, scope = sessions.binding_scope(main_identity, member, spec, cwd) if main_identity else (None, {})
     mode = sessions.worker_mode(member, spec)
+    role = spec.get("role") or ""
     worker_member = spec.get("member_id") or member
     try:
         adapter = get_adapter(protocol)
@@ -1590,9 +1644,9 @@ def _dispatch_bound_cli_impl(
             if normalized_task_id is not None and not fresh_session:
                 task_record = _select_dispatch_task_session(
                     normalized_task_id, worker=member, worker_member=worker_member, protocol=protocol,
-                    mode=mode, cwd=cwd, meta=meta,
+                    mode=mode, cwd=cwd, meta=meta, role=role,
                 )
-            record = sessions.get_binding(key) if key is not None else None
+            record = sessions.get_binding(key, scope) if key is not None else None
             resume_id = record.get("session_id") if record and record.get("status") != "invalid" else None
             rebuilt_reason = "fresh_session" if fresh_session else meta.get("session_rebuilt_reason")
             resume_file = None
@@ -1612,13 +1666,20 @@ def _dispatch_bound_cli_impl(
                 if normalized_task_id != bound_task and (normalized_task_id is not None or record.get("task_indexed")):
                     rebuilt_reason = f"task_id_changed:{bound_task or 'unset'}->{normalized_task_id or 'unset'}"
                     resume_id = None
+                elif normalized_task_id and role and not record.get("role") and any(
+                    row.get("role") for row in sessions.list_task_sessions(task_id=normalized_task_id, worker=member)
+                ):
+                    rebuilt_reason = "legacy_role_conflict"
+                    resume_id = None
             current_resume = resume_id if sessions.is_valid_session_id(resume_id) else None
-            if current_resume and on_session:
-                on_session(current_resume)
             if current_resume is not None and task_record is None:
                 locks.enter_context(sessions.dispatch_session_lock(
                     protocol, current_resume, task_id=normalized_task_id, member=member,
                 ))
+                if role and not record.get("role") and sessions.get_binding(key, scope) != record:
+                    current_resume = None
+            if current_resume and on_session:
+                on_session(current_resume)
             recover_pi = bool(adapter.supports_auto_recovery)
             recovery_code = None
             failed_pi_usage = None
@@ -1650,7 +1711,7 @@ def _dispatch_bound_cli_impl(
                         note = "takeover_stopped"
                     sessions.record_task_session(
                         normalized_task_id, member=member, worker_member=worker_member,
-                        protocol=protocol, mode=mode, cwd=cwd, session_id=session_id,
+                        protocol=protocol, mode=mode, cwd=cwd, session_id=session_id, role=role,
                         model=meta.get("model"), effort=meta.get("effective_effort"), status=status,
                         session_file=str(path) if path else None, prompt_chars=len(effective_prompt),
                         owner_main=main_identity if status == "completed" else None,
@@ -1888,7 +1949,7 @@ def _dispatch_bound_cli_impl(
                             or f"exit={res.returncode}"
                         )
                         if key is not None:
-                            sessions.mark_invalid(key, reason, rebuilt_reason=rebuilt_reason)
+                            sessions.mark_invalid(key, reason, rebuilt_reason=rebuilt_reason, scope=scope)
                         logger.warning(
                             "dispatch_cli session resume failed; rebuilding key=%s member=%s reason=%s",
                             key,
@@ -2161,7 +2222,7 @@ def _interactive_command(
             raise ValueError("未找到 pi 可执行文件，无法打开交互式终端")
         executable = str(pi_bin)
     elif protocol == "deepseek" and not executable:
-        executable = resolve_bin("ds", default_path="/usr/local/bin/ds") or "ds"
+        executable = resolve_bin("deepseek", default_path="/usr/local/bin/deepseek") or "deepseek"
     return adapter.build_interactive_command(
         executable=executable, meta=meta, cwd=cwd, session_id=session_id,
         resume=resume, resume_file=resume_file,
@@ -2244,7 +2305,7 @@ def _dispatch_deepseek_headless(
             if task_id is not None and not fresh_session:
                 record = _select_dispatch_task_session(
                     task_id, worker=member, worker_member="deepseek", protocol="deepseek",
-                    mode=mode, cwd=cwd, meta=meta,
+                    mode=mode, cwd=cwd, meta=meta, role=role,
                 )
                 if record is not None:
                     resume_id = record["session_id"]
@@ -2356,7 +2417,7 @@ def _dispatch_deepseek_headless(
                             status = "invalid"
                         sessions.record_task_session(
                             task_id, member=member, protocol="deepseek", worker_member="deepseek",
-                            mode=mode, cwd=cwd, session_id=session_id, status=status,
+                            mode=mode, cwd=cwd, session_id=session_id, role=role, status=status,
                             model=meta["model"], effort=meta["effective_effort"],
                             session_file=str(path) if path else None, prompt_chars=len(instruction),
                             usage=usage or None, context_tokens=sessions.explicit_context_tokens(usage),
@@ -2413,7 +2474,6 @@ def _prepare_deepseek_execution(
     reviewer: str | None = None,
     author: str | None = None,
 ) -> tuple[str | None, str | None, str | None]:
-    """Check DeepSeek quota, resolve ds/deepseek binary, and build standardized instruction."""
     try:
         quota.check_available("deepseek", team=team)
     except ValueError as exc:
@@ -2423,10 +2483,8 @@ def _prepare_deepseek_execution(
         return None, None, f"[ERROR] {exc}{hint}"
     spec = _deepseek_spec(team)
     executable = resolve_bin(spec["executable"], default_path=spec["default_path"])
-    if not executable and spec["fallback_executable"]:
-        executable = resolve_bin(spec["fallback_executable"])
     if not executable:
-        return None, None, "[ERROR] 未找到 ds 或 deepseek 可执行文件"
+        return None, None, "[ERROR] 未找到 deepseek 可执行文件"
     instruction = _deepseek_instruction(raw_prompt)
     try:
         instruction = _finalize_dispatch_prompt(
@@ -2475,6 +2533,7 @@ def _dispatch_deepseek_channel(
     long_context: bool = False,
     reasoning_insufficient: bool = False,
     same_hypothesis_failures: int = 0,
+    allow_rework_override: bool = False,
     fresh_session: bool = False,
     allow_cache: bool = False,
     task_id: str | None = None,
@@ -2486,8 +2545,9 @@ def _dispatch_deepseek_channel(
     try:
         team, _specs, _command, meta = validate_cli_dispatch(
             member,
-            prompt,
+            prompt, role=role, allow_rework_override=allow_rework_override,
             task_id=task_id,
+            fresh_session=fresh_session,
             terminal=False,
             timeout_sec=timeout_sec,
             model=model,
@@ -2518,6 +2578,8 @@ def _dispatch_deepseek_channel(
             include_diff=include_diff,
             cwd=cwd,
         )
+    except ReworkCircuitOpen:
+        raise
     except ValueError as exc:
         return f"[ERROR] {exc}"
 
@@ -2591,14 +2653,20 @@ def dispatch_cli(
     long_context: bool = False,
     reasoning_insufficient: bool = False,
     same_hypothesis_failures: int = 0,
+    allow_rework_override: bool = False,
     fresh_session: bool = False,
     task_id: str | None = None,
     role: str | None = None,
+    review_scope: str | None = None,
     reviewed_attempt_id: str | None = None,
     reviewed_files: Sequence[str | Path] | None = None,
     _budget_attempt_id: str | None = None,
 ) -> str:
     role = dispatch_role(member, task_kind, reviewer, "dispatch_cli", role, allowed_tools)
+    try:
+        fresh_session, prompt = review_policy(role, risk, review_scope, fresh_session, prompt)
+    except ValueError as exc:
+        return f"[ERROR] {exc}"
     if member in DEEPSEEK_CHANNELS and terminal is False:
         try:
             explicit_main_identity = sessions.normalize_main_identity(main_cli, main_session_id)
@@ -2636,6 +2704,7 @@ def dispatch_cli(
             main_cli=main_cli,
             main_session_id=main_session_id,
             main_identity=deepseek_main_identity,
+            allow_rework_override=allow_rework_override,
             fresh_session=fresh_session,
             allow_cache=allow_cache,
             task_id=task_id,
@@ -2646,7 +2715,7 @@ def dispatch_cli(
         explicit_main_identity = sessions.normalize_main_identity(main_cli, main_session_id)
         main_identity = explicit_main_identity or (None if _background else sessions.get_active_main())
         team, specs, command, meta = validate_cli_dispatch(
-            member, prompt, role=role,
+            member, prompt, role=role, allow_rework_override=allow_rework_override,
             _entry=main_identity[0] if main_identity else "",
             terminal=terminal,
             timeout_sec=timeout_sec,
@@ -2680,6 +2749,8 @@ def dispatch_cli(
             include_diff=include_diff,
             cwd=cwd,
         )
+    except ReworkCircuitOpen:
+        raise
     except (ValueError, OSError) as exc:
         return f"[ERROR] {exc}"
 
@@ -3009,11 +3080,16 @@ def dispatch_deepseek(
     reasoning_insufficient: bool = False,
     same_hypothesis_failures: int = 0,
     role: str | None = None,
+    review_scope: str | None = None,
     reviewed_attempt_id: str | None = None,
     reviewed_files: Sequence[str | Path] | None = None,
     _budget_attempt_id: str | None = None,
 ) -> str:
     role = dispatch_role("deepseek", task_kind, None, "dispatch_deepseek", role)
+    try:
+        fresh_session, task = review_policy(role, risk, review_scope, fresh_session, task)
+    except ValueError as exc:
+        return f"[ERROR] {exc}"
     try:
         instruction, data = validate_deepseek_dispatch(
             task, role=role,

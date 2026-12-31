@@ -58,7 +58,7 @@ class DispatchGovernanceTests(unittest.TestCase):
         self.assert_rejected()
 
     def test_profile_wins_over_task_kind_and_history(self):
-        cmd, meta = dispatch.build_deepseek_command("ds", task_kind="planning", task_profile="research")
+        cmd, meta = dispatch.build_deepseek_command("deepseek", task_kind="planning", task_profile="research")
         self.assertEqual(Path(cmd[cmd.index("--patch") + 1]).name, "low.yml")
         self.assertEqual(meta["effective_effort"], "low")
         self.assertEqual(meta["route_reason"], "explicit")

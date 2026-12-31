@@ -7,7 +7,6 @@ enabled, a start event also reserves the call against the daily budget.
 
 from __future__ import annotations
 
-import copy
 import fcntl
 import hashlib
 import io
@@ -177,7 +176,8 @@ def _read_events(path: Path) -> list[dict[str, Any]]:
 
 _REAL_READ_EVENTS = _read_events
 _LEDGER_CACHE_LOCK = threading.Lock()
-_LEDGER_CACHE: dict[tuple[str, str], tuple[tuple[int, int, int], dict[str, list[dict[str, Any]]]]] = {}
+_LedgerRows = dict[str, list[dict[str, Any]]]
+_LEDGER_CACHE: dict[tuple[str, str], tuple[tuple[int, int, int], _LedgerRows, dict[str, set[str]]]] = {}
 
 
 def _ledger_stat_key(path: Path) -> tuple[int, int, int] | None:
@@ -382,7 +382,16 @@ def _merge_attempts(events: list[dict[str, Any]], day: str | None = None) -> lis
     rows = [attempts[attempt_id] for attempt_id in order]
     if day is not None:
         rows = [row for row in rows if row.get("day") == day]
+    for row in rows:
+        net = _net_input(row)
+        if row["uncached_input_tokens"] != net:
+            row["input_complete"] = False
+            row["uncached_input_tokens"] = net
     return rows
+
+
+def _net_input(row: dict[str, Any]) -> int:
+    return max(0, int(row.get("input_tokens") or 0) - int(row.get("cached_input_tokens") or 0))
 
 
 def _zero_totals() -> dict[str, int]:
@@ -424,7 +433,7 @@ def _summarize_attempts(rows: list[dict[str, Any]], day: str) -> dict[str, Any]:
         totals["calls"] += 1
         totals["input_tokens"] += int(row.get("input_tokens") or 0)
         totals["cached_input_tokens"] += int(row.get("cached_input_tokens") or 0)
-        totals["uncached_input_tokens"] += int(row.get("uncached_input_tokens") or 0)
+        totals["uncached_input_tokens"] += _net_input(row)
         totals["output_tokens"] += int(row.get("output_tokens") or 0)
         if row.get("estimated"):
             totals["estimated_calls"] += 1
@@ -432,7 +441,7 @@ def _summarize_attempts(rows: list[dict[str, Any]], day: str) -> dict[str, Any]:
         member_row["input_tokens"] += int(row.get("input_tokens") or 0)
         member_row["output_tokens"] += int(row.get("output_tokens") or 0)
         member_row["cached_input_tokens"] += int(row.get("cached_input_tokens") or 0)
-        member_row["uncached_input_tokens"] += int(row.get("uncached_input_tokens") or 0)
+        member_row["uncached_input_tokens"] += _net_input(row)
         kind = str(row.get("task_kind") or "unknown")
         by_task_kind[kind] = by_task_kind.get(kind, 0) + 1
         model = str(row.get("model") or "unknown")
@@ -753,6 +762,9 @@ def consumed_review_ids(events: list[dict[str, Any]]) -> set[str]:
             if event.get("outcome") == "passed" and isinstance(event.get("reviewer_attempt_id"), str)}
 
 
+REWORK_TYPES = ("local_fix", "missing_evidence", "reasoning", "env")
+
+
 def record_acceptance(
     *,
     member: str,
@@ -762,6 +774,7 @@ def record_acceptance(
     reviewer: str | None = None,
     reason: str | None = None,
     category: str | None = None,
+    rework_type: str | None = None,
     source: str = "check_delivery",
     model: str | None = None,
     effective_effort: str | None = None,
@@ -776,6 +789,10 @@ def record_acceptance(
         raise ValueError("acceptance outcome must be passed or failed")
     if category is not None and category not in ("business", "env"):
         raise ValueError("acceptance category must be business or env")
+    if rework_type is not None and rework_type not in REWORK_TYPES:
+        raise ValueError("invalid rework_type")
+    if category == "env" and rework_type is None:
+        rework_type = "env"
     data = _load_team_for(team)
     canonical = _canonical_member(member, data)
     with _ledger_lock() as path:
@@ -817,6 +834,7 @@ def record_acceptance(
             "reviewer": reviewer,
             "reason": reason[:500] if isinstance(reason, str) and reason else None,
             "category": category,
+            "rework_type": rework_type,
             "source": source,
             "model": model or (match.get("model") if match else None),
             "effective_effort": effective_effort or (match.get("effective_effort") if match else None),
@@ -983,6 +1001,27 @@ def _filter_snapshot_by_task(
     return {"attempts": attempts, "acceptances": acceptances}
 
 
+def _copy_field(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _copy_field(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_copy_field(v) for v in value]
+    return value
+
+
+def _copy_snapshot(snapshot: _LedgerRows, nested: dict[str, set[str]]) -> _LedgerRows:
+    result = {}
+    for name, rows in snapshot.items():
+        copies = [row.copy() for row in rows]
+        for key in nested[name]:
+            for row in copies:
+                value = row.get(key)
+                if isinstance(value, (dict, list)):
+                    row[key] = _copy_field(value)
+        result[name] = copies
+    return result
+
+
 def ledger_snapshot(
     day: str | None = None,
     *,
@@ -996,17 +1035,22 @@ def ledger_snapshot(
     if use_cache and stat_key is not None:
         with _LEDGER_CACHE_LOCK:
             cached = _LEDGER_CACHE.get(cache_key)
-            if cached is not None and cached[0] == stat_key:
-                snap = copy.deepcopy(cached[1])
-                return _filter_snapshot_by_task(snap, task_id) if task_id is not None else snap
+        if cached is not None and cached[0] == stat_key:
+            snap = cached[1] if task_id is None else _filter_snapshot_by_task(cached[1], task_id)
+            return _copy_snapshot(snap, cached[2])
     snap = _fallback_ledger_snapshot(path, day, read_only=read_only)
     if use_cache and stat_key is not None:
         post_stat = _ledger_stat_key(path)
         if post_stat is not None and post_stat == stat_key:
+            nested = {
+                name: {k for row in rows for k, v in row.items() if isinstance(v, (dict, list))}
+                for name, rows in snap.items()
+            }
+            isolated = _copy_snapshot(snap, nested)
             with _LEDGER_CACHE_LOCK:
                 if len(_LEDGER_CACHE) > 32:
                     _LEDGER_CACHE.clear()
-                _LEDGER_CACHE[cache_key] = (post_stat, copy.deepcopy(snap))
+                _LEDGER_CACHE[cache_key] = (post_stat, isolated, nested)
     return _filter_snapshot_by_task(snap, task_id) if task_id is not None else snap
 
 

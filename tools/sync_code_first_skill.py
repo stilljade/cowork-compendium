@@ -17,15 +17,6 @@ DEFAULT_TEAM_PATH = REPO_ROOT / "config" / "team.json"
 DEFAULT_SKILL_PATH = REPO_ROOT / ".agents" / "skills" / "code-first-ops" / "SKILL.md"
 
 
-def _format_pm(pm_id: str, members: dict[str, Any]) -> str:
-    if not pm_id:
-        return "未配置"
-    info = members.get(pm_id)
-    if isinstance(info, dict) and info.get("name"):
-        return f"`{pm_id}`（{info['name']}）"
-    return f"`{pm_id}`"
-
-
 def _format_active_members(members: dict[str, Any], *, tier: str | None = None) -> str:
     items: list[str] = []
     for member_id, info in members.items():
@@ -163,94 +154,45 @@ def _format_skip_policy(policies: dict[str, Any]) -> str:
 def _format_timeout_policy(policies: dict[str, Any]) -> str:
     if policies.get("forbid_caller_timeout_sec") is not True:
         return ""
-    return (
-        "已全局禁止调用方传入 `timeout_sec`（`dispatch_cli` / `dispatch_deepseek` / "
-        "`start_cli_job` / `start_deepseek_job` 传入非 `None` 的 `timeout_sec` 将直接 fail-closed 报错拦截，"
-        "一律保持默认 `None` 让成员自然跑完）"
-    )
+    return "零超时硬边界（`forbid_caller_timeout_sec`）已全局禁止调用方传入 `timeout_sec`"
 
 
 def render_team_routing_block(team: dict[str, Any]) -> str:
-    """Render the auto-generated TEAM_ROUTING markdown block from team.json data."""
-    pm_id = str(team.get("pm") or "").strip()
-    members = team.get("members") if isinstance(team.get("members"), dict) else {}
-    policies = team.get("policies") if isinstance(team.get("policies"), dict) else {}
-    review_candidates = (
-        team.get("review_candidates")
-        if isinstance(team.get("review_candidates"), list)
-        else []
-    )
-    channel_routing = (
-        team.get("channel_routing")
-        if isinstance(team.get("channel_routing"), dict)
-        else {}
-    )
-
-    pm_line = (
-        f"- **默认 PM**：{_format_pm(pm_id, members)}"
-        if pm_id
-        else "- **实时 PM 判定**：无静态兜底；完全由当前主会话入口（`sessions claim` / `COWORK_ACTIVE_PM`）按 `pm_by_main_cli` 动态确定"
-    )
-    has_tiers = any(
-        isinstance(info, dict) and info.get("tier") in ("core", "peripheral")
-        for info in members.values()
-    )
+    members = team.get("members", {})
+    policies = team.get("policies", {})
+    routing = team.get("channel_routing", {})
+    shared = [
+        f"`{mid}`（{cfg.get('name') or mid}）→ `{source}`（{members[source].get('name') or source}）"
+        for mid, cfg in members.items() if (source := cfg.get("quota_source")) in members
+    ]
     lines = [
         START_MARKER,
-        "> 本区块由 `python3 -B tools/sync_code_first_skill.py` 从 `config/team.json` 自动生成，请勿手工修改；运行时真源以 `manage.py guide --json` / `config/team.json` 为准。",
+        "`python3 -B tools/sync_code_first_skill.py` 根据 `config/team.json` 生成。实时查 `manage.py guide --json`。",
         "",
-        pm_line,
-        f"- **支持只读终端探针审阅（supports_ro_bash_probe）**：{', '.join(k for k, v in members.items() if v.get('supports_ro_bash_probe') is True)}；"
-        f"**静态纯审（无 Bash 探针）**：{', '.join(k for k, v in members.items() if v.get('supports_ro_bash_probe') is False)}",
-        f"- **配置成员**：{_format_active_members(members)}",
+        "| 分工 | 配置 |",
+        "|---|---|",
+        f"| Tier-1 核心成员 | {_format_active_members(members, tier='core')} |",
+        f"| Tier-2 外围可插拔成员 | {_format_active_members(members, tier='peripheral')} |",
+        f"| 暂停 | {_format_paused_members(members)} |",
+        f"| 低额度预警成员 | {_format_low_quota_members(members)} |",
+        f"| 主会话 PM 可直接接手（仍须跨家族复核） | {_format_pm_direct_author(policies, members)} |",
+        f"| 复核顺位 | {_format_review_candidates(team.get('review_candidates', []), members)} |",
+        f"| 网页 | {_format_web_channel_configs(members)} |",
+        "",
+        "| task_kind | channel_routing |",
+        "|---|---|",
     ]
-    if policies.get("pm_only_members"):
-        lines.append("- **仅担任 PM 时启用** " + "、".join(_format_pm(m, members) for m in policies["pm_only_members"]))
-    if has_tiers:
-        lines.append(f"- **Tier-1 核心成员**：{_format_active_members(members, tier='core')}")
-        lines.append(f"- **Tier-2 外围可插拔成员**：{_format_active_members(members, tier='peripheral')}")
-    lines.extend([
-        f"- **当前暂停成员**：{_format_paused_members(members)}",
-        f"- **低额度预警成员**：{_format_low_quota_members(members)}",
-        f"- **主会话 PM 可直接接手（仍须跨家族复核）**：{_format_pm_direct_author(policies, members)}",
-        f"- **不调度硬边界（`fix_on_error` / `gate check-skip`）**：{_format_skip_policy(policies)}",
-        f"- **审阅候选（`review_candidates`）**：{_format_review_candidates(review_candidates, members)}",
-    ])
-
-    timeout_policy = _format_timeout_policy(policies)
-    if timeout_policy:
-        lines.append(f"- **零超时硬边界（`forbid_caller_timeout_sec`）**：{timeout_policy}")
-
-    shared_quotas = []
-    for member_id, info in members.items():
-        source = info.get("quota_source") if isinstance(info, dict) else None
-        parent = members.get(source) if isinstance(source, str) else None
-        if isinstance(parent, dict):
-            shared_quotas.append(
-                f"`{member_id}`（{info.get('name') or member_id}）→ `{source}`（{parent.get('name') or source}）"
-            )
-    if shared_quotas:
-        lines.append(f"- **共享额度联动（`quota_source`）**：{'、'.join(shared_quotas)}")
-
-    web_configs = _format_web_channel_configs(members)
-    if web_configs:
-        lines.append(f"- **网页渠道模型与思考深度**：{web_configs}")
-
-    lines.extend([
-        "",
-        "| `task_kind` | 路由通道（`channel_routing`） |",
-        "| --- | --- |",
-    ])
-
-    for task_kind, channels in channel_routing.items():
-        if isinstance(channels, list) and channels:
-            rendered_channels = ", ".join(f"`{ch}`" for ch in channels)
-        else:
-            rendered_channels = "无"
-        lines.append(f"| `{task_kind}` | {rendered_channels} |")
-
-    lines.append(END_MARKER)
-    return "\n".join(lines)
+    grouped = {}
+    for kind, channels in routing.items():
+        grouped.setdefault(tuple(channels), []).append(kind)
+    for channels, kinds in grouped.items():
+        lines.append(f"| {', '.join(kinds)} | {' → '.join(channels)} |")
+    lines.extend(["", f"- 不调度硬边界 {_format_skip_policy(policies)}"])
+    if shared:
+        lines.append("- **共享额度联动（`quota_source`）**：" + "、".join(shared))
+    if rule := _format_timeout_policy(policies):
+        lines.append("- " + rule)
+    return "\n".join([*lines, END_MARKER])
 
 
 def _locate_block(skill_text: str) -> tuple[int, int] | str:

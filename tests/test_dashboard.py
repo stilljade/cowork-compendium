@@ -989,3 +989,103 @@ class DashboardTests(unittest.TestCase):
         data_cleared = dashboard.build_overview_payload(day=budget.today())
         by_id_cleared = {m["id"]: m for m in data_cleared["members"]}
         self.assertIsNone(by_id_cleared["agy_worker"]["active_mode"])
+
+    def test_shared_stream_overview_and_pill_routes(self):
+        from cowork.mcp_server import mcp
+        app = mcp.streamable_http_app()
+
+        async def read(path):
+            return await asgi_request(app, "GET", "/api/overview" + path, {"host": "127.0.0.1:8765"}, b"")
+
+        async def probe():
+            request = AsyncMock()
+            request.is_disconnected.return_value = False
+            streams = [dashboard._events(request) for _ in range(6)]
+            full, pill, *events = await asyncio.gather(read(""), read("?view=pill"), *(anext(s) for s in streams))
+            self.assertEqual((full[0], pill[0]), (200, 200))
+            for event in events:
+                self.assertIs(event, events[0])
+                self.assertEqual(event.split("data: ", 1)[1].strip().encode(), full[2])
+            for stream in streams:
+                await stream.aclose()
+            for query in ("?view=", "?view=unknown", "?view=pill&view=other"):
+                self.assertEqual((await read(query))[0], 400)
+            payload, compact = json.loads(full[2]), json.loads(pill[2])
+            self.assertEqual(set(compact), {"ok", "generated_at", "active_pm", "members", "runs", "report",
+                                            "budget", "token_timeline", "live_tail"})
+            self.assertEqual(compact["budget"]["totals"]["input_tokens"], 20)
+            self.assertEqual(compact["report"]["cache_hit_ratio"], 0.4)
+            self.assertNotIn("quality_matrix", compact["report"])
+            self.assertIn("board", payload)
+            self.assertEqual(len(compact["token_timeline"]["buckets"]), 24)
+            self.assertEqual(compact["token_timeline"]["total_tokens"], 25)
+            self.assertLessEqual(len(pill[2]), 6144)
+            (self.logs / "live.log").write_text("只更新尾行\n")
+            self.assertEqual(json.loads((await read(""))[2])["live_tail"], ["只更新尾行"])
+
+        with patch.object(dashboard, "build_overview_payload", wraps=dashboard.build_overview_payload) as build:
+            asyncio.run(probe())
+            self.assertEqual(build.call_count, 1)
+
+    def test_shared_snapshot_refreshes_liveness_without_reaggregating(self):
+        (self.logs / "runs.json").write_text(json.dumps([
+            {"attempt_id": "run", "pid": 42, "status": "running"},
+        ]))
+        with patch.object(monitor, "_pid_alive", return_value=True) as alive, \
+                patch.object(pm, "board", wraps=pm.board) as board:
+            self.assertTrue(json.loads(dashboard._shared_overview())["runs"][0]["pid_alive"])
+            alive.return_value = False
+            self.assertFalse(json.loads(dashboard._shared_overview())["runs"][0]["pid_alive"])
+            (self.logs / "runs.json").write_text("[]")
+            self.assertEqual(json.loads(dashboard._shared_overview())["runs"], [])
+            self.assertEqual(board.call_count, 1)
+            budget.begin_dispatch(task_id="other", member="codex", task_kind="code")
+            self.assertEqual(len(json.loads(dashboard._shared_overview())["board"]), 2)
+            self.assertEqual(board.call_count, 2)
+
+    def test_shared_snapshot_refreshes_cooldown_and_hour(self):
+        class Clock(datetime):
+            current = datetime.now().astimezone().replace(minute=5, second=0, microsecond=0)
+
+            @classmethod
+            def now(cls, tz=None):
+                return cls.current if tz is None else cls.current.astimezone(tz)
+
+        def current():
+            payload = json.loads(dashboard._shared_overview())
+            member = next(m for m in payload["members"] if m["id"] == "codex")
+            return member["quota"]["state"], payload["token_timeline"]["buckets"][-1]["hour"]
+
+        with patch.object(dashboard, "datetime", Clock), patch.object(quota, "_now", side_effect=lambda t: t or Clock.current):
+            quota.set_cooldown("codex", (Clock.current + timedelta(minutes=5)).isoformat(), reason="quota")
+            state, hour = current()
+            self.assertEqual(state, "cooldown")
+            Clock.current += timedelta(minutes=5)
+            self.assertEqual(current(), ("available", hour))
+            Clock.current += timedelta(hours=1)
+            self.assertNotEqual(current()[1], hour)
+
+    def test_shared_snapshot_tracks_modes_pause_config_and_provider(self):
+        team_path = self.root / "team.json"
+        team = config.load_team()
+        team_path.write_text(json.dumps(team))
+
+        def lookup(key):
+            rows = json.loads(dashboard._shared_overview())["members"]
+            return next(row for row in rows if row["id"] == key)
+
+        with patch.object(config, "TEAM_FILE", team_path):
+            self.assertIsNone(lookup("agy_worker")["active_mode"])
+            quota.set_member_mode("agy_worker", "high_quality",
+                                  reset_at=(datetime.now().astimezone() + timedelta(hours=2)).isoformat())
+            self.assertEqual(lookup("agy_worker")["active_mode"]["mode"], "high_quality")
+            quota.pause_member("claude", "测试暂停")
+            self.assertTrue(lookup("claude")["paused"])
+            team["members"]["codex"]["name"] = "改名"
+            team_path.write_text(json.dumps(team))
+            self.assertEqual(lookup("codex")["name"], "改名")
+            provider = {"codex": {"remaining_ratio": 0.6, "balance_amount": 5}}
+            with patch.object(dashboard.provider_quota, "get_cached_quotas", return_value=provider):
+                self.assertEqual(lookup("codex")["quota"]["balance_amount"], 5)
+                provider["codex"]["balance_amount"] = 4
+                self.assertEqual(lookup("codex")["quota"]["balance_amount"], 4)

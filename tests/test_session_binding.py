@@ -468,7 +468,7 @@ class BoundDispatchTests(unittest.TestCase):
     def test_resume_failure_invalidates_and_rebuilds_once(self):
         specs = dispatch._cli_specs()
         key, scope = sessions.binding_scope(
-            ("codex", "main-x"), "claude", specs["claude"], str(self.project)
+            ("codex", "main-x"), "claude", dict(specs["claude"], role="author"), str(self.project)
         )
         old_id = "33333333-3333-4333-8333-333333333333"
         sessions.update_success(key, scope, old_id)

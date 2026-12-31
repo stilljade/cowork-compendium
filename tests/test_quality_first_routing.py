@@ -320,7 +320,8 @@ class QualityFirstRoutingTests(unittest.TestCase):
             self.assertEqual(meta["model"], "gpt-5-pro")
             self.assertNotIn("rework_escalated", prepare("codex_ro"))
             reject("b", "缺少边界处理")
-            self.assertIn("2 次", prepare()["rework_warning"])
+            with self.assertRaisesRegex(dispatch.ReworkCircuitOpen, "2 次"):
+                prepare()
 
     def test_pm_reject_category_controls_dispatch_model(self):
         patch_unpaused_team(self, headless=True)
@@ -448,7 +449,7 @@ class QualityFirstRoutingTests(unittest.TestCase):
     def test_deepseek_task_session_rebuilds_for_automatic_effort_change(self):
         patch_unpaused_team(self, headless=True)
         self.enterContext(patch.object(dispatch, "enforce_dispatch_gates"))
-        self.enterContext(patch.object(dispatch, "resolve_bin", return_value="/fake/ds"))
+        self.enterContext(patch.object(dispatch, "resolve_bin", return_value="/fake/deepseek"))
         self.enterContext(patch.object(Path, "home", return_value=self.root))
         options = dict(task_kind="code", task_profile="technical_plan", task_id="deepseek-economy",
                        cwd=str(self.root), reviewer="codex", fresh_session=False)

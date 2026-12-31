@@ -34,7 +34,7 @@ _CLI_JOB_FIELDS = frozenset({
     "channel_fallback_reason", "chatgpt_web_evidence", "add_dirs", "allowed_tools", "attach_paths",
     "skip_standard_prompt", "allow_self_cli", "max_return_chars", "log_dir",
     "context_files", "include_diff", "main_cli", "main_session_id",
-    "fresh_session", "task_id", "allow_cache", "terminal",
+    "allow_rework_override", "review_scope", "fresh_session", "task_id", "allow_cache", "terminal",
 })
 _DEEPSEEK_JOB_FIELDS = frozenset({
     "role", "reviewed_attempt_id", "reviewed_files",
@@ -42,7 +42,7 @@ _DEEPSEEK_JOB_FIELDS = frozenset({
     "task", "cwd", "timeout_sec", "effort", "author", "task_kind",
     "platform", "fallback_reason", "fallback_evidence", "channel_fallback_reason",
     "chatgpt_web_evidence", "skip_standard_prompt", "max_return_chars", "log_dir",
-    "context_files", "include_diff", "terminal", "fresh_session", "task_id", "allow_cache",
+    "context_files", "include_diff", "terminal", "review_scope", "fresh_session", "task_id", "allow_cache",
 })
 
 
@@ -68,7 +68,12 @@ def _pid_alive(pid: int, proc_start: str | None = None) -> bool:
         pass
     except OverflowError:
         return False
-    fields = _ps(pid, "stat=,lstart=").split(None, 1)
+    try:
+        fields = _ps(pid, "stat=,lstart=").split(None, 1)
+    except (PermissionError, FileNotFoundError):
+        from .monitor import _pid_alive as monitor_pid_alive
+
+        return monitor_pid_alive(pid)
     if len(fields) != 2 or fields[0].startswith("Z"):
         return False
     return not proc_start or fields[1] == proc_start
@@ -252,12 +257,19 @@ def _spawn_job(payload_data: dict, limit: int | None, full_error: str = "后台�
     key = secrets.token_urlsafe(20)
     now = time.time()
     proc_pid: int | None = None
+    evicted = []
     try:
         with database(reserve=True) as db:
             total, running = db.execute("SELECT count(*), count(CASE WHEN status='running' "
                                         "THEN 1 END) FROM reviews").fetchone()
-            if total >= 32 or running >= 4:
+            if running >= 4:
                 return None, full_error
+            if total >= 32:
+                evicted = db.execute(
+                    "SELECT id FROM reviews WHERE status IS NOT 'running' ORDER BY deadline, rowid LIMIT ?",
+                    (total - 31,),
+                ).fetchall()
+                db.executemany("DELETE FROM reviews WHERE id=?", evicted)
             deadline = (now + limit + 15) if limit is not None else None
             db.execute("INSERT INTO reviews (id, status, deadline) VALUES (?, 'running', ?)",
                        (key, deadline))
@@ -285,10 +297,19 @@ def _spawn_job(payload_data: dict, limit: int | None, full_error: str = "后台�
                     cwd=src, env=env, start_new_session=True,
                 )
                 proc_pid = proc.pid
-                start = _ps(proc.pid, "lstart=") or None
+                try:
+                    start = _ps(proc.pid, "lstart=") or None
+                except (PermissionError, FileNotFoundError):
+                    start = None
                 db.execute("UPDATE reviews SET pid=?, proc_start=? WHERE id=?", (proc.pid, start, key))
     except OSError as exc:
         return None, f"启动后台任务进程失败: {exc}"
+    for (old_key,) in evicted:
+        try:
+            for path in _job_artifact_paths(old_key) or ():
+                path.unlink(missing_ok=True)
+        except OSError:
+            pass
     try:
         kind = payload_data.get("kind") if isinstance(payload_data, dict) else None
         _write_job_artifacts(key, status="running", kind=kind or "codex_ro", pid=proc_pid, created_at=now)
@@ -361,6 +382,15 @@ def start_job(kind: str, **request) -> dict:
         request.get("reviewer"), "dispatch_deepseek" if kind == "deepseek" else "cli_job", request.get("role"),
         request.get("allowed_tools"),
     )
+    if request.get("review_scope") is not None or (role == "reviewer" and request.get("risk") == "high"):
+        key = "prompt" if kind == "cli" else "task"
+        try:
+            request["fresh_session"], request[key] = _dispatch.review_policy(
+                role, request.get("risk"), request.get("review_scope"), request.get("fresh_session", False),
+                request.get(key),
+            )
+        except ValueError as exc:
+            return {"error": str(exc)}
     limit = request.get("timeout_sec")
     if limit is not None:
         try:
@@ -431,6 +461,7 @@ def start_job(kind: str, **request) -> dict:
                 main_cli=request.get("main_cli"),
                 main_session_id=request.get("main_session_id"),
                 fresh_session=request.get("fresh_session", False),
+                allow_rework_override=request.get("allow_rework_override", False),
                 task_id=request.get("task_id"),
             )
         else:

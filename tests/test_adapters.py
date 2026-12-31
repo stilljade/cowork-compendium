@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -447,15 +448,15 @@ class HeadlessCommandTests(AdapterTestBase):
         deepseek_team = json.loads(json.dumps(self.team))
         with patch.dict(os.environ, {"COWORK_ACTIVE_PM": "deepseek"}):
             command, meta = adapter.build_headless_command(
-                "/fake/ds", "low", task_kind="code", team=deepseek_team,
+                "/fake/deepseek", "low", task_kind="code", team=deepseek_team,
             )
             dispatched, dispatched_meta = dispatch.build_deepseek_command(
-                "/fake/ds", "low", task_kind="code", team=deepseek_team,
+                "/fake/deepseek", "low", task_kind="code", team=deepseek_team,
             )
             self.assertEqual(command, dispatched)
             self.assertEqual(meta, dispatched_meta)
             self.assertEqual(command, [
-                "/fake/ds", "deepseek", "--profile", "headless",
+                "/fake/deepseek", "--profile", "headless",
                 "--patch", str(config.DEEPSEEK_PATCH_DIR / "low.yml"),
                 "--patch", str(config.DEEPSEEK_PATCH_DIR / "headless_slim.yml"),
                 "--permission-mode", "read-only", "--json", "-",
@@ -469,14 +470,14 @@ class HeadlessCommandTests(AdapterTestBase):
             self.assertEqual(rw_meta["permission_mode"], "workspace-write")
             self.assertEqual(rw[rw.index("--permission-mode") + 1], "workspace-write")
             with self.assertRaisesRegex(ValueError, "权限模式"):
-                adapter.build_deepseek_command("/fake/ds", "low", task_kind="code", team=deepseek_team,
+                adapter.build_deepseek_command("/fake/deepseek", "low", task_kind="code", team=deepseek_team,
                                           permission_mode="danger-full-access")
             with self.assertRaisesRegex(ValueError, "思考档"):
-                adapter.build_deepseek_command("/fake/ds", "invalid", task_kind="code", team=deepseek_team)
+                adapter.build_deepseek_command("/fake/deepseek", "invalid", task_kind="code", team=deepseek_team)
             with tempfile.TemporaryDirectory() as other:
                 with self.assertRaisesRegex(ValueError, "补丁"):
                     adapter.build_deepseek_command(
-                        "/fake/ds", "low", task_kind="code", team=deepseek_team, patch_dir=Path(other),
+                        "/fake/deepseek", "low", task_kind="code", team=deepseek_team, patch_dir=Path(other),
                     )
 
     def test_deepseek_headless_slim_requires_regular_file(self):
@@ -589,7 +590,7 @@ class InteractiveCommandTests(AdapterTestBase):
             "agy": {"member": "antigravity", "model": "gemini-2.5-flash-low", "effective_effort": "low"},
         }
         executables = {
-            "pi": "/fake/pi", "deepseek": "/fake/ds", "claude": "/fake/claude",
+            "pi": "/fake/pi", "deepseek": "/fake/deepseek", "claude": "/fake/claude",
             "codex": "/fake/codex", "agy": "/fake/agy",
         }
         session_ids = {p: f"sid-{i}" for i, p in enumerate(("pi", "deepseek", "claude", "codex", "agy"), 1)}
@@ -615,7 +616,7 @@ class InteractiveCommandTests(AdapterTestBase):
         for protocol, executable, resume_flag in (
             ("codex", "/fake/codex", "resume"),
             ("claude", "/fake/claude", "--resume"),
-            ("deepseek", "/fake/ds", "--resume"),
+            ("deepseek", "/fake/deepseek", "--session-id"),
             ("agy", "/fake/agy", "--resume"),
         ):
             with self.subTest(protocol=protocol):
@@ -628,7 +629,7 @@ class InteractiveCommandTests(AdapterTestBase):
             executable="/fake/deepseek", meta={"model": "m", "effective_effort": "low"},
             cwd=cwd, session_id=cid,
         )
-        self.assertIn("--profile deepseek-tui", deepseek_cmd)
+        self.assertIn("--profile headless", deepseek_cmd)
         pi_file = self.root / "session.jsonl"
         pi_cmd = get_adapter("pi").build_interactive_command(
             executable="/fake/pi", meta={"model": "gemini-pro", "effective_effort": "low"},
@@ -642,6 +643,31 @@ class InteractiveCommandTests(AdapterTestBase):
                 cwd=cwd, session_id=cid, resume=True, resume_file=pi_file,
             )
         self.assertEqual(pi_cmd, via_dispatch)
+
+    def test_deepseek_headless_takeover_modes(self):
+        cwd = str(self.root)
+        cid = "session-deepseek"
+        deepseek_cmd = get_adapter("deepseek").build_interactive_command(
+            executable="/fake/deepseek", meta={"model": "m", "effective_effort": "low"},
+            cwd=cwd, session_id=cid,
+        )
+        self.assertEqual(shlex.split(deepseek_cmd.split(" && exec ")[1]), [
+            "/fake/deepseek", "--profile", "headless", "--patch", str(config.DEEPSEEK_PATCH_DIR / "low.yml"),
+            "--permission-mode", "read-only", "-",
+        ])
+        rw_cmd = get_adapter("deepseek").build_interactive_command(
+            executable=None, meta={"member": "deepseek_rw", "mode": "workspace-write"},
+            cwd=cwd, session_id=cid, resume=True,
+        )
+        self.assertEqual(shlex.split(rw_cmd.split(" && exec ")[1]), [
+            "deepseek", "--profile", "headless", "--permission-mode", "workspace-write", "--session-id", cid, "-",
+        ])
+        for member, mode in (("deepseek_ro", "workspace-write"), ("deepseek_rw", "read-only")):
+            with self.subTest(member=member), self.assertRaisesRegex(ValueError, "读写模式冲突"):
+                DeepSeekAdapter().build_interactive_command(
+                    executable=None, meta={"member": member, "mode": mode},
+                    cwd=cwd, session_id=cid, resume=True,
+                )
 
     def test_interactive_command_errors(self):
         with self.assertRaisesRegex(ValueError, "未找到 pi 可执行文件"):
@@ -956,9 +982,9 @@ class DispatchCompatibilityTests(AdapterTestBase):
         self.assertEqual(dispatch._pi_message_text({"content": " hi "}), "hi")
         self.assertFalse(dispatch._pi_message_has_tool_call({"content": "hi"}))
         self.assertEqual(dispatch._deepseek_spec(self.team), deepseek_mod.deepseek_spec(self.team))
-        self.assertEqual(dispatch._deepseek_headless_command("/fake/ds", {
+        self.assertEqual(dispatch._deepseek_headless_command("/fake/deepseek", {
             "effective_effort": "low", "permission_mode": "read-only",
-        }), deepseek_mod.deepseek_headless_command("/fake/ds", {
+        }), deepseek_mod.deepseek_headless_command("/fake/deepseek", {
             "effective_effort": "low", "permission_mode": "read-only",
         }))
         props = dispatch._cli_specs(self.team)
@@ -984,7 +1010,7 @@ class DispatchCompatibilityTests(AdapterTestBase):
         deepseek_team = json.loads(json.dumps(team))
         with patch.dict(os.environ, {"COWORK_ACTIVE_PM": "deepseek"}), \
              patch.object(dispatch, "load_team", return_value=deepseek_team) as load:
-            deepseek_cmd, _ = dispatch.build_deepseek_command("/fake/ds", "low", task_kind="code")
+            deepseek_cmd, _ = dispatch.build_deepseek_command("/fake/deepseek", "low", task_kind="code")
         self.assertEqual(load.call_count, 1)
         self.assertIn("--permission-mode", deepseek_cmd)
 

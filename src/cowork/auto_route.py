@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from . import budget, cli as cowork_cli, config, contract, dispatch, gate, quota, reviews, sessions
+from .adapters import base
 from .config import resolve_member_id
 
 MODES = ("auto", "economy", "quality")
@@ -137,7 +138,10 @@ def _eligible_candidates(status, team_raw, team_applied, task_kind, task_profile
         except (ValueError, KeyError, TypeError):
             continue
         seen.add(member)
-        result.append((channel, member, dict(recipe)))
+        model, effort, _, _ = base.preset_route(
+            cli_cfg, task_kind, member, members[member].get("_active_member_mode"), profile=task_profile,
+        )
+        result.append((channel, member, dict(recipe, model=model, effort=effort)))
     return result
 
 
@@ -161,6 +165,15 @@ def select_route(
     profile = task_profile.strip()
     if profile == "local":
         raise ValueError("固定工作请使用本地脚本 local_script，不派模型")
+    if reviewer is None:
+        errors = []
+        for candidate in (cowork_cli.status() or {}).get("live_review_candidates", ()):
+            try:
+                return select_route(task_kind, profile, mode, risk, verifiability, candidate["id"],
+                                    root=root, cwd=cwd, delegate=delegate)
+            except ValueError as exc:
+                errors.append(str(exc))
+        raise ValueError("没有可用的跨家族复核人 " + " / ".join(errors))
     if not isinstance(reviewer, str) or not reviewer.strip():
         raise ValueError("自动路由需要指定复核人")
     resolved_mode = resolve_mode(mode, risk, verifiability, task_kind, profile)
@@ -422,10 +435,13 @@ def prepare_launch(
     recipe = profiles.get(route["task_profile"]) if isinstance(profiles, dict) else None
     if not isinstance(recipe, dict):
         raise ValueError("成员已无该任务配方，任务卡已过时")
-    if recipe.get("model") != route["model"] or recipe.get("effort") != route["effort"]:
+    model, effort, _, _ = base.preset_route(
+        cli_cfg, kind, author, member_cfg.get("_active_member_mode"), profile=route["task_profile"],
+    )
+    if model != route["model"] or effort != route["effort"]:
         raise ValueError(
             f"成员档位已变化（建卡 {route['model']}/{route['effort']} -> "
-            f"当前 {recipe.get('model')}/{recipe.get('effort')}），拒绝派单"
+            f"当前 {model}/{effort}），拒绝派单"
         )
     if (member_cfg.get("_active_member_mode") or None) != (route.get("member_mode") or None):
         raise ValueError(
@@ -494,8 +510,8 @@ def prepare_launch(
     return route, request, {
         "author": author,
         "reviewer": reviewer_id,
-        "model": route["model"],
-        "effort": route["effort"],
+        "model": meta.get("model_id") or meta.get("model"),
+        "effort": meta.get("effective_effort"),
         "cwd": requested_cwd,
     }
 

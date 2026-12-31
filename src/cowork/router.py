@@ -6,14 +6,12 @@ from collections.abc import Mapping
 from typing import Any
 
 from . import budget, quota
-from .adapters.base import _TOP_EFFORTS, check_budget
+from .adapters import base
 from .config import load_team, resolve_member_id
 from .taxonomy import (
     EFFORT_ORDER,
-    TaskKind,
     effort_rank,
     get_model_capability,
-    resolve_effort_with_clamp,
 )
 
 
@@ -28,31 +26,11 @@ def _member_config(team: dict[str, Any], member: str) -> tuple[str, dict[str, An
     return canonical, cli
 
 
-def _task_model(cli: dict[str, Any], task_kind: str) -> str:
-    if task_kind == TaskKind.DETERMINISTIC.value:
-        raise ValueError("固定工作请使用本地脚本 local_script，不派模型")
-    model = (
-        (cli.get("model_by_task_kind") or {}).get(task_kind)
-        or cli.get("default_model")
-        or cli.get("fixed_model")
-    )
-    if not isinstance(model, str) or not model:
-        raise ValueError(f"成员未配置任务 {task_kind!r} 的模型")
-    return model
-
-
 def effort_ladder(team: dict[str, Any], member: str, task_kind: str, model: str | None = None) -> list[str]:
-    _, cli = _member_config(team, member)
-    selected = model or _task_model(cli, task_kind)
-    cap = get_model_capability(selected)
-    if not cap.reasoning:
-        return []
-    allowed = cli.get("worker_effort_levels", cli.get("effort_levels", ()))
-    return [
-        level for level in EFFORT_ORDER
-        if level in cap.supported_effort_levels and level in allowed
-        and level not in _TOP_EFFORTS
-    ]
+    canonical, cli = _member_config(team, member)
+    if model:
+        return base.effort_levels(cli, get_model_capability(model), False)
+    return base.preset_route(cli, task_kind, canonical, team["members"][canonical].get("_active_member_mode"))[3]
 
 
 def quality_matrix(
@@ -145,24 +123,15 @@ def recommend_route(
     canonical, cli = _member_config(data, member)
     if not isinstance(task_kind, str) or not task_kind.strip():
         raise ValueError("task_kind 必须是非空字符串")
-    model = _task_model(cli, task_kind)
-    cap = get_model_capability(model)
-    check_budget(explicit_effort)
-    ladder = effort_ladder(data, canonical, task_kind)
-    if not cap.reasoning:
-        if explicit_effort is not None:
-            raise ValueError(f"模型 {model} 为非推理模型，不支持指定思考深度")
-        effort, clamped_from, reason = None, None, "non_reasoning"
-    else:
-        requested = (
-            explicit_effort
-            if explicit_effort is not None
-            else (cli.get("effort_by_task_kind") or {}).get(task_kind) or cli.get("default_effort")
-        )
-        effort, clamped_from = resolve_effort_with_clamp(cap, requested, ladder)
-        reason = "explicit" if explicit_effort is not None else "preset"
-        if clamped_from:
-            reason = f"clamped:{clamped_from}->{effort}"
+    model, effort, clamp, ladder = base.preset_route(
+        cli, task_kind, canonical, data["members"][canonical].get("_active_member_mode"), effort=explicit_effort,
+    )
+    clamped_from = clamp["requested"] if clamp else None
+    reason = "explicit" if explicit_effort is not None else "preset"
+    if not get_model_capability(model).reasoning:
+        reason = "non_reasoning"
+    elif clamped_from:
+        reason = f"clamped:{clamped_from}->{effort}"
 
     history = quality_matrix(data, member=canonical, task_kind=task_kind)
     # allow_adaptive is retained for callers. History never changes the preset.

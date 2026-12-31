@@ -220,3 +220,86 @@ class RunnerVerificationTests(unittest.TestCase):
                     verification.run(groups)
             with patch.object(cli, 'workspace_fingerprint', return_value=None), self.assertRaises(ValueError):
                 verification.run(self.groups)
+
+    def test_reuse_rebinds_without_running_tests(self):
+        with patch.dict(os.environ, COWORK_NO_VERIFY_REUSE="0"), patch.object(cli, "check", wraps=cli.check) as check:
+            original = self.issue()
+            rc, report = self.invoke(["check", "--json", "--bind", self.root.name, "new", "--delivery-file", self.third])
+            self.assertEqual(rc, 0)
+            check.assert_called_once_with()
+            self.assertTrue(report["reused"])
+            self.assertEqual(report["reused_from_run_id"], original["run_id"])
+            self.assertNotEqual(report["run_id"], original["run_id"])
+            for field in ("tests", "syntax"):
+                self.assertEqual(report[field], original[field])
+            receipt = Path(report["verify_evidence"])
+            verification.verify(report, receipt, self.root, self.root.name, "new", [self.third])
+            with self.assertRaises(ValueError):
+                verification.verify(report, receipt, self.root, self.root.name, "a", [self.first, self.second])
+
+    def test_rebound_receipt_is_never_a_reuse_source(self):
+        with patch.dict(os.environ, COWORK_NO_VERIFY_REUSE="0"), patch.object(cli, "check", wraps=cli.check) as check:
+            original = self.issue()
+            rebound = self.issue()
+            self.assertEqual(rebound["reused_from_run_id"], original["run_id"])
+            Path(original["verify_evidence"]).unlink()
+            self.assertNotIn("reused", self.issue())
+            self.assertEqual(check.call_count, 2)
+
+    def test_reuse_misses_on_byte_change_and_opt_out(self):
+        with patch.object(cli, "check", wraps=cli.check) as check:
+            self.issue()
+            self.third.write_text("x = 4\n")
+            self.assertNotIn("reused", self.issue())
+            with patch.dict(os.environ, COWORK_NO_VERIFY_REUSE="1"):
+                self.assertNotIn("reused", self.issue())
+            self.assertEqual(check.call_count, 3)
+
+    def test_reuse_misses_on_corrupt_record_or_receipt(self):
+        with patch.object(cli, "check", wraps=cli.check) as check:
+            for suffix in (".record", ".json"):
+                report = self.issue()
+                path = Path(report["verify_evidence"]).with_suffix(suffix)
+                path.write_bytes(path.read_bytes() + b" ")
+                self.assertNotIn("reused", self.issue())
+                self.third.write_text(self.third.read_text() + "\n")
+            self.assertEqual(check.call_count, 4)
+
+    def test_reuse_cannot_extend_original_ttl(self):
+        with patch.dict(os.environ, COWORK_NO_VERIFY_REUSE="0"), patch.object(cli, "check", wraps=cli.check) as check:
+            report = self.issue()
+            expiry = report["issued_at"] + verification._TTL
+            with patch.object(verification.time, "time", return_value=expiry - 1):
+                self.assertTrue(self.issue()["reused"])
+            with patch.object(verification.time, "time", return_value=expiry):
+                self.assertNotIn("reused", self.issue())
+            self.assertEqual(check.call_count, 2)
+
+    def test_rebound_receipt_expires_at_original_deadline(self):
+        with patch.dict(os.environ, COWORK_NO_VERIFY_REUSE="0"):
+            original = self.issue()
+            with patch.object(verification.time, "time", return_value=original["issued_at"] + 3599):
+                rebound = verification.run([((self.root.name, "new"), [self.third])])
+                self.assertTrue(rebound["reused"])
+                self.assertNotEqual(rebound["run_id"], original["run_id"])
+                receipt = Path(rebound["verify_evidence"])
+                verification.verify(rebound, receipt, self.root, self.root.name, "new", [self.third])
+            with patch.object(verification.time, "time", return_value=original["issued_at"] + 3600):
+                with self.assertRaisesRegex(ValueError, "expired"):
+                    verification.verify(rebound, receipt, self.root, self.root.name, "new", [self.third])
+            self.assertEqual(rebound["issued_at"], original["issued_at"])
+
+    def test_reuse_checks_snapshot_again_before_signing(self):
+        self.issue()
+        original = verification._reusable
+
+        def change(*args):
+            result = original(*args)
+            self.second.write_text("x = 4\n")
+            return result
+
+        with patch.dict(os.environ, COWORK_NO_VERIFY_REUSE="0"), patch.object(verification, "_reusable", side_effect=change), \
+                patch.object(cli, "check", side_effect=AssertionError):
+            with self.assertRaisesRegex(ValueError, "changed during check"):
+                verification.run(self.groups)
+        self.assertEqual(len(list(self.store.glob("*.record"))), 1)

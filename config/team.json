@@ -35,7 +35,6 @@
     "gemini.app": "gemini_pi",
     "pi": "gemini_pi",
     "deepseek": "deepseek",
-    "ds": "deepseek",
     "grok": "grok",
     "doubao": "doubao",
     "codebuddy": "codebuddy"
@@ -686,9 +685,6 @@
       "supports_ro_bash_probe": true
     },
     "deepseek": {
-      "aliases": [
-        "ds"
-      ],
       "name": "DeepSeek",
       "tier": "core",
       "channel": "deepseek CLI (DeepSeek adapter)",
@@ -709,9 +705,8 @@
         "note": "工作日高峰时段（09:00-12:00、14:00-18:00 UTC+8）建议尽量避开，系统自动降权改派其他可用成员"
       },
       "cli": {
-        "executable": "ds",
-        "fallback_executable": "deepseek",
-        "default_path": "/usr/local/bin/ds",
+        "executable": "deepseek",
+        "default_path": "/usr/local/bin/deepseek",
         "fixed_model": "deepseek-reasoner",
         "pm_recommendation": {
           "model": "deepseek-reasoner",

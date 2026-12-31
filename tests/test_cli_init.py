@@ -121,13 +121,13 @@ class InitAutoDiscoverTests(unittest.TestCase):
         self.assertTrue(loaded["members"]["codex"].get("hidden"))
         self.assertTrue(loaded["members"]["grok"].get("hidden"))
 
-    def test_scan_detects_deepseek_when_ds_full_path_returned(self) -> None:
-        installed_bins = {"ds": "/usr/local/bin/ds", "codex": "/usr/local/bin/codex"}
+    def test_scan_detects_deepseek_by_full_path(self) -> None:
+        installed_bins = {"deepseek": "/usr/local/bin/deepseek", "codex": "/usr/local/bin/codex"}
         with patch.object(dispatch, "resolve_bin", side_effect=lambda name, **_: installed_bins.get(name)):
             scan = cli.scan_local_clis(team_path=self.team_path)
             installed_map = {item["id"]: item for item in scan["installed_clis"]}
             self.assertIn("deepseek", installed_map)
-            self.assertEqual(installed_map["deepseek"]["path"], "/usr/local/bin/ds")
+            self.assertEqual(installed_map["deepseek"]["path"], "/usr/local/bin/deepseek")
             self.assertNotIn("deepseek", [item["id"] for item in scan["recommended_clis"]])
             res = cli.init_workspace(dry_run=True, members=["deepseek", "codex"], pm="codex", team_path=self.team_path)
         summary_no_scan = cli._render_init_summary(res, include_scan=False)
@@ -167,7 +167,7 @@ class InitAutoDiscoverTests(unittest.TestCase):
             self.assertEqual(after["members"]["claude"]["paused_reason"], "Manually paused: subscription inactive")
 
     def test_flag_conflicts_and_interactive_alias_selection(self) -> None:
-        installed_bins = {"ds": "/bin/ds", "codex": "/bin/codex", "doubao": "/bin/doubao"}
+        installed_bins = {"deepseek": "/bin/deepseek", "codex": "/bin/codex", "doubao": "/bin/doubao"}
         with patch.object(dispatch, "resolve_bin", side_effect=lambda name, **_: installed_bins.get(name)):
             with self.assertRaisesRegex(ValueError, "--pm 与 --remove"):
                 cli.init_workspace(dry_run=True, pm="codex", remove=["codex"], team_path=self.team_path)

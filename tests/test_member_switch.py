@@ -257,7 +257,7 @@ class MemberSwitchTests(unittest.TestCase):
             ("Codex", "codex"),
             ("CODEX_RO", "codex"),
             ("DeepSeek", "deepseek"),
-            ("DS", "deepseek"),
+            ("DEEPSEEK_RO", "deepseek"),
             ("Gemini Pi", "gemini_pi"),
             ("AWS Quick", "aws_quick"),
             ("QUICK", "aws_quick"),
@@ -385,7 +385,7 @@ class MemberSwitchTests(unittest.TestCase):
         rc, out = run_cli(["member", "toggle", "deepseek", "--reason", "切换测试", "--json"])
         self.assertEqual(rc, 0)
         self.assertTrue(json.loads(out)["paused"])
-        rc, out = run_cli(["member", "toggle", "ds"])
+        rc, out = run_cli(["member", "toggle", "deepseek"])
         self.assertEqual(rc, 0)
         self.assertIn("已启用", out)
 

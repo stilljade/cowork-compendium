@@ -1,5 +1,3 @@
-"""DeepSeek (ds / deepseek) CLI protocol adapter."""
-
 from __future__ import annotations
 
 import json
@@ -34,8 +32,7 @@ def deepseek_spec(team: dict[str, Any] | None = None, *, load_team_fn=None) -> d
     cli_cfg = data["members"]["deepseek"]["cli"]
     return {
         **cli_cfg,
-        "default_path": expand_path(cli_cfg.get("default_path")) or "/usr/local/bin/ds",
-        "fallback_executable": cli_cfg.get("fallback_executable"),
+        "default_path": expand_path(cli_cfg.get("default_path")) or "/usr/local/bin/deepseek",
         "fixed_model": cli_cfg.get("fixed_model", "deepseek-reasoner"),
         "default_effort": cli_cfg.get("default_effort", "high"),
         "effort_by_task_kind": cli_cfg.get("effort_by_task_kind", {}),
@@ -94,9 +91,8 @@ def deepseek_write_task_kinds(team: dict[str, Any]) -> frozenset[str]:
 
 
 def deepseek_headless_command(executable: str, meta: dict[str, Any]) -> list[str]:
-    """Use the already validated recipe with either the ds launcher or its deepseek fallback."""
     command = [
-        executable, *(["deepseek"] if Path(executable).name == "ds" else []),
+        executable,
         "--profile", "headless", "--patch", str(DEEPSEEK_PATCH_DIR / f"{meta['effective_effort']}.yml"),
     ]
     slim_patch = DEEPSEEK_PATCH_DIR / "headless_slim.yml"
@@ -332,17 +328,15 @@ class DeepSeekAdapter(ProviderAdapter):
         permission = DEEPSEEK_CHANNEL_MODES.get(member, "read-only")
         if mode in DEEPSEEK_CHANNEL_MODES.values() and mode != permission:
             raise ValueError(f"DeepSeek 交互接管成员与读写模式冲突，拒绝接管: member={member!r}, mode={mode!r}")
-        deepseek_bin = executable or "ds"
         effort = meta.get("effective_effort")
-        # The interactive profile reads its permission from the environment.
-        args = ["env", "DEEPSEEK_TUI_BACKEND=deepseek", f"DEEPSEEK_PERMISSION_MODE={permission}", str(deepseek_bin)]
-        if Path(deepseek_bin).name == "deepseek":
-            args.extend(["--profile", "deepseek-tui"])
+        args = [str(executable or "deepseek"), "--profile", "headless"]
         if effort:
             args.extend(["--patch", str(DEEPSEEK_PATCH_DIR / f"{effort}.yml")])
+        args.extend(["--permission-mode", permission])
         if resume:
             base.sessions_module.validate_session_id(session_id)
-            args.extend(["--resume", session_id])
+            args.extend(["--session-id", session_id])
+        args.append("-")
         return f"cd -- {shlex.quote(cwd)} && exec {shlex.join(args)}"
 
 def build_headless_command(*args, **kwargs):

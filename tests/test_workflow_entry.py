@@ -44,7 +44,7 @@ class EntryTests(unittest.TestCase):
         self.assertEqual(before['drift'], self.clients)
         self.assertEqual(self.run_sync()['changed'], self.clients)
         self.assertFalse(self.real.is_symlink())
-        self.assertEqual(entry.CLIENTS[".deepseek/AGENTS.md"], ("deepseek", "ds"))
+        self.assertEqual(entry.CLIENTS[".deepseek/AGENTS.md"], ("deepseek",))
         self.assertEqual(self.run_sync()['changed'], [])
         versions = {before['version']}
         for file in (self.skill, self.root / 'AGENTS.md', self.reference, self.config, self.root / 'config/guide.json'):
@@ -55,6 +55,13 @@ class EntryTests(unittest.TestCase):
             self.assertNotIn(actual['version'], versions)
             versions.add(actual['version'])
         snap = entry.snapshot(self.root)
+        for member in ('doubao', 'codebuddy'):
+            item = entry.entry_info(snap, member)
+            self.assertEqual(item['pm'], member)
+            self.assertFalse(item['paused'])
+            self.assertIn(member, self.team['review_candidates'])
+            for kind in ('code', 'script'):
+                self.assertIn(member + '_rw', self.team['channel_routing'][kind])
         for k, v in self.team['pm_by_main_cli'].items():
             item = entry.entry_info(snap, k)
             self.assertEqual(item['pm'], v)

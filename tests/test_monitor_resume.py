@@ -439,8 +439,8 @@ class MonitorCliTests(unittest.TestCase):
             )
             self.assertEqual(code, 0)
             self.assertEqual(deepseek_payload["protocol"], "deepseek")
-            self.assertIn("ds", deepseek_payload["command"])
-            self.assertIn(f"--resume {deepseek_sid}", deepseek_payload["command"])
+            self.assertIn("/fake/deepseek --profile headless --patch", deepseek_payload["command"])
+            self.assertTrue(deepseek_payload["command"].endswith(f"--permission-mode read-only --session-id {deepseek_sid} -"))
 
             code, missing = self._cli_json(
                 "resume", "--task-id", "missing-task", "--dry-run", "--json",
@@ -592,6 +592,12 @@ class RunningTakeoverTests(unittest.TestCase):
         self.assertEqual((saved["status"], saved["last_note"], saved["last_error"], saved["session_id"]),
                          ("stopped", "takeover_stopped", None, "first-sid"))
 
+    def test_deepseek_worker_pid_requires_official_executable(self):
+        for executable, expected in (("deepseek", True), ("node /usr/local/bin/deepseek", True), ("deepseek-helper", False)):
+            proc = subprocess.CompletedProcess([], 0, f"{executable} --profile headless", "")
+            with self.subTest(executable=executable), patch.object(cli.subprocess, "run", return_value=proc):
+                self.assertEqual(cli._legacy_worker_matches(123, "deepseek"), expected)
+
     def test_legacy_pid_requires_matching_executable_before_signalling(self):
         proc = self.child(group=False)
         self.start(pid=proc.pid)
@@ -733,7 +739,7 @@ class RunningTakeoverTests(unittest.TestCase):
             cli.resume_task("task", dry_run=True)
         self.start(member="deepseek_ro")
         command = cli.resume_task("task", dry_run=True)["command"]
-        self.assertIn("DEEPSEEK_PERMISSION_MODE=read-only", command)
+        self.assertIn("--permission-mode read-only", command)
         for member in ("codex_ro", "deepseek_ro", "agy_ro"):
             self.start(member=member, mode="workspace-write")
             with patch.object(dispatch, "_agy_resume_file", return_value=self.root / "test.db"):
@@ -819,13 +825,10 @@ class RunningTakeoverTests(unittest.TestCase):
         for member, permission in (("deepseek_ro", "read-only"), ("deepseek_rw", "workspace-write")):
             self.start(member=member, mode=permission)
             with self.subTest(member=member):
-                command = cli.resume_task("task", member="ds", dry_run=True)["command"]
-                self.assertIn(f"DEEPSEEK_PERMISSION_MODE={permission} /fake/ds --resume", command)
-                self.assertIn("DEEPSEEK_TUI_BACKEND=deepseek", command)
-                self.assertNotIn("--permission-mode", command)
-                with patch.object(dispatch, "resolve_bin", side_effect=[None, "/fake/deepseek"]):
-                    fallback = cli.resume_task("task", dry_run=True)["command"]
-                self.assertIn(f"DEEPSEEK_PERMISSION_MODE={permission} /fake/deepseek --profile deepseek-tui", fallback)
+                command = cli.resume_task("task", member="deepseek", dry_run=True)["command"]
+                self.assertIn("/fake/deepseek --profile headless", command)
+                self.assertIn(f"--permission-mode {permission} --session-id", command)
+                self.assertTrue(command.endswith(" -"))
         self.opened.assert_not_called()
 
     def test_dispatch_stopped_preserves_native_session_and_skips_failure_paths(self):
@@ -1107,7 +1110,7 @@ class DefaultHeadlessSandboxTests(unittest.TestCase):
             }),
         ]) + "\n"
         mock_process = Mock(returncode=0, stdout=stdout, stderr="")
-        with patch.object(dispatch, "resolve_bin", return_value="/fake/ds"), \
+        with patch.object(dispatch, "resolve_bin", return_value="/fake/deepseek"), \
              patch.object(dispatch.subprocess, "run", return_value=mock_process) as run:
             result = dispatch.dispatch_cli(
                 "deepseek_ro", "检查任务", cwd=str(self.root),

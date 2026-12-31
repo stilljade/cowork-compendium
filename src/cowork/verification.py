@@ -357,20 +357,42 @@ def _tests_ok(tests, external):
                     for k in ('skipped', 'failures', 'errors', 'unexpected_successes')))
 
 
-def _external_check(root, bindings):
-    started = time.perf_counter()
+def _external_syntax(root, bindings):
     sources = {root / name for binding in bindings for name in binding['files'] if name.lower().endswith('.py')}
     for path in sources:
         try:
             ast.parse(path.read_bytes(), filename=str(path))
         except SyntaxError as exc:
             raise ValueError(f'invalid Python delivery {path}: {exc}') from exc
+    return dict(ok=True, checked=len(sources), errors=[])
+
+
+def _verifier_digest(root: Path) -> str:
+    files = {root / name for name in (
+        'pytest.ini', '.pytest.ini', 'pytest.toml', 'conftest.py', 'pyproject.toml',
+        'setup.cfg', 'tox.ini', 'package.json', 'Cargo.toml', 'go.mod',
+    )}
+    files.update(root.glob('requirements*.txt'))
+    for folder in ('tests', 'test'):
+        if (root / folder).is_symlink():
+            raise ValueError('linked external test directory')
+        files.update((root / folder).rglob('*.py'))
+    if any(path.is_symlink() for path in files):
+        raise ValueError('linked external verifier file')
+    hashes = {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
+              for p in files if p.is_file()}
+    return hashlib.sha256(_encode(hashes)).hexdigest()
+
+
+def _external_check(root, bindings):
+    started = time.perf_counter()
+    syntax = _external_syntax(root, bindings)
     commands = list(_verifiers(root))
     if not commands:
         raise ValueError('external project has no runnable test verifier')
     results = [_run_verifier(root, runner, command) for runner, command in commands]
     return dict(ok=all(_tests_ok(row, True) for row in results), tests=results[0], additional_tests=results[1:],
-                syntax=dict(ok=True, checked=len(sources), errors=[]),
+                syntax=syntax,
                 duration_ms=round((time.perf_counter() - started) * 1000, 1))
 
 
@@ -381,29 +403,78 @@ def _passed(report: dict[str, Any], *, external=False) -> None:
         raise ValueError('successful runner tests with zero skips and failures required')
 
 
+def _authenticated(run_id: str, key: bytes) -> bytes:
+    encoded = _read(_STORE / (run_id + '.json'))
+    digest = hashlib.sha256(encoded).digest()
+    expected = digest + hmac.digest(key, run_id.encode('ascii') + digest, 'sha256')
+    if not hmac.compare_digest(_read(_STORE / (run_id + '.record')), expected):
+        raise ValueError('runner report mismatch')
+    return encoded
+
+
+def _reusable(root, before, verifier_digest):
+    if os.environ.get('COWORK_NO_VERIFY_REUSE') == '1':
+        return None
+    try:
+        _private_store(False)
+        key = _key(False)
+    except FileNotFoundError:
+        return None
+    candidates = []
+    for path in _STORE.glob('*.json'):
+        if re.fullmatch(r'[0-9a-f]{64}', path.stem):
+            try:
+                candidates.append((path.lstat().st_mtime_ns, path.stem))
+            except OSError:
+                continue
+    for _, run_id in sorted(candidates, reverse=True):
+        try:
+            encoded = _authenticated(run_id, key)
+            existing = json.loads(encoded)
+            if (existing['run_id'] != run_id or existing.get('reused') or encoded != _encode(existing)
+                    or not 0 <= time.time() - existing['issued_at'] < _TTL
+                    or existing['workspace'] != str(root) or existing['workspace_fingerprint'] != before
+                    or existing.get('verifier_digest') != verifier_digest):
+                continue
+            _passed(existing, external=root != ROOT)
+            if any(_files([root / name for name in row['files']], root) != row['files']
+                   for row in existing['bindings']):
+                continue
+            return dict(existing, reused=True, reused_from_run_id=run_id)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            continue
+    return None
+
+
 def run(groups) -> dict[str, Any]:
     from . import cli
 
     groups = list(groups)
     root, bindings, before = _snapshot(groups, preflight=True)
     external = root != ROOT
-    if external:
-        report = _external_check(root, bindings)
-    else:
-        if cli.ROOT != ROOT:
-            raise ValueError('runner workspace mismatch')
-        report = cli.check()
+    if not external and cli.ROOT != ROOT:
+        raise ValueError('runner workspace mismatch')
+    verifier_digest = _verifier_digest(root) if external else None
+    report = _reusable(root, before, verifier_digest)
+    if report is None:
+        report = _external_check(root, bindings) if external else cli.check()
+    elif external:
+        _external_syntax(root, bindings)
     if not report['ok']:
         return report
     _passed(report, external=external)
-    if ((root, bindings, before) != _snapshot(groups)
+    if ((external and verifier_digest != _verifier_digest(root))
+            or (root, bindings, before) != _snapshot(groups)
             or not external and before != report.get('workspace_fingerprint')):
         raise ValueError('workspace or delivery files changed during check')
+    if external:
+        report['verifier_digest'] = verifier_digest
     report['workspace_fingerprint'] = before
     _private_store(True)
     run_id = secrets.token_hex(32)
     receipt = _STORE / (run_id + '.json')
-    report.update(run_id=run_id, issued_at=int(time.time()), workspace=str(root),
+    issued_at = report["issued_at"] if report.get("reused") else int(time.time())
+    report.update(run_id=run_id, issued_at=issued_at, workspace=str(root),
                   bindings=bindings, verify_evidence=str(receipt))
     encoded = _encode(report)
     digest = hashlib.sha256(encoded).digest()
@@ -425,11 +496,7 @@ def verify(report: dict[str, Any], path: Path, task_dir, task_id, attempt_id, fi
     if resolved.is_relative_to(ROOT) and not resolved.is_relative_to(ROOT / 'tasks'):
         raise ValueError('keep the runner report outside tested sources')
     _private_store(False)
-    receipt = _STORE / (run_id + '.json')
-    encoded = _read(receipt)
-    digest = hashlib.sha256(encoded).digest()
-    expected = digest + hmac.digest(_key(False), run_id.encode('ascii') + digest, 'sha256')
-    if not hmac.compare_digest(_read(_STORE / (run_id + '.record')), expected) or encoded != _encode(report):
+    if _authenticated(run_id, _key(False)) != _encode(report):
         raise ValueError('runner report mismatch')
     if not 0 <= time.time() - report['issued_at'] < _TTL:
         raise ValueError('runner report expired or dated in the future')
@@ -444,5 +511,7 @@ def verify(report: dict[str, Any], path: Path, task_dir, task_id, attempt_id, fi
         raise ValueError('external delivery task directory mismatch')
     if binding not in report['bindings']:
         raise ValueError('task, attempt or delivery files mismatch')
+    if root != ROOT and report.get('verifier_digest') != _verifier_digest(root):
+        raise ValueError('external verifier mismatch')
     if report['workspace'] != str(root) or report['workspace_fingerprint'] != current:
         raise ValueError('workspace fingerprint mismatch')

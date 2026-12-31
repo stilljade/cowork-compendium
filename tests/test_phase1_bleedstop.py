@@ -231,7 +231,7 @@ class UsageAndCacheTests(unittest.TestCase):
             payload("session-headless-task"),
         ]
         with patch.object(dispatch, "load_team", return_value=self.team), \
-             patch.object(dispatch, "resolve_bin", return_value="/fake/ds"), \
+             patch.object(dispatch, "resolve_bin", return_value="/fake/deepseek"), \
              patch.object(dispatch.subprocess, "run", side_effect=[
                  Mock(returncode=0, stdout=outputs[0], stderr=""),
                  Mock(returncode=0, stdout=outputs[1], stderr=""),

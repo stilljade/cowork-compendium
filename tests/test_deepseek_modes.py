@@ -51,23 +51,23 @@ class DeepSeekModeConfigAndCommandTests(unittest.TestCase):
             quota.set_member_mode("deepseek", "high_quality", duration="1h", path=path)
             team = quota.apply_member_modes(config.load_team(), path=path)
         for profile in ("architecture", "core_review", "decision", "breakthrough"):
-            cmd, meta = dispatch.build_deepseek_command("ds", task_profile=profile, team=team)
+            cmd, meta = dispatch.build_deepseek_command("deepseek", task_profile=profile, team=team)
             self.assertEqual(meta["effective_effort"], "max")
             self.assertEqual(Path(cmd[cmd.index("--patch") + 1]), config.DEEPSEEK_PATCH_DIR / "max.yml")
             for effort in ("max", "xhigh"):
                 with self.assertRaisesRegex(ValueError, "xhigh/max"):
-                    dispatch.build_deepseek_command("ds", effort, task_profile=profile, team=team)
+                    dispatch.build_deepseek_command("deepseek", effort, task_profile=profile, team=team)
         for options in (dict(risk="xhigh"), dict(difficulty="max"), dict(risk="max"),
                         dict(same_hypothesis_failures=1, reasoning_insufficient=True)):
-            cmd, meta = dispatch.build_deepseek_command("ds", task_profile="development", team=team, **options)
+            cmd, meta = dispatch.build_deepseek_command("deepseek", task_profile="development", team=team, **options)
             self.assertEqual(meta["effective_effort"], "high")
             self.assertIn(str(config.DEEPSEEK_PATCH_DIR / "high.yml"), cmd)
         del team["members"]["deepseek"]["_active_member_mode"]
-        _, meta = dispatch.build_deepseek_command("ds", task_profile="architecture", team=team)
+        _, meta = dispatch.build_deepseek_command("deepseek", task_profile="architecture", team=team)
         self.assertEqual(meta["effective_effort"], "high")
 
     def test_build_command_defaults_read_only_and_never_adds_directory(self) -> None:
-        default_cmd, default_meta = dispatch.build_deepseek_command("/fake/ds", task_kind="code", task_profile="development")
+        default_cmd, default_meta = dispatch.build_deepseek_command("/fake/deepseek", task_kind="code", task_profile="development")
         self.assertEqual(default_cmd[default_cmd.index("--permission-mode") + 1], "read-only")
         self.assertEqual(default_meta["permission_mode"], "read-only")
         self.assertNotIn("--add-dir", default_cmd)
@@ -92,7 +92,7 @@ class DeepSeekHeadlessSessionTests(unittest.TestCase):
         self.addCleanup(workspace.cleanup)
         self.cwd = str(Path(workspace.name).resolve())
         mocks = (
-            patch.object(dispatch, "resolve_bin", return_value="/fake/ds"),
+            patch.object(dispatch, "resolve_bin", return_value="/fake/deepseek"),
             patch.object(dispatch.subprocess, "run"),
             patch.object(Path, "home", return_value=Path(self.cwd)),
         )
@@ -149,7 +149,7 @@ class DeepSeekHeadlessSessionTests(unittest.TestCase):
                 self.assertEqual(sessions.get_task_session("headless", worker=worker)["session_id"], new)
 
     def test_scope_mismatch_blocks_before_deepseek_launch(self):
-        base = dict(member="deepseek_ro", worker_member="deepseek", protocol="deepseek", mode="read-only",
+        base = dict(member="deepseek_ro", worker_member="deepseek", protocol="deepseek", mode="read-only", role="reviewer",
                     cwd=self.cwd, session_id="session-old", model="deepseek-reasoner", effort="low")
         subdir = Path(self.cwd) / "subdir"
         subdir.mkdir()
@@ -211,7 +211,7 @@ class DeepSeekSyncModeTests(unittest.TestCase):
 
     def _dispatch(self, member: str, prompt: str, **kwargs):
         with patch.object(dispatch.quota, "check_available") as quota_check, \
-             patch.object(dispatch, "resolve_bin", return_value="/fake/ds") as resolve, \
+             patch.object(dispatch, "resolve_bin", return_value="/fake/deepseek") as resolve, \
              patch.object(dispatch.subprocess, "run", return_value=Mock(
                  returncode=0, stdout=_final(), stderr=""
              )) as run:
@@ -222,7 +222,7 @@ class DeepSeekSyncModeTests(unittest.TestCase):
         for kind, author in (("code", "codex"), ("research", None), ("doc_review", "codex")):
             with self.subTest(kind=kind), \
                  patch.object(dispatch.quota, "check_available"), \
-                 patch.object(dispatch, "resolve_bin", return_value="/fake/ds"), \
+                 patch.object(dispatch, "resolve_bin", return_value="/fake/deepseek"), \
                  patch.object(dispatch.subprocess, "run", return_value=Mock(
                      returncode=0, stdout=_final(), stderr=""
                  )) as run:
@@ -399,21 +399,22 @@ class DeepSeekAsyncModeTests(unittest.TestCase):
                 self.assertIn(needle, result["error"])
                 popen.assert_not_called()
 
-    def test_mcp_literals_docstrings_and_forwarding(self) -> None:
+    def test_mcp_literals_descriptions_and_forwarding(self) -> None:
         try:
             from cowork import mcp_server
         except ImportError:
             self.skipTest("MCP package unavailable")
+        descriptions = {tool.name: tool.description or "" for tool in asyncio.run(mcp_server.mcp.list_tools())}
         for name in ("dispatch_cli", "start_cli_job"):
             annotation = typing.get_type_hints(getattr(mcp_server, name))["member"]
             self.assertIn("deepseek_ro", typing.get_args(annotation))
             self.assertIn("deepseek_rw", typing.get_args(annotation))
-            doc = getattr(mcp_server, name).__doc__ or ""
+            doc = descriptions[name]
             self.assertIn("deepseek_ro", doc)
             self.assertIn("deepseek_rw", doc)
             self.assertIn("workspace-write", doc)
         for name in ("dispatch_deepseek", "start_deepseek_job"):
-            doc = getattr(mcp_server, name).__doc__ or ""
+            doc = descriptions[name]
             self.assertIn("read-only", doc)
             self.assertIn("deepseek_rw", doc)
             self.assertIn("不追加目录", doc)

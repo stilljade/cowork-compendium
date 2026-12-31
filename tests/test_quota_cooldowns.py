@@ -749,7 +749,7 @@ class QuotaCooldownTests(unittest.TestCase):
             _, doubao_ce = dispatch.build_cli_command("doubao_ro", "PROMPT", "/fake/doubao", task_profile="code_review")
             self.assertEqual((doubao_ce["model"], doubao_ce["effective_effort"]), ("deepseek-v3", "high"))
 
-            _, ds_ce = dispatch.build_deepseek_command("/fake/ds", task_profile="visual_acceptance")
+            _, ds_ce = dispatch.build_deepseek_command("/fake/deepseek", task_profile="visual_acceptance")
             self.assertEqual((ds_ce["model"], ds_ce["effective_effort"]), ("deepseek-reasoner", "low"))
 
             _, gpi_ce = dispatch.build_cli_command("gemini_pi", "PROMPT", "/fake/gpi", task_profile="research")
@@ -808,7 +808,7 @@ class QuotaCooldownTests(unittest.TestCase):
             _, doubao_res_hq = dispatch.build_cli_command("doubao_ro", "PROMPT", "/fake/doubao", task_profile="research")
             self.assertEqual((doubao_res_hq["model"], doubao_res_hq["effective_effort"]), ("qwen-max", "high"))
 
-            _, ds_hq = dispatch.build_deepseek_command("/fake/ds", task_profile="visual_acceptance")
+            _, ds_hq = dispatch.build_deepseek_command("/fake/deepseek", task_profile="visual_acceptance")
             self.assertEqual((ds_hq["model"], ds_hq["effective_effort"], ds_hq["member_mode"]), ("deepseek-reasoner", "high", "high_quality"))
 
             gpi_auto_cmd, gpi_auto_hq = dispatch.build_cli_command("gemini_pi", "PROMPT", "/fake/gpi", task_profile="copy")
@@ -834,7 +834,7 @@ class QuotaCooldownTests(unittest.TestCase):
             with patch.object(quota, "_now", side_effect=lambda value: value or after_2h):
                 self.assertEqual(config.resolve_web_config("chatgpt_web", task_kind="image")["model"], "gpt-5")
                 self.assertEqual(config.resolve_web_config("google_flow", task_profile="image_default")["effort"], "high")
-                _, ds_after = dispatch.build_deepseek_command("/fake/ds", task_profile="visual_acceptance")
+                _, ds_after = dispatch.build_deepseek_command("/fake/deepseek", task_profile="visual_acceptance")
                 self.assertEqual(ds_after["effective_effort"], "low")
                 self.assertIsNotNone(quota.is_pm_direct_author_active("antigravity", path=self.path, now=after_2h))
 
@@ -892,7 +892,7 @@ class QuotaCooldownTests(unittest.TestCase):
                     main_cli="deepseek", main_session_id="deepseek-main",
                 )["ok"]
             )
-            _, ds_meta = dispatch.build_deepseek_command("/fake/ds", task_profile="visual_acceptance")
+            _, ds_meta = dispatch.build_deepseek_command("/fake/deepseek", task_profile="visual_acceptance")
             self.assertEqual((ds_meta["effective_effort"], ds_meta.get("member_mode")), ("high", "high_quality"))
             st_ds = cli.status(main_cli="deepseek", main_session_id="deepseek-main")
             self.assertTrue(st_ds["pm_direct_author_enabled"])
@@ -938,7 +938,7 @@ class QuotaCooldownTests(unittest.TestCase):
             # 3. Independent expiry: at 2h+1s high_quality expires & reverts to cost_effective, direct_author (4h) survives!
             t_after_2h = self.now + timedelta(hours=2, seconds=1)
             with patch.object(quota, "_now", side_effect=lambda value: value or t_after_2h):
-                _, ds_2h = dispatch.build_deepseek_command("/fake/ds", task_profile="visual_acceptance")
+                _, ds_2h = dispatch.build_deepseek_command("/fake/deepseek", task_profile="visual_acceptance")
                 self.assertEqual(ds_2h["effective_effort"], "low")
                 self.assertNotIn("member_mode", ds_2h)
                 _, codex_2h = dispatch.build_cli_command("codex_rw", "PROMPT", "/fake/codex", task_profile="technical_plan")
@@ -996,7 +996,7 @@ class QuotaCooldownTests(unittest.TestCase):
             # Both codex and deepseek revert to cost_effective AND both retain direct_author!
             _, codex_after_all = dispatch.build_cli_command("codex_rw", "PROMPT", "/fake/codex", task_profile="technical_plan")
             self.assertEqual(codex_after_all["model"], "gpt-5")
-            _, ds_after_all = dispatch.build_deepseek_command("/fake/ds", task_profile="visual_acceptance")
+            _, ds_after_all = dispatch.build_deepseek_command("/fake/deepseek", task_profile="visual_acceptance")
             self.assertEqual(ds_after_all["effective_effort"], "low")
             self.assertIsNotNone(quota.is_pm_direct_author_active("codex", path=self.path, now=self.now))
             self.assertIsNotNone(quota.is_pm_direct_author_active("deepseek", path=self.path, now=self.now))
@@ -1012,7 +1012,7 @@ class QuotaCooldownTests(unittest.TestCase):
             pm_only_ds = quota.set_member_mode("deepseek", "pm_only", path=self.path, now=self.now)
             self.assertTrue(pm_only_ds["removed"])
             self.assertIsNone(quota.is_pm_direct_author_active("deepseek", path=self.path, now=self.now))
-            _, ds_still_hq = dispatch.build_deepseek_command("/fake/ds", task_profile="visual_acceptance")
+            _, ds_still_hq = dispatch.build_deepseek_command("/fake/deepseek", task_profile="visual_acceptance")
             self.assertEqual((ds_still_hq["effective_effort"], ds_still_hq.get("member_mode")), ("high", "high_quality"))
             active_ds_flat = quota.list_member_modes(path=self.path, now=self.now, prune=False)["active"]["deepseek"]
             self.assertEqual(active_ds_flat["mode"], "high_quality")
@@ -1103,7 +1103,7 @@ class QuotaCooldownTests(unittest.TestCase):
                     if resume:
                         sessions_mod.record_task_session(
                             task_id, member="gemini_pi", worker_member="gemini_pi",
-                            protocol="pi", mode="default", cwd=resume_cwd, session_id=sid,
+                            protocol="pi", mode="default", cwd=resume_cwd, session_id=sid, role="author",
                             model=seed_meta["model"], effort=seed_meta["effective_effort"],
                             status="completed", session_file=str(resume_file),
                         )

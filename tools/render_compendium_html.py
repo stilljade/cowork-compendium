@@ -43,7 +43,7 @@ FAMILY = {
 }
 ENTRY = {'claude': 'Claude Code', 'codex': 'Codex CLI', 'agy': 'AGY CLI',
          'antigravity': 'Antigravity App', 'pi': 'Pi CLI', 'gemini.app': 'Gemini.app',
-         'chatgpt': 'ChatGPT', 'deepseek': 'DeepSeek', 'ds': 'DS',
+         'chatgpt': 'ChatGPT', 'deepseek': 'DeepSeek',
          'aws_quick': 'AWS Quick CLI', 'grok': 'Grok CLI',
          'doubao': 'Doubao CLI', 'codebuddy': 'CodeBuddy CLI'}
 LEVEL = {'minimal': '极低', 'low': '低', 'medium': '中等', 'high': '高',
@@ -238,11 +238,6 @@ def routing_view(cli):
 
 def command(mid, cli):
     executable = cli.get('executable', mid)
-    if mid == 'deepseek':
-        fallback = cli.get('fallback_executable')
-        if fallback and fallback != executable:
-            return f'{fallback}（备用 {executable}）'
-        return executable
     args = {'claude': ' -p', 'codex': ' exec', 'antigravity': ' --print', 'agy_worker': ' --print'}.get(mid, '')
     return executable + args
 
@@ -344,6 +339,7 @@ def tools_view(team, ids, cooldowns):
         commands.append((name(member), ' · '.join([command(mid, cli), *cli.get('variants', {})])))
     commands.extend([('浏览器', 'ego-browser'),
                      ('manage.py', 'status · guide · doctor · check · git-preflight · taxonomy · budget · route · terminals'),
+                     ('任务', 'run · status --task-id · gate pre-review · accept --run-check'),
                      ('协作', 'pm · pack-context · sessions · gate · quota'),
                      ('运行管理', 'monitor 查看进度 · resume 接管原生会话 · cleanup --dry-run 预览过期记录清理'),
                      ('任务记录', 'pm export-thread 导出任务与验收记录 · route --report 查看首过率与每项交付的净输入成本')])
@@ -387,9 +383,9 @@ def collaboration(team, pm, direct):
     approved -->|否| block
     approved -->|是| rescue[记录角色切换并执行] --> review
     done -->|是| review[排除本人、同家族和不可用成员]
-    review --> audit[任选一人跨家族只读复核] --> pass{{审核通过？}}
+    review --> pre["gate pre-review 检查任务卡、作者日志和交付文件"] --> audit[任选一人跨家族只读复核] --> pass{{审核通过？}}
     pass -->|否| limit{{同一假设连修两次？}}
-    limit -->|否| fix["pm reject（绑定 task_id 与 attempt_id）返修，原负责人修复并复跑"] --> audit
+    limit -->|否| fix["pm reject --rework-type 分类返修，原负责人修复并复跑"] --> pre
     limit -->|是| stop[停止返工，复查前提]:::mark
     pass -->|是| verify[PM 核对产物、测试与机检证据]
     verify --> accepted{{验收通过？}}
@@ -397,7 +393,7 @@ def collaboration(team, pm, direct):
     changed -->|是| limit
     changed -->|否| verify
     accepted -->|是| deliveryGate["gate check-delivery 校验交付门禁与 attempt-id"] --> deliver([一次交付：结论、证据、未覆盖]):::mark
-    ''', '任务卡写清目标、边界、产物、验收、停止条件和负责人。用 pm board 核对进度和返工成本。交付须提供 brief.md、作者日志和复核文件，可用 pm export-thread 导出可选的 thread.md。同一文件一人写，PM 不自调 CLI。当前会话主写资格按入口确定，团队交付须跨家族独立复核。')
+    ''', '任务卡写清目标、边界、产物、验收、停止条件和负责人。用 run 执行，status --task-id 查看进度，accept --run-check 绑定检查结果。交付须提供 brief.md、作者日志和复核文件，可用 pm export-thread 导出可选的 thread.md。同一文件一人写，PM 不自调 CLI。当前会话主写资格按入口确定，团队交付须跨家族独立复核。')
 
 
 def session_flow():
@@ -413,7 +409,7 @@ def session_flow():
     protocol -->|是| taskBranch{{"按 task_id 续接？（Gemini Pi必传 task_id）"}}
     taskBranch -->|Gemini Pi缺 task_id| missingTask[Gemini Pi必传 task_id，拒绝派单]:::mark
     taskBranch -->|"换 task_id 或显式 fresh_session=True"| create[新建会话，获取标识]
-    taskBranch -->|"同 task_id 续接"| key[按主会话、项目、成员、读写模式与 task_id 分槽]
+    taskBranch -->|"同 task_id 续接"| key[按主会话、项目、成员、角色、读写模式与 task_id 分槽]
     key --> bound{{已有原任务会话？}}
     bound -->|无| create
     bound -->|有| resume[原生续接] --> result{{续接结果？}}

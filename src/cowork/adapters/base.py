@@ -295,9 +295,48 @@ def _next_ladder_step(ladder, model, effort, task_kind):
     return current
 
 
+def effort_levels(cfg, cap, allow_top):
+    levels = cfg.get("worker_effort_levels", cfg.get("effort_levels", ()))
+    return [level for level in EFFORT_ORDER if level in levels and level in cap.supported_effort_levels
+            and (allow_top or level not in _TOP_EFFORTS)]
+
+
+def can_reuse_tier(cfg, tier, *, member_id, member_mode, task_kind, task_profile, long_context) -> bool:
+    model, effort = tier
+    if model not in (cfg.get("allowed_models") or [cfg.get("fixed_model")]):
+        return False
+    if long_context != (model in cfg.get("long_context_models", {}).values()):
+        return False
+    try:
+        cap = validate_model_capability(model, task_kind=task_kind, effort=effort)
+    except ValueError:
+        return False
+    if not cap.reasoning or not cap.supported_effort_levels:
+        return effort is None
+    allow_top = _is_high_quality_preset_top_effort(
+        member_id=member_id, member_mode=member_mode, cli_cfg=cfg, task_profile=task_profile,
+        task_kind=task_kind, model_id=model, effort=effort, model_explicit=False, effort_explicit=False,
+    )
+    return effort in effort_levels(cfg, cap, allow_top)
+
+
+def preset_route(cfg, task_kind, member_id, member_mode, *, profile=None, effort=None):
+    check_budget(effort)
+    options = dict(task_profile=profile, difficulty=None, risk=None, long_context=False,
+                   same_hypothesis_failures=0, reasoning_insufficient=False)
+    model, effective, clamp = worker_route(
+        cfg, task_kind, None, options, member_id=member_id, member_mode=member_mode,
+        preset_only=profile is None, adaptive_effort=effort,
+    )
+    cap = get_model_capability(model)
+    if effort is not None and not cap.reasoning:
+        raise ValueError(f"模型 {model} 为非推理模型，不支持指定思考深度")
+    return model, effective, clamp, effort_levels(cfg, cap, effective in _TOP_EFFORTS)
+
+
 def worker_route(
     cfg, task_kind, model, options, *, explicit_effort=None, adaptive_effort=None, is_pm=False,
-    member_id=None, member_mode=None,
+    member_id=None, member_mode=None, preset_only=False,
 ):
     """Resolve worker model/effort from code-declared model capabilities."""
     profile = options["task_profile"]
@@ -305,7 +344,7 @@ def worker_route(
         raise ValueError("固定工作请使用本地脚本 local_script，不派模型")
     check_budget(explicit_effort)
     profiles = cfg.get("task_profiles", {})
-    if "task_profiles" in cfg and not (is_pm and profile is None):
+    if "task_profiles" in cfg and not ((is_pm or preset_only) and profile is None):
         if not isinstance(profile, str) or not profile.strip() or profile not in profiles:
             raise ValueError(
                 f"必须显式传入有效的 task_profile，收到 {profile!r}。"
@@ -328,11 +367,8 @@ def worker_route(
         if options[key] is not None and options[key] not in levels:
             raise ValueError(f"{key} 必须为 {levels} 之一")
     defaults = profiles.get(profile, {})
-    base = (
-        defaults.get("model")
-        or cfg.get("model_by_task_kind", {}).get(task_kind, cfg.get("default_model"))
-        or cfg.get("fixed_model")
-    )
+    base = (defaults.get("model") or cfg.get("model_by_task_kind", {}).get(task_kind)
+            or cfg.get("default_model") or cfg.get("fixed_model"))
     selected_model = model if model is not None else base
     if not isinstance(selected_model, str) or not selected_model.strip():
         raise ValueError(f"无法解析成员模型: {selected_model!r}")
@@ -342,9 +378,13 @@ def worker_route(
         if selected_model not in variants and selected_model not in variants.values():
             raise ValueError(f"模型不支持 long_context: {selected_model!r}")
         selected_model = variants.get(selected_model, selected_model)
-    cap = validate_model_capability(selected_model, task_kind=task_kind)
+    cap = validate_model_capability(selected_model, task_kind=None if preset_only else task_kind)
     if explicit_effort is not None:
         return selected_model, None, None
+    tier = cfg.get("_warm_tier")
+    if tier and can_reuse_tier(cfg, tier, member_id=member_id, member_mode=member_mode,
+                               task_kind=task_kind, task_profile=profile, long_context=options["long_context"]):
+        return (*tier, None)
     escalate = failures == 1 and options["reasoning_insufficient"]
     ladder = cfg.get("escalation_ladder") if escalate else None
     if ladder and options["long_context"]:
@@ -367,6 +407,8 @@ def worker_route(
         if ladder:
             return (*_next_ladder_step(ladder, selected_model, None, task_kind), None)
         return selected_model, None, None
+    if preset_only and task_effort is None:
+        task_effort = cfg.get("default_effort")
     if adaptive_effort is not None and profile is None:
         task_effort = adaptive_effort
     candidates = [
@@ -374,20 +416,14 @@ def worker_route(
         if value is not None
     ]
     requested = max(candidates, key=effort_rank) if candidates else None
-    allowed = tuple(cfg.get("worker_effort_levels", cfg["effort_levels"]))
-    allowed = tuple(level for level in allowed if level not in _TOP_EFFORTS
-                    or (allow_preset_top_effort and level == base_effort))
+    allowed = effort_levels(cfg, cap, allow_preset_top_effort)
     effective, clamped_from = resolve_effort_with_clamp(cap, requested, allowed)
     if ladder:
         selected_model, effective = _next_ladder_step(ladder, selected_model, effective, task_kind)
     elif escalate and effective is not None:
-        usable = [
-            level for level in EFFORT_ORDER
-            if level in cap.supported_effort_levels and level in allowed
-        ]
-        index = usable.index(effective)
-        if index + 1 < len(usable):
-            effective = usable[index + 1]
+        index = allowed.index(effective)
+        if index + 1 < len(allowed):
+            effective = allowed[index + 1]
     clamp_info = {"requested": clamped_from, "effective": effective} if clamped_from else None
     return selected_model, effective, clamp_info
 
