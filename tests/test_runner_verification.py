@@ -76,6 +76,33 @@ class RunnerVerificationTests(unittest.TestCase):
             rc = cli.main(list(map(str, args)))
         return rc, json.loads(out.getvalue())
 
+    def test_check_isolates_active_pm_and_restores_it_after_failure(self):
+        self.test.write_text('import os\n' + self.test.read_text() +
+                             '        self.assertNotIn("COWORK_ACTIVE_PM", os.environ)\n')
+        with patch.dict(os.environ, COWORK_ACTIVE_PM='antigravity'):
+            self.assertTrue(cli.check()['ok'])
+            self.assertEqual(os.environ['COWORK_ACTIVE_PM'], 'antigravity')
+            with patch.object(unittest.TestLoader, 'discover', side_effect=RuntimeError('discovery failed')):
+                self.assertFalse(cli.check()['ok'])
+            self.assertEqual(os.environ['COWORK_ACTIVE_PM'], 'antigravity')
+
+    def test_preflight_rejects_invalid_files_before_check(self):
+        with patch.object(cli, 'check', side_effect=AssertionError):
+            for content in (b'', b'  ', b'x = 1 # rejected', b'\xff', b'x = 1\x00', b'if :'):
+                self.second.write_bytes(content)
+                with self.subTest(content=content), self.assertRaises(ValueError):
+                    verification.run(self.groups)
+            self.second.unlink()
+            self.second.symlink_to(self.third)
+            with self.assertRaises(ValueError):
+                verification.run(self.groups)
+        self.assertFalse(self.store.exists())
+
+    def test_preflight_accepts_unchanged_baseline_comments(self):
+        self.first.write_text('x = 1 # existing\n')
+        with patch('cowork.annotation_guard._head', return_value=self.first.read_text()):
+            self.issue()
+
     def test_cli_two_groups_one_run(self):
         other = self.root / 'other'
         other.mkdir()

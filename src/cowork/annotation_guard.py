@@ -499,8 +499,8 @@ def _head(path):
                              'cat-file', 'blob', 'HEAD:./' + path.name], cwd=path.parent, env=env,
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if result.returncode:
-        error = re.sub(rb'\A(?:git: warning: confstr\(\) failed [^\n]*DARWIN_USER_TEMP_DIR[^\n]*\n)+', b'', result.stderr)
-        if error.startswith((b'fatal: not a git repository', b'fatal: invalid object name \'HEAD\'', b'fatal: path ')):
+        stderr = re.sub(rb'^(?:git: warning: confstr\(\) failed [^\n]*DARWIN_USER_TEMP_DIR[^\n]*\n)+', b'', result.stderr)
+        if stderr.startswith((b'fatal: not a git repository', b'fatal: invalid object name \'HEAD\'', b'fatal: path ')):
             return ''
         raise GateInputError(f'{path}:1: 无法读取本地基线')
     return result.stdout.decode('utf-8-sig').replace('\r\n', '\n')

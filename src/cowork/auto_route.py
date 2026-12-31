@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import re
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -14,10 +13,6 @@ RISKS = ("low", "high", "unknown")
 VERIFIABILITIES = ("strong", "weak", "unknown")
 AUTO_EXCLUDED_KINDS = frozenset({
     "deterministic", "image", "video", "doc_review", "second_opinion",
-})
-REJECT_FALLBACK_CODES = frozenset({
-    "candidates_empty", "no_live_candidates", "pm_missing",
-    "review_only_task", "reviewer_is_pm", "unknown_reviewer",
 })
 ROUTE_HEADING = "## 自动路由"
 ROUTE_VERSION = 1
@@ -32,16 +27,6 @@ _CLAUDE_ALLOWED_TOOLS = (
 )
 _ROLE_LINE = re.compile(r"^PM\s+([\w-]+)\s*·\s*主写\s+([\w-]+)\s*·\s*复核\s+([\w-]+)$")
 _TASK_ID = re.compile(r"[\w-][\w.-]{0,159}")
-
-
-def _delivery_modules():
-    scripts = config.ROOT / ".agents" / "skills" / "code-first-ops" / "scripts"
-    if str(scripts) not in sys.path:
-        sys.path.insert(0, str(scripts))
-    import delivery_eval
-    import delivery_live
-    import delivery_pilot
-    return delivery_pilot, delivery_eval, delivery_live
 
 
 def resolve_mode(mode: str, risk: str, verifiability: str, task_kind: str, task_profile: str) -> str:
@@ -222,56 +207,11 @@ def select_route(
     )
     if not candidates:
         raise ValueError("无可用候选：实时可用、渠道权限、跨家族或配方过滤后为空")
-    pilot, eval_mod, live_mod = _delivery_modules()
-    store = pilot._load_store(pilot.budget._check_path(pilot._pilot_dir(root_path) / "records.json"))
-    attempts, acceptances, raw_events, signals, scope = pilot._build_recommend_scope(root_path, store, None)
-    report = eval_mod.evaluate(attempts, acceptances, raw_events, signals=signals)
-    advice = live_mod.live_advice(
-        report, task_kind, profile, resolved_mode,
-        risk=risk, verifiability=verifiability,
-        candidates=[member for _, member, _ in candidates],
-        reviewer=reviewer_id,
-    )
-    if not isinstance(advice, dict):
-        raise ValueError("自动路由推荐返回无效结果")
-    by_member = {member: (channel, member, recipe) for channel, member, recipe in candidates}
-    selected = advice.get("selected")
-    selected_member = None
-    if isinstance(selected, dict):
-        selected_member = selected.get("member")
-    elif isinstance(selected, str):
-        selected_member = selected
-    fallback = False
-    reason_code = str(advice.get("reason_code") or "")
-    reason = str(advice.get("reason") or "")
-    if selected_member:
-        if selected_member not in by_member:
-            raise ValueError(f"推荐主写 {selected_member!r} 不在有效候选内，拒绝改派")
-        channel, member, recipe = by_member[selected_member]
-        if isinstance(selected, dict):
-            if selected.get("model") not in (None, recipe.get("model")):
-                raise ValueError("推荐档位与当前成员固定配方不一致，拒绝")
-            if selected.get("effective_effort") not in (None, recipe.get("effort")):
-                raise ValueError("推荐档位与当前成员固定配方不一致，拒绝")
-        reason_code = reason_code or "selected"
-    else:
-        if reason_code in REJECT_FALLBACK_CODES:
-            raise ValueError(f"无可用候选或推荐拒绝（{reason_code}）：{reason or reason_code}")
-        channel, member, recipe = candidates[0]
-        fallback = True
-        reason_code = reason_code or "insufficient_evidence"
-        reason = (
-            f"证据不足，沿用原预设路由 {channel}（{member}/{recipe.get('model')}/{recipe.get('effort')}）："
-            f"{reason}"
-        )
+    channel, member, recipe = candidates[0]
     if member == pm:
         raise ValueError("PM 不得自调")
     gate.check_role(member, reviewer_id, team=team_applied)
     member_cfg = (team_applied.get("members") or {}).get(member) or {}
-    cli_cfg = member_cfg.get("cli") if isinstance(member_cfg, dict) else {}
-    recipe = (cli_cfg.get("task_profiles") or {}).get(profile) if isinstance(cli_cfg, dict) else None
-    if not isinstance(recipe, dict):
-        raise ValueError(f"成员 {member} 缺少 task_profile {profile!r} 配方")
     return {
         "version": ROUTE_VERSION,
         "channel": channel,
@@ -288,9 +228,9 @@ def select_route(
         "model": recipe.get("model"),
         "effort": recipe.get("effort"),
         "member_mode": member_cfg.get("_active_member_mode") or None,
-        "fallback_to_preset": fallback,
-        "reason_code": reason_code,
-        "reason": reason,
+        "fallback_to_preset": False,
+        "reason_code": "preset",
+        "reason": f"按实时可用性与预设顺位选择 {channel}",
         "cwd": cwd_path,
     }
 

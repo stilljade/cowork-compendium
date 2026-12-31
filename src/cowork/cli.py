@@ -96,7 +96,8 @@ def workspace_fingerprint(root: Path = ROOT) -> dict[str, Any] | None:
                 paths.add(fields[10])
             elif record.startswith(b"? "):
                 untracked = record[2:]
-                if (untracked in _FINGERPRINT_UNTRACKED_FILES or untracked.startswith(_FINGERPRINT_UNTRACKED_PREFIXES)
+                if (root != ROOT and not untracked.startswith((b"tasks/", b"state/"))
+                        or untracked in _FINGERPRINT_UNTRACKED_FILES or untracked.startswith(_FINGERPRINT_UNTRACKED_PREFIXES)
                         or untracked.lower().endswith((b".py", b".sh", b".bash", b".zsh", b".js", b".ts", b".rb", b".swift"))):
                     paths.add(untracked)
             i += 1
@@ -294,6 +295,7 @@ def check() -> dict[str, Any]:
     sys.dont_write_bytecode = True
     prev_suite_flag = quota._TEST_SUITE_ACTIVE
     quota._TEST_SUITE_ACTIVE = True
+    active_pm = os.environ.pop("COWORK_ACTIVE_PM", None)
     try:
         os.chdir(ROOT)
         loader = unittest.TestLoader()
@@ -308,6 +310,10 @@ def check() -> dict[str, Any]:
     except Exception as exc:
         test_error = f"unittest discovery/runner failed: {type(exc).__name__}: {exc}"
     finally:
+        if active_pm is None:
+            os.environ.pop("COWORK_ACTIVE_PM", None)
+        else:
+            os.environ["COWORK_ACTIVE_PM"] = active_pm
         quota._TEST_SUITE_ACTIVE = prev_suite_flag
         os.chdir(original_cwd)
         sys.dont_write_bytecode = original_dont_write_bytecode

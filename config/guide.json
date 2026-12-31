@@ -107,8 +107,6 @@
     "python3 -B manage.py pill status --json  # 查看 macOS 原生顶部悬浮胶囊运行状态与二进制指纹",
     "python3 -B manage.py pill {start,stop,restart,build} [--json] [--force] [--foreground] [--server-url URL] [--expanded]  # 管理顶部胶囊生命周期（不安装 LaunchAgent）",
     "python3 -B manage.py monitor --json   # 活跃/最近派单监控快照（真实 token 与缓存率）",
-    "python3 -B manage.py store status --json  # SQLite WAL 状态索引（state/cowork.db）同步状态与计数",
-    "python3 -B manage.py store rebuild --json  # 强制全量重建 SQLite 状态索引（账本 + 会话 + 监控只读索引）",
     "python3 -B manage.py monitor --follow --open   # 复用单个 cowork-monitor 监控窗实时滚动",
     "python3 -B manage.py resume --task-id <id> --member <m> --dry-run --json  # 预览原生会话接管命令",
     "python3 -B manage.py resume --task-id <id> --member <m>  # 打开单个 Terminal 接管"

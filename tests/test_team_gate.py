@@ -29,12 +29,9 @@ class TeamGateTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        ledger_env = mock.patch.dict(
+        self.enterContext(mock.patch.dict(
             os.environ, COWORK_USAGE_FILE=str(self.root / "ledger.jsonl"), COWORK_NO_REEXEC="1",
-        )
-        ledger_env.start()
-        self.addCleanup(ledger_env.stop)
-        # Use the isolated main session even when the test runner inherited a PM override.
+        ))
         os.environ.pop("COWORK_ACTIVE_PM", None)
         for name in ('brief.md', 'thread.md', 'author.log', 'review.md'):
             (self.root / name).write_text('evidence', encoding='utf-8')

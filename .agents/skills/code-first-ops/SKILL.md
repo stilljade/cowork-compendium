@@ -14,7 +14,7 @@ description: >-
 
 1. **先判模式** 主会话开工、恢复或切换项目时运行 `python3 -B tools/workflow_entry.py show --entry <入口>`，派单和验收前复查版本。只读检查和已派单成员不得替换活动 PM。确定性工作走本地脚本。局部、可逆、低风险且易验收的单一功能可以单人执行。核心链路、跨模块开发、图像、视频、公开内容和付费任务须团队执行并跨家族独立复核。
 
-   遇到歧义、证据冲突或方案取舍，先读原始材料，用自己的话简短重述一次目标与障碍。区分需求、建议和假设，为每种解释找能区分的证据。说明检查对象、通过条件和否决条件。授权内的明确工作直接推进，只有需要价值判断、缺少必要信息或授权时才询问。修改真实状态前核对对象和现状，修改后按同一口径复验。连续两次尝试未奏效，先检验共同前提。详见 [决策原则](references/decision-principles.md) 和 [实证方法](references/empirical-research.md)。
+   遇到歧义、证据冲突或方案取舍，先读原始材料，用自己的话简短重述一次目标与障碍。区分需求、建议和假设，为每种解释找能区分的证据。说明检查对象、通过条件和否决条件。授权内的明确工作直接推进，只有需要价值判断、缺少必要信息或授权时才询问。修改真实状态前核对对象和现状，修改后按同一口径复验。连续两次尝试未奏效，先检验共同前提。详见 [决策原则](references/decision-principles.md)。
 
 2. **入口选择** 用 `python3 -B manage.py sessions claim --main-cli <入口> --session-id <会话编号>` 登记，运行 `python3 -B manage.py status --json` 回读。用 `python3 -B manage.py pm decide --task-kind <类型> --task-profile <档位> --risk low|high|unknown --verifiability strong|weak|unknown --json` 获取执行方式。仅核实范围局部、可逆且不涉及核心、外发或付费时传 `--isolated`。Antigravity 桌面端登记 `antigravity`，仅担任 PM 时启用。独立 AGY 使用 `agy` 入口和 `agy_worker` 执行位。
 
@@ -28,9 +28,7 @@ description: >-
 
 7. **监控与接管** 非交互派单将进度写入 `state/monitor/`。用 `manage.py monitor --active --json` 查用量和进度，`monitor --follow` 持续刷新。用 `resume --task-id <编号> --dry-run` 核对原生会话后再接管。
 
-8. **任务记录与成本** 建卡只写 `brief.md`。用 `pm export-thread --task-id <编号>` 导出尝试、用量及复核意见，`route --report --json` 查看首过率、返修次数和净输入，`cleanup --dry-run` 预览清理范围。决策试点按 [实证方法](references/empirical-research.md) 登记十个符合条件的真实任务，脱敏记录保存在 `tasks/decision-pilot/`。
-
-9. **交付成本与可验证性试点** 另在 `tasks/delivery-pilot/` 保存记录。由 PM 运行一次 `start` 固定基线。首次非缓存主写、验收、打回、放弃与用户反馈后运行 `sync` 和 `report`。仅已登记任务可 `record`，已知观察须附 `--evidence`。按首个非缓存主写计十单，排除试点搭建、回放、测试与纯审。十单全部结束后再复盘。返修单独记录，未测留未知。遇越权或缺少证据造成误判的风险时停止登记并报告。详见 [交付评估](references/delivery-evaluation.md)。
+8. **任务记录与成本** 建卡只写 `brief.md`。用 `pm export-thread --task-id <编号>` 导出尝试、用量及复核意见，`route --report --json` 查看首过率、返修次数和净输入，`cleanup --dry-run` 预览清理范围。
 
 ## 1. 团队协作硬门禁（机器真源：`config/team.json`）
 

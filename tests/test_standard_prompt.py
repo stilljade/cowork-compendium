@@ -311,8 +311,7 @@ class StandardPromptTests(unittest.TestCase):
         self.assertLessEqual(len(re.findall(r"[\u4e00-\u9fff]", suffix)), 170)
 
     def test_docs_share_empirical_phrases_and_core_rules(self):
-        from tests import pilot_scripts
-        skill = pilot_scripts().parent / "SKILL.md"
+        skill = ROOT / ".agents" / "skills" / "code-first-ops" / "SKILL.md"
         for relative in ("AGENTS.md", skill):
             text = (ROOT / relative).read_text(encoding="utf-8")
             self.assertEqual(text.count("be empirical"), 1, relative)

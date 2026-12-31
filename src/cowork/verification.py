@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import hashlib
 import hmac
 import json
@@ -9,7 +10,10 @@ import re
 import secrets
 import stat
 import subprocess
+import sys
+import tempfile
 import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
@@ -167,7 +171,10 @@ def _files(paths, root) -> dict[str, str]:
     return hashes
 
 
-def _bindings(groups) -> list[dict[str, Any]]:
+def _snapshot(groups, *, preflight=False):
+    from .annotation_guard import check_files
+
+    workspace = None
     bindings = []
     attempts = set()
     for (task, attempt), paths in groups:
@@ -179,14 +186,24 @@ def _bindings(groups) -> list[dict[str, Any]]:
             paths = [paths]
         remote = any(not Path(p).resolve().is_relative_to(ROOT) for p in paths or ())
         root = _project(task, attempt, remote)
-        binding = dict(task_id=task, attempt_id=attempt, files=_files(paths, root))
-        if remote:
-            binding['project'] = dict(root_sha256=hashlib.sha256(os.fsencode(root)).hexdigest(),
-                                      fingerprint=fingerprint(root))
-        bindings.append(binding)
+        if workspace is not None and workspace != root:
+            raise ValueError('cannot mix workspaces in one verification run')
+        workspace = root
+        bindings.append(dict(task_id=task, attempt_id=attempt, files=_files(paths, root)))
     if not bindings:
         raise ValueError('missing --bind TASK_ID ATTEMPT_ID')
-    return bindings
+    if preflight:
+        check_files('code', [workspace / name for row in bindings for name in row['files']], ())
+    current = fingerprint() if workspace == ROOT else fingerprint(workspace)
+    if workspace != ROOT:
+        project = dict(root_sha256=hashlib.sha256(os.fsencode(workspace)).hexdigest(), fingerprint=current)
+        for row in bindings:
+            row['project'] = project
+    return workspace, bindings, current
+
+
+def _bindings(groups) -> list[dict[str, Any]]:
+    return _snapshot(groups)[1]
 
 
 def fingerprint(root=None) -> dict[str, Any]:
@@ -202,11 +219,159 @@ def fingerprint(root=None) -> dict[str, Any]:
     return current
 
 
-def _passed(report: dict[str, Any]) -> None:
-    tests = report.get('tests')
-    if (report.get('ok') is not True or 'behavior' in report or not isinstance(tests, dict)
-            or tests.get('runner') != 'unittest' or type(tests.get('ran')) is not int or tests['ran'] <= 0
-            or any(type(tests.get(k)) is not int or tests[k] != 0 for k in ('returncode', 'skipped', 'failures', 'errors', 'unexpected_successes'))
+_UNITTEST = """
+import json
+import sys
+import unittest
+from pathlib import Path
+
+__package__ = 'unittest'
+
+class Loader(unittest.TestLoader):
+    def _match_path(self, path, full_path, pattern):
+        return (path.startswith('test_') and path.endswith('.py')) or path.endswith('_test.py')
+
+suite = unittest.TestSuite()
+for name in sys.argv[1:-1]:
+    folder = Path(name)
+    top = folder.parent if (folder / '__init__.py').is_file() else folder
+    suite.addTests(Loader().discover(str(folder), top_level_dir=str(top)))
+result = unittest.TextTestRunner(verbosity=2).run(suite)
+Path(sys.argv[-1]).write_text(json.dumps(dict(
+    ran=result.testsRun, failures=len(result.failures), errors=len(result.errors),
+    skipped=len(result.skipped), unexpected_successes=len(result.unexpectedSuccesses))))
+sys.exit(not result.wasSuccessful())
+"""
+
+
+def _pytest_style(path: Path, configured: bool) -> bool:
+    try:
+        tree = ast.parse(path.read_bytes(), filename=str(path))
+    except SyntaxError as exc:
+        raise ValueError(f'invalid Python test {path}: {exc}') from exc
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith('test'):
+            return True
+        if isinstance(node, ast.ClassDef) and node.name.startswith('Test'):
+            if not node.bases or configured and not any(ast.unparse(base).endswith('TestCase') for base in node.bases):
+                return True
+        if isinstance(node, ast.ImportFrom) and node.module == 'pytest':
+            return True
+        if isinstance(node, ast.Import) and any(alias.name == 'pytest' for alias in node.names):
+            return True
+    return False
+
+
+def _verifiers(root: Path):
+    folders = []
+    tests = []
+    for name in ('tests', 'test'):
+        folder = root / name
+        if folder.is_symlink():
+            raise ValueError('linked external test directory')
+        files = sorted({path for pattern in ('test_*.py', '*_test.py') for path in folder.rglob(pattern)
+                        if path.is_file()})
+        if files:
+            if any(path.is_symlink() for path in files):
+                raise ValueError('linked external test file')
+            folders.append(name)
+            tests.extend(files)
+    if tests:
+        configured = (any((root / name).is_file() for name in ('pytest.ini', '.pytest.ini', 'pytest.toml', 'conftest.py'))
+                      or any(path.is_file() and b'pytest' in path.read_bytes()
+                             for path in (root / 'pyproject.toml', root / 'setup.cfg', root / 'tox.ini',
+                                          *root.glob('requirements*.txt'))))
+        if any(_pytest_style(path, configured) for path in tests):
+            yield 'pytest', [sys.executable, '-B', '-m', 'pytest', '-p', 'no:cacheprovider', *folders]
+        else:
+            starts = set()
+            for test in tests:
+                start = test.parent
+                while start.parent != root and (start / '__init__.py').is_file():
+                    start = start.parent
+                starts.add(str(start.relative_to(root)))
+            yield 'unittest', [sys.executable, '-B', '-c', _UNITTEST, *sorted(starts)]
+    package = root / 'package.json'
+    if package.is_file():
+        data = json.loads(package.read_text(encoding='utf-8-sig'))
+        scripts = data.get('scripts') if isinstance(data, dict) else None
+        test = scripts.get('test') if isinstance(scripts, dict) else None
+        if isinstance(test, str) and test.strip() and not re.search(r'no\s+test\s+specified', test, re.I):
+            yield 'npm', ['npm', 'test']
+    if (root / 'go.mod').is_file():
+        yield 'go', ['go', 'test', './...']
+    if (root / 'Cargo.toml').is_file():
+        yield 'cargo', ['cargo', 'test']
+
+
+def _run_verifier(root: Path, runner: str, command: list[str]) -> dict[str, Any]:
+    env = os.environ.copy()
+    for key in ('COWORK_ACTIVE_PM', 'PYTHONPATH', 'PYTEST_ADDOPTS', 'PYTEST_PLUGINS'):
+        env.pop(key, None)
+    with tempfile.TemporaryDirectory() as temp:
+        output = Path(temp) / 'results'
+        if runner in ('pytest', 'unittest'):
+            env['PYTHONPATH'] = os.pathsep.join((str(root / 'src'), str(root)))
+            if runner == 'pytest':
+                command = [*command, '--junitxml', str(output)]
+            else:
+                command = [*command, str(output)]
+        try:
+            result = subprocess.run(command, cwd=str(root), env=env, stdin=subprocess.DEVNULL,
+                                    capture_output=True, text=True, errors='replace')
+        except OSError as exc:
+            raise ValueError(f'external {runner} verifier unavailable: {exc}') from exc
+        stats = dict(runner=runner, returncode=result.returncode, output=result.stdout, stderr=result.stderr)
+        if runner in ('pytest', 'unittest'):
+            if not output.is_file() or output.is_symlink():
+                raise ValueError(f'external {runner} verifier produced no results: {result.stderr}')
+            if runner == 'unittest':
+                counts = json.loads(output.read_text())
+                if not isinstance(counts, dict) or set(counts) != {'ran', 'skipped', 'failures', 'errors', 'unexpected_successes'}:
+                    raise ValueError('invalid external unittest results')
+                stats.update(counts)
+            else:
+                try:
+                    suite, = ET.parse(output).getroot().findall('testsuite')
+                    stats.update(ran=int(suite.attrib['tests']), unexpected_successes=0,
+                                 **{k: int(suite.attrib[k]) for k in ('failures', 'errors', 'skipped')})
+                except (ET.ParseError, KeyError, ValueError) as exc:
+                    raise ValueError('invalid external pytest results') from exc
+        return stats
+
+
+def _tests_ok(tests, external):
+    if not isinstance(tests, dict) or type(tests.get('returncode')) is not int or tests['returncode'] != 0:
+        return False
+    runner = tests.get('runner')
+    if external and runner in ('npm', 'go', 'cargo'):
+        return True
+    return ((runner == 'unittest' or external and runner == 'pytest')
+            and type(tests.get('ran')) is int and tests['ran'] > 0
+            and all(type(tests.get(k)) is int and tests[k] == 0
+                    for k in ('skipped', 'failures', 'errors', 'unexpected_successes')))
+
+
+def _external_check(root, bindings):
+    started = time.perf_counter()
+    sources = {root / name for binding in bindings for name in binding['files'] if name.lower().endswith('.py')}
+    for path in sources:
+        try:
+            ast.parse(path.read_bytes(), filename=str(path))
+        except SyntaxError as exc:
+            raise ValueError(f'invalid Python delivery {path}: {exc}') from exc
+    commands = list(_verifiers(root))
+    if not commands:
+        raise ValueError('external project has no runnable test verifier')
+    results = [_run_verifier(root, runner, command) for runner, command in commands]
+    return dict(ok=all(_tests_ok(row, True) for row in results), tests=results[0], additional_tests=results[1:],
+                syntax=dict(ok=True, checked=len(sources), errors=[]),
+                duration_ms=round((time.perf_counter() - started) * 1000, 1))
+
+
+def _passed(report: dict[str, Any], *, external=False) -> None:
+    if (report.get('ok') is not True or 'behavior' in report or not _tests_ok(report.get('tests'), external)
+            or not all(_tests_ok(row, external) for row in report.get('additional_tests', []))
             or report.get('syntax', {}).get('ok') is not True):
         raise ValueError('successful runner tests with zero skips and failures required')
 
@@ -214,20 +379,26 @@ def _passed(report: dict[str, Any]) -> None:
 def run(groups) -> dict[str, Any]:
     from . import cli
 
-    if cli.ROOT != ROOT:
-        raise ValueError('runner workspace mismatch')
-    bindings = _bindings(groups)
-    before = fingerprint()
-    report = cli.check()
+    groups = list(groups)
+    root, bindings, before = _snapshot(groups, preflight=True)
+    external = root != ROOT
+    if external:
+        report = _external_check(root, bindings)
+    else:
+        if cli.ROOT != ROOT:
+            raise ValueError('runner workspace mismatch')
+        report = cli.check()
     if not report['ok']:
         return report
-    _passed(report)
-    if before != report.get('workspace_fingerprint') or bindings != _bindings(groups):
+    _passed(report, external=external)
+    if ((root, bindings, before) != _snapshot(groups)
+            or not external and before != report.get('workspace_fingerprint')):
         raise ValueError('workspace or delivery files changed during check')
+    report['workspace_fingerprint'] = before
     _private_store(True)
     run_id = secrets.token_hex(32)
     receipt = _STORE / (run_id + '.json')
-    report.update(run_id=run_id, issued_at=int(time.time()), workspace=str(ROOT),
+    report.update(run_id=run_id, issued_at=int(time.time()), workspace=str(root),
                   bindings=bindings, verify_evidence=str(receipt))
     encoded = _encode(report)
     digest = hashlib.sha256(encoded).digest()
@@ -255,17 +426,18 @@ def verify(report: dict[str, Any], path: Path, task_dir, task_id, attempt_id, fi
     expected = digest + hmac.digest(_key(False), run_id.encode('ascii') + digest, 'sha256')
     if not hmac.compare_digest(_read(_STORE / (run_id + '.record')), expected) or encoded != _encode(report):
         raise ValueError('runner report mismatch')
-    _passed(report)
     if not 0 <= time.time() - report['issued_at'] < _TTL:
         raise ValueError('runner report expired or dated in the future')
     folder = Path(task_dir)
     if (not task_id or not attempt_id or folder.is_symlink() or _linked(folder)
             or folder.resolve(strict=True).name != task_id):
         raise ValueError('matching task directory, --task-id and --attempt-id required')
-    binding = _bindings([((task_id, attempt_id), files)])[0]
+    root, bindings, current = _snapshot([((task_id, attempt_id), files)])
+    _passed(report, external=root != ROOT)
+    binding = bindings[0]
     if 'project' in binding and folder.resolve() != ROOT / 'tasks' / task_id:
         raise ValueError('external delivery task directory mismatch')
     if binding not in report['bindings']:
         raise ValueError('task, attempt or delivery files mismatch')
-    if report['workspace'] != str(ROOT) or report['workspace_fingerprint'] != fingerprint():
+    if report['workspace'] != str(root) or report['workspace_fingerprint'] != current:
         raise ValueError('workspace fingerprint mismatch')

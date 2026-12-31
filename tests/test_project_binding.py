@@ -1,3 +1,4 @@
+import importlib.util
 import io
 import json
 import os
@@ -6,7 +7,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-import uuid
 from contextlib import redirect_stdout
 from unittest.mock import patch
 
@@ -42,6 +42,109 @@ class ProjectBindingTests(unittest.TestCase):
 
     def bind(self, *files, attempt='a'):
         return verification._bindings([((self.folder.name, attempt), list(files or (self.file,)))])[0]
+
+    def external_run(self):
+        self.enterContext(patch.object(cli, 'check', side_effect=AssertionError('hub tests must not run')))
+        self.enterContext(patch.object(verification, '_STORE', self.root.parent / 'records'))
+        return [((self.folder.name, 'a'), [self.file])]
+
+    def test_mixed_roots_do_not_launch_any_suite(self):
+        groups = self.external_run()
+        for root in (self.root, self.root.parent / 'another'):
+            root.mkdir(exist_ok=True)
+            path = root / 'local.py'
+            path.write_text('x = 1')
+            with self.subTest(root=root), patch.object(verification, '_project', side_effect=[self.project, root]), \
+                    patch.object(verification, '_external_check', side_effect=AssertionError), \
+                    self.assertRaisesRegex(ValueError, 'cannot mix workspaces'):
+                verification.run(groups + [(('other', 'b'), [path])])
+
+    def test_no_verifier_and_placeholder_are_rejected(self):
+        groups = self.external_run()
+        for script in (None, '', '   ', 1, 'echo "Error: no test specified" && exit 1'):
+            if script is not None:
+                (self.project / 'package.json').write_text(json.dumps(dict(scripts=dict(test=script))))
+            with self.subTest(script=script), self.assertRaisesRegex(ValueError, 'no runnable test verifier'):
+                verification.run(groups)
+        self.assertFalse(verification._STORE.exists())
+
+    def test_external_rejects_failures_skips_empty_and_drift(self):
+        groups = self.external_run()
+        test = self.project / 'test' / 'example_test.py'
+        test.parent.mkdir()
+        suite = 'import unittest\nfrom pathlib import Path\nclass Example(unittest.TestCase):\n    def test_value(self):\n        '
+        for action, field in (('self.fail()', 'failures'), ('self.skipTest("offline")', 'skipped'),
+                              ('raise RuntimeError()', 'errors'), ('', 'ran')):
+            with self.subTest(action=action):
+                test.write_text(suite + action if action else 'import unittest')
+                result = verification.run(groups)
+                self.assertFalse(result['ok'])
+                self.assertEqual(result['tests'][field], int(bool(action)))
+                self.assertNotIn('run_id', result)
+        test.write_text(suite + 'Path("code.ts").write_text("let value = 2;")')
+        with self.assertRaisesRegex(ValueError, 'changed during check'):
+            verification.run(groups)
+        self.assertFalse(verification._STORE.exists())
+
+    def test_external_discovers_both_patterns_and_nested_tests(self):
+        groups = self.external_run()
+        for index, name in enumerate(('test/a_test.py', 'tests/test_top.py', 'tests/nested/test_deep_test.py')):
+            test = self.project / name
+            test.parent.mkdir(exist_ok=True, parents=True)
+            test.write_text('import unittest\nclass Example(unittest.TestCase):\n'
+                            f'    def test_{index}(self):\n        self.assertTrue(True)\n')
+        report = verification.run(groups)
+        self.assertEqual((report['tests']['runner'], report['tests']['ran']), ('unittest', 3))
+
+    def test_external_preflight_before_any_project_command(self):
+        groups = self.external_run()
+        with patch.object(verification, '_run_verifier', side_effect=AssertionError):
+            (self.project / 'go.mod').write_text('module example')
+            for content in (b'// rejected', b'\xff'):
+                self.file.write_bytes(content)
+                with self.subTest(content=content), self.assertRaises(ValueError):
+                    verification.run(groups)
+        self.assertFalse(verification._STORE.exists())
+
+    def test_external_pytest_counts(self):
+        groups = self.external_run()
+        (self.project / 'pytest.ini').write_text('[pytest]\n')
+        test = self.project / 'tests' / 'test_project.py'
+        test.parent.mkdir()
+        test.write_text('import pytest\n@pytest.mark.parametrize("number", [1, 2])\n'
+                        'def test_number(number):\n    assert number > 0\n')
+        if importlib.util.find_spec('pytest') is None:
+            with self.assertRaisesRegex(ValueError, 'pytest verifier produced no results'):
+                verification.run(groups)
+            return
+        report = verification.run(groups)
+        self.assertEqual((report['tests']['runner'], report['tests']['ran']), ('pytest', 2))
+        verification.verify(report, Path(report['verify_evidence']), self.folder, self.folder.name, 'a', [self.file])
+        test.write_text(test.read_text() + 'def test_skip():\n    pytest.skip("offline")\n')
+        report = verification.run(groups)
+        self.assertFalse(report['ok'])
+        self.assertEqual((report['tests']['ran'], report['tests']['skipped']), (3, 1))
+        self.assertNotIn('run_id', report)
+
+    def test_external_fixed_tool_commands_and_failure(self):
+        (self.project / 'package.json').write_text(json.dumps(dict(scripts=dict(test='node test.js'))))
+        (self.project / 'go.mod').write_text('module example')
+        (self.project / 'Cargo.toml').write_text('[package]')
+        binding = self.bind()
+        calls = []
+
+        def execute(command, **kwargs):
+            self.assertEqual(kwargs['cwd'], str(self.project))
+            self.assertNotIn('PYTHONPATH', kwargs['env'])
+            self.assertNotIn('COWORK_ACTIVE_PM', kwargs['env'])
+            self.assertFalse(kwargs.get('shell'))
+            calls.append(command)
+            return subprocess.CompletedProcess(command, int(command[0] == 'go'), '', '')
+        with patch.dict(os.environ, PYTHONPATH='hub', COWORK_ACTIVE_PM='codex'), \
+                patch.object(verification.subprocess, 'run', side_effect=execute):
+            result = verification._external_check(self.project, [binding])
+        self.assertEqual(calls, [['npm', 'test'], ['go', 'test', './...'], ['cargo', 'test']])
+        self.assertFalse(result['ok'])
 
     def test_files_and_checkout_are_both_bound(self):
         original = self.bind()
@@ -233,7 +336,8 @@ class PersistedProjectBindingTests(unittest.TestCase):
 
     def test_check_and_delivery_use_the_persisted_external_scope(self):
         hub = self.base / 'hub'
-        tests = hub / 'tests'
+        hub.mkdir()
+        tests = self.project / 'tests'
         tests.mkdir(parents=True)
         env = dict(PATH=os.defpath, GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull)
         for directory in (hub, self.project):
@@ -244,17 +348,26 @@ class PersistedProjectBindingTests(unittest.TestCase):
         source.write_text('value = 42\n')
         local = hub / 'local.py'
         local.write_text('value = 42\n')
-        name = 'test_external_' + uuid.uuid4().hex
-        self.addCleanup(sys.modules.pop, name, None)
-        (tests / (name + '.py')).write_text(
-            'import unittest, runpy\nclass Probe(unittest.TestCase):\n'
+        (tests / 'test_external.py').write_text(
+            'import os, sys, unittest\nfrom pathlib import Path\nfrom result import value\n'
+            'class Probe(unittest.TestCase):\n'
             '    def test_result(self):\n'
-            '        self.assertEqual(runpy.run_path("../project/result.py")["value"], 42)\n')
+            '        self.assertEqual(value, 42)\n'
+            '        self.assertEqual(getattr(sys.modules["__main__"], "__package__", None), "unittest")\n'
+            '        self.assertNotIn("COWORK_ACTIVE_PM", os.environ)\n'
+            '        self.assertEqual(os.environ["PYTHONPATH"].split(os.pathsep), '
+            '[str(Path.cwd() / "src"), str(Path.cwd())])\n')
+        self.enterContext(patch.object(cli, 'check', side_effect=AssertionError('unexpected hub test run')))
         self.enterContext(patch.object(verification, 'ROOT', hub))
         self.enterContext(patch.object(verification, '_STORE', self.base / 'records'))
         self.enterContext(patch.object(cli, 'ROOT', hub))
         fingerprint = cli.workspace_fingerprint
-        self.enterContext(patch.object(cli, 'workspace_fingerprint', lambda root=hub: fingerprint(root)))
+
+        def project_only(root):
+            self.assertEqual(root, self.project)
+            return fingerprint(root)
+
+        self.enterContext(patch.object(cli, 'workspace_fingerprint', side_effect=project_only))
         sessions.set_active_main(('codex', 'local-check'))
         for worker, member, protocol in (('gemini_pi', 'gemini_pi', 'pi'), ('claude', 'claude', 'claude'),
                                          ('deepseek_rw', 'deepseek', 'deepseek'), ('aws_quick', 'aws_quick', 'quick')):
@@ -282,8 +395,23 @@ class PersistedProjectBindingTests(unittest.TestCase):
                 check = ['check', '--json', '--bind', task, attempt, '--delivery-file']
                 rejected = self._invoke(*check, local, expected=1)
                 self.assertIn('external task cannot deliver hub files', rejected['reason'])
+                self._invoke(*check, source, '--delivery-file', local, expected=1)
                 report = self._invoke(*check, source)
                 self.assertEqual(report['tests']['ran'], 1)
+                self.assertEqual(report['syntax']['checked'], 1)
+                self.assertEqual(report['workspace'], str(self.project))
+                self.assertEqual(report['workspace_fingerprint'], fingerprint(self.project))
+                local.write_text(f'value = "{worker}"')
+                (hub / 'README.md').write_text(worker)
+                source.write_text('value = 43\n')
+                with self.assertRaisesRegex(ValueError, 'mismatch'):
+                    verification.verify(report, Path(report['verify_evidence']), folder, task, attempt, [source])
+                source.write_text('value = 42\n')
+                extra = self.project / 'unrelated.json'
+                extra.write_text('{}')
+                with self.assertRaisesRegex(ValueError, 'mismatch'):
+                    verification.verify(report, Path(report['verify_evidence']), folder, task, attempt, [source])
+                extra.unlink()
                 self.assertEqual(report['bindings'][0]['project']['fingerprint'], fingerprint(self.project))
                 gate = ['gate', 'check-delivery', '--task-dir', folder, '--task-id', task, '--attempt-id', attempt,
                         '--task-kind', 'code', '--author', author, '--reviewer', reviewer,
