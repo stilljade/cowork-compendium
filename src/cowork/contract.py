@@ -5,6 +5,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -48,6 +49,8 @@ def _validate(data, task_id, team):
             or data.get("review") != _REVIEW or any(v is not True for v in data["review"].values())
             or not Path(data["cwd"]).is_absolute() or "route" not in data):
         raise ValueError("invalid contract.json requirements")
+    if "counterexamples" in data:
+        _examples(data["counterexamples"])
     route = data["route"]
     if route is not None and (not isinstance(route, dict) or route.get("member") != roles["author"]
             or any(route.get(k) != v for k, v in dict(roles, task_kind=data["task_kind"], cwd=data["cwd"]).items())):
@@ -103,6 +106,11 @@ def create(root, args, roles, cwd, render_route, route=None):
                 roles={key: roles[key] for key in _ROLES}, goal=args.goal, scope=args.scope,
                 outputs=args.deliverable, checks=_checks(args.task_kind, args.verify),
                 review=_REVIEW, stop_conditions=args.stop, cwd=cwd, route=route)
+    items = getattr(args, "counterexamples", None) or []
+    if items:
+        data["counterexamples"] = _examples([
+            json.loads(item, object_pairs_hook=_unique) if isinstance(item, str) else item for item in items
+        ])
     _validate(data, args.task_id, config.load_team())
     data["sha256"] = _digest(data)
     folder = root / "tasks" / args.task_id
@@ -117,3 +125,53 @@ def create(root, args, roles, cwd, render_route, route=None):
         (staged / "brief.md").write_text(render_brief(data, render_route), encoding="utf-8")
         staged.rename(folder)
     return folder
+
+
+def _examples(items):
+    if not isinstance(items, list):
+        raise ValueError("counterexamples must be a list")
+    examples = []
+    names = set()
+    for item in items:
+        if not isinstance(item, dict) or item.keys() - {"name", "argv", "expect_fail_before_write", "timeout_sec"}:
+            raise ValueError("invalid counterexample fields")
+        name, argv = item.get("name"), item.get("argv")
+        expect, limit = item.get("expect_fail_before_write", True), item.get("timeout_sec", 15)
+        if (not isinstance(name, str) or not re.fullmatch(r"[\w.-]{1,64}", name) or name in names
+                or not isinstance(argv, list) or not argv
+                or not all(isinstance(arg, str) and arg.strip() and "\x00" not in arg for arg in argv)
+                or type(expect) is not bool or type(limit) is not int or not 1 <= limit <= 60):
+            raise ValueError("invalid counterexample")
+        names.add(name)
+        examples.append(dict(name=name, argv=argv, expect_fail_before_write=expect, timeout_sec=limit))
+    return examples
+
+
+def run_counterexamples(folder, phase):
+    if phase not in ("pre_write", "post_write"):
+        raise ValueError("invalid counterexample phase")
+    card = read(Path(folder))
+    if not card:
+        raise ValueError("contract.json required")
+    results = []
+    for item in _examples(card.get("counterexamples", [])):
+        before = phase == "pre_write"
+        if before and not item["expect_fail_before_write"]:
+            continue
+        row = dict(name=item["name"], ok=False, returncode=None)
+        try:
+            proc = subprocess.run(item["argv"], cwd=card["cwd"], timeout=item["timeout_sec"],
+                                  stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
+            row.update(returncode=proc.returncode, ok=proc.returncode > 0 if before else proc.returncode == 0,
+                       stdout=proc.stdout, stderr=proc.stderr)
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            row["error"] = str(exc)
+        results.append(row)
+    return dict(phase=phase, results=results, ok=all(row["ok"] for row in results))
+
+
+def require_counterexamples(folder, phase):
+    result = run_counterexamples(folder, phase=phase)
+    if not result["ok"]:
+        failed = [row["name"] for row in result["results"] if not row["ok"]]
+        raise ValueError(f"{phase} counterexamples failed: " + ", ".join(failed))

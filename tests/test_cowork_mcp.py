@@ -367,7 +367,7 @@ class McpAsyncDispatchTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_review_bindings_reach_dispatch_and_delivery(self):
         m = _load_mcp(self)
-        fields = dict(role="reviewer", reviewed_attempt_id="a1", reviewed_files=["story.md"])
+        fields = dict(role="reviewer", reviewed_attempt_id="a1", reviewed_files=["story.md"], allow_health_override=True)
         for tool, args, target, method in (
             (m.dispatch_cli, ("agy_ro", "review"), m._dispatch, "dispatch_cli"),
             (m.dispatch_deepseek, ("review",), m._dispatch, "dispatch_deepseek"),
@@ -597,6 +597,7 @@ class McpControlTests(unittest.TestCase):
                 self.assertEqual(db.execute('SELECT id, pid FROM reviews').fetchone(), ('old', None))
             self.assertEqual(reviews.read('old'), {'status': 'running'})
 
+    @patch.dict("os.environ", COWORK_REVIEW_SLOTS="4")
     def test_reviews_dead_pid_releases_slot(self):
         from cowork import reviews
         with tempfile.TemporaryDirectory() as tmp, patch.object(reviews, 'STATE_DIR', Path(tmp)), \

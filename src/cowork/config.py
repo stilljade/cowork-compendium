@@ -16,7 +16,7 @@ CONFIG_DIR = ROOT / "config"
 TEAM_FILE = CONFIG_DIR / "team.json"
 GUIDE_FILE = CONFIG_DIR / "guide.json"
 DEEPSEEK_PATCH_DIR = CONFIG_DIR / "deepseek_patches"
-STATE_DIR = ROOT / "state"
+STATE_DIR = Path(os.environ["COWORK_STATE_DIR"]).resolve() if os.getenv("COWORK_STATE_DIR") else ROOT / "state"
 RUNS_DIR = ROOT / "runs"
 
 _TEAM_CACHE: dict[str, dict[tuple[int, int, int, int], dict[str, Any]]] = {}

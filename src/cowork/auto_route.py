@@ -322,8 +322,12 @@ def prepare_launch(
     cwd: str | Path | None = None,
     task_kind: str | None = None,
     reviewer: str | None = None,
+    dry_run: bool = False,
+    allow_health_override: bool = False,
     root: str | Path | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    if type(allow_health_override) is not bool:
+        raise ValueError("allow_health_override 必须为布尔值")
     if not isinstance(task_id, str) or not _TASK_ID.fullmatch(task_id):
         raise ValueError("任务编号只能包含文字、数字、点、下划线和连字符")
     if not isinstance(prompt, str) or not prompt.strip():
@@ -397,6 +401,11 @@ def prepare_launch(
         gate.check_role(current_pm, reviewer_id, team=team_applied)
         if not all(status["members"][m]["available"] for m in (current_pm, reviewer_id)):
             raise ValueError("主写或复核人不可用")
+        dispatch._check_health(current_pm, allow_health_override)
+        if not dry_run and card and card.get("counterexamples"):
+            attempts = budget.ledger_snapshot(task_id=task_id, read_only=True)["attempts"]
+            if not any(not row.get("cached") and budget.infer_attempt_role(row) == "author" for row in attempts):
+                contract.require_counterexamples(folder, "pre_write")
         return route, {}, dict(author=current_pm, reviewer=reviewer_id, model="current_session",
                                effort=None, cwd=requested_cwd, session_id=identity[1])
     if route["author"] == current_pm:
@@ -485,7 +494,7 @@ def prepare_launch(
     _team, _specs, _command, meta = dispatch.validate_cli_dispatch(
         channel, prompt, task_kind=kind, task_profile=route["task_profile"],
         reviewer=reviewer_id, task_id=task_id, terminal=False,
-        allowed_tools=allowed_tools,
+        allowed_tools=allowed_tools, allow_health_override=allow_health_override,
     )
     if not work_rows:
         actual_model = meta.get("model_id") or meta.get("model")
@@ -495,6 +504,8 @@ def prepare_launch(
                 f"派单实际档位 {actual_model}/{actual_effort} 与建卡记录 "
                 f"{route['model']}/{route['effort']} 不一致"
             )
+        if not dry_run and card and card.get("counterexamples"):
+            contract.require_counterexamples(folder, "pre_write")
     request: dict[str, Any] = {
         "member": channel,
         "role": "author",
@@ -507,6 +518,8 @@ def prepare_launch(
     }
     if allowed_tools is not None:
         request["allowed_tools"] = allowed_tools
+    if allow_health_override:
+        request["allow_health_override"] = True
     return route, request, {
         "author": author,
         "reviewer": reviewer_id,
@@ -524,10 +537,12 @@ def launch_task(
     task_kind: str | None = None,
     reviewer: str | None = None,
     dry_run: bool = False,
+    allow_health_override: bool = False,
     root: str | Path | None = None,
 ) -> dict[str, Any]:
     route, request, resolved = prepare_launch(
-        task_id, prompt, cwd=cwd, task_kind=task_kind, reviewer=reviewer, root=root,
+        task_id, prompt, cwd=cwd, task_kind=task_kind, reviewer=reviewer, root=root, dry_run=dry_run,
+        allow_health_override=allow_health_override,
     )
     base = {
         "ok": True,

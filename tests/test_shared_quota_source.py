@@ -39,7 +39,7 @@ class SharedQuotaSourceTests(unittest.TestCase):
         self.assertEqual(live["unavailable"], ["chatgpt_web"] if state == "cooldown" else [])
         with patch.object(cli, "load_team", return_value=self.team):
             status = cli.status()
-        self.assertEqual(status["members"]["chatgpt_web"], entry)
+        self.assertEqual(status["members"]["chatgpt_web"], dict(entry, health_circuit=quota.health_circuit("chatgpt_web")))
         self.assertEqual(status["live_routing"]["image"], live)
         self.assertEqual("chatgpt_web" in status["low_quota_members"], state == "low_quota")
         gate_args = {"team": self.team, "quota_path": self.path, "now": self.now}

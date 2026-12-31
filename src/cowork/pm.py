@@ -36,6 +36,7 @@ def configure(parser):
             sub.add_argument("--attempt-id", required=True)
             sub.add_argument("--outcome", choices=("ok", "error"), required=True)
         if name == "start":
+            sub.add_argument("--counterexample", dest="counterexamples", action="append", metavar="JSON")
             for field in ("goal", "scope", "deliverable", "verify", "stop", "reviewer"):
                 sub.add_argument("--" + field, required=True)
             sub.add_argument("--author", default="auto", help="Lead author (auto selects by client, with Codex writing in this session for ChatGPT and Codex)")
@@ -43,6 +44,7 @@ def configure(parser):
             sub.add_argument("--cwd")
         if name in ("run", "dispatch"):
             sub.add_argument("--prompt", required=True)
+            sub.add_argument("--allow-health-override", action="store_true", help="Retry once after resolving a health circuit failure")
             sub.add_argument("--task-kind", choices=gate.get_kinds())
             sub.add_argument("--reviewer")
             sub.add_argument("--cwd")
@@ -136,7 +138,8 @@ def _launch(args, root, create):
     if create:
         _start_auto(args, card_root=root)
     return auto_route.launch_task(args.task_id, args.prompt, cwd=args.cwd, task_kind=args.task_kind,
-                                  reviewer=args.reviewer, dry_run=args.dry_run, root=root)
+                                  reviewer=args.reviewer, dry_run=args.dry_run, root=root,
+                                  allow_health_override=args.allow_health_override)
 
 
 def start(args):
@@ -274,6 +277,7 @@ def run(args):
         return auto_route.launch_task(
             args.task_id, args.prompt, cwd=args.cwd, task_kind=args.task_kind,
             reviewer=args.reviewer, dry_run=args.dry_run, root=ROOT,
+            allow_health_override=args.allow_health_override,
         )
     snap = budget.ledger_snapshot()
     if args.action == "finish":

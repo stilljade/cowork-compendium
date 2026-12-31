@@ -1171,6 +1171,17 @@ def _is_env_reject_event(event: dict[str, Any]) -> bool:
     return reason.startswith(("verification evidence must ", "spawn_error", "timeout>", "[env]"))
 
 
+class HealthCircuitOpen(ValueError):
+    pass
+
+
+def _check_health(member, override):
+    if type(override) is not bool:
+        raise ValueError("allow_health_override 必须为布尔值")
+    if not override and quota.health_circuit(member)["state"] == "open":
+        raise HealthCircuitOpen(f"health_circuit_open: {member} 连续失败，请 PM 先查根因，修复后用 allow_health_override=True 验证")
+
+
 class ReworkCircuitOpen(ValueError):
     pass
 
@@ -1224,6 +1235,7 @@ def validate_cli_dispatch(
     member: str,
     prompt: str,
     *,
+    allow_health_override: bool = False,
     role: str | None = None,
     timeout_sec: int | None = None,
     model: str | None = None,
@@ -1270,6 +1282,7 @@ def validate_cli_dispatch(
     if member not in DEEPSEEK_CHANNELS and member not in specs:
         raise ValueError(f"不支持的成员: {member}")
     member_id = "deepseek" if member in DEEPSEEK_CHANNELS else specs[member]["member_id"]
+    _check_health(member_id, allow_health_override)
     role = dispatch_role(member, task_kind, reviewer, "dispatch_cli", role, allowed_tools)
     route_meta = {}
     is_pm = member_id == resolve_active_pm(team, main_cli=entry, required=False)
@@ -2504,6 +2517,7 @@ def _dispatch_deepseek_channel(
     member: str,
     prompt: str,
     *,
+    allow_health_override: bool = False,
     cwd: str,
     timeout_sec: int | None,
     model: str | None,
@@ -2548,6 +2562,7 @@ def _dispatch_deepseek_channel(
             prompt, role=role, allow_rework_override=allow_rework_override,
             task_id=task_id,
             fresh_session=fresh_session,
+            allow_health_override=allow_health_override,
             terminal=False,
             timeout_sec=timeout_sec,
             model=model,
@@ -2578,7 +2593,7 @@ def _dispatch_deepseek_channel(
             include_diff=include_diff,
             cwd=cwd,
         )
-    except ReworkCircuitOpen:
+    except (ReworkCircuitOpen, HealthCircuitOpen):
         raise
     except ValueError as exc:
         return f"[ERROR] {exc}"
@@ -2625,6 +2640,7 @@ def dispatch_cli(
     model: str | None = None,
     effort: str | None = None,
     *,
+    allow_health_override: bool = False,
     transport_debug: bool = False,
     reviewer: str | None = None,
     task_kind: str | None = None,
@@ -2678,6 +2694,7 @@ def dispatch_cli(
         return _dispatch_deepseek_channel(
             member,
             prompt,
+            allow_health_override=allow_health_override,
             cwd=cwd,
             timeout_sec=timeout_sec,
             model=model,
@@ -2717,6 +2734,7 @@ def dispatch_cli(
         team, specs, command, meta = validate_cli_dispatch(
             member, prompt, role=role, allow_rework_override=allow_rework_override,
             _entry=main_identity[0] if main_identity else "",
+            allow_health_override=allow_health_override,
             terminal=terminal,
             timeout_sec=timeout_sec,
             model=model,
@@ -2749,7 +2767,7 @@ def dispatch_cli(
             include_diff=include_diff,
             cwd=cwd,
         )
-    except ReworkCircuitOpen:
+    except (ReworkCircuitOpen, HealthCircuitOpen):
         raise
     except (ValueError, OSError) as exc:
         return f"[ERROR] {exc}"
@@ -2989,6 +3007,7 @@ def _extract_deepseek_final_text(raw_stdout: str, returncode: int) -> tuple[bool
 def validate_deepseek_dispatch(
     task: str,
     *,
+    allow_health_override: bool = False,
     role: str | None = None,
     timeout_sec: int | None = None,
     effort: str | None = None,
@@ -3011,6 +3030,7 @@ def validate_deepseek_dispatch(
     same_hypothesis_failures: int = 0,
 ) -> tuple[str, dict[str, Any]]:
     data = quota.apply_member_modes(load_team())
+    _check_health("deepseek", allow_health_override)
     _check_terminal_policy(data, "deepseek", terminal)
     _check_timeout_policy(
         data,
@@ -3056,6 +3076,7 @@ def dispatch_deepseek(
     timeout_sec: int | None = None,
     effort: str | None = None,
     *,
+    allow_health_override: bool = False,
     patch_dir: Path | None = None,
     author: str | None = None,
     task_kind: str | None = None,
@@ -3093,6 +3114,7 @@ def dispatch_deepseek(
     try:
         instruction, data = validate_deepseek_dispatch(
             task, role=role,
+            allow_health_override=allow_health_override,
             terminal=terminal,
             timeout_sec=timeout_sec,
             effort=effort,
@@ -3117,6 +3139,8 @@ def dispatch_deepseek(
             include_diff=include_diff,
             cwd=cwd,
         )
+    except HealthCircuitOpen:
+        raise
     except ValueError as exc:
         return f"[ERROR] {exc}"
 

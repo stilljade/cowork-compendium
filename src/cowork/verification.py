@@ -446,7 +446,7 @@ def _reusable(root, before, verifier_digest):
     return None
 
 
-def run(groups) -> dict[str, Any]:
+def run(groups, *, workers=None) -> dict[str, Any]:
     from . import cli
 
     groups = list(groups)
@@ -457,7 +457,7 @@ def run(groups) -> dict[str, Any]:
     verifier_digest = _verifier_digest(root) if external else None
     report = _reusable(root, before, verifier_digest)
     if report is None:
-        report = _external_check(root, bindings) if external else cli.check()
+        report = _external_check(root, bindings) if external else (cli.check() if workers is None else cli.check(workers))
     elif external:
         _external_syntax(root, bindings)
     if not report['ok']:

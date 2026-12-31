@@ -186,6 +186,7 @@ class ControlPlaneTests(unittest.TestCase):
         self.assertFalse(any(path.exists() for path in reviews._job_artifact_paths("0")))
         self.assertEqual(reviews.read("1")["status"], "completed")
 
+    @patch.dict("os.environ", COWORK_REVIEW_SLOTS="4")
     def test_four_active_jobs_block_spawn(self):
         with reviews.database() as db:
             db.executemany("INSERT INTO reviews (id, status) VALUES (?, 'running')", [(str(i),) for i in range(4)])

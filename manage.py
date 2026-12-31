@@ -16,7 +16,7 @@ if str(SRC) not in sys.path:
 
 def _maybe_reexec_venv(argv: list[str] | None) -> None:
     args = sys.argv[1:] if argv is None else list(argv)
-    if not args or args[0] not in ("check", "doctor"):
+    if not args or not (args[0] in ("check", "doctor") or (args[0] == "accept" and "--run-check" in args)):
         return
     if os.environ.get("COWORK_NO_REEXEC") == "1":
         return

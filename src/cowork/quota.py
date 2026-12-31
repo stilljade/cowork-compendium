@@ -2466,3 +2466,32 @@ def auto_record_cooldown(
         now=current,
         team=team,
     )
+
+
+def health_circuits(members, *, now=None, window_sec=900, limit=5):
+    from . import budget
+
+    current = _now(now).timestamp()
+    attempts = {member: [] for member in members}
+    for index, row in enumerate(budget.ledger_snapshot(read_only=True).get("attempts", ())):
+        member = row.get("member")
+        if member not in attempts or row.get("cached") or row.get("outcome") in (None, "running"):
+            continue
+        ts = budget._parse_event_ts(row.get("finish_ts") or row.get("ts"))
+        if ts is not None and 0 <= current - ts <= window_sec:
+            attempts[member].append((ts, row.get("finish_seq") or index, index, row))
+    result = {}
+    for member, events in attempts.items():
+        failures = []
+        for _, _, _, row in sorted(events, reverse=True)[:limit]:
+            if row.get("outcome") not in ("error", "timeout"):
+                break
+            failures.append(row.get("error") or row["outcome"])
+        result[member] = dict(state="open" if len(failures) >= 3 else "closed",
+                              consecutive_failures=len(failures), window_sec=window_sec,
+                              last_error=failures[0] if failures else None)
+    return result
+
+
+def health_circuit(member, **kwargs):
+    return health_circuits([member], **kwargs)[member]

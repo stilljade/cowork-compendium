@@ -386,14 +386,11 @@ class TeamGateTests(unittest.TestCase):
 
     def test_manage_check_json(self):
         from cowork import cli
-        fake = unittest.TestResult()
-        fake.testsRun = 1
+        probe = unittest.FunctionTestCase(lambda: None)
         with mock.patch.object(cli, 'workspace_fingerprint', return_value=None), \
-             mock.patch.object(cli.unittest, 'TestLoader') as loader_type, \
-             mock.patch.object(cli.unittest, 'TextTestRunner') as runner_type, \
+             mock.patch.object(cli.unittest.TestLoader, 'discover', side_effect=[unittest.TestSuite([probe]), unittest.TestSuite()]), \
+             mock.patch.object(cli.unittest, 'TextTestRunner', wraps=unittest.TextTestRunner) as runner_type, \
              contextlib.redirect_stdout(io.StringIO()) as out:
-            loader_type.return_value.discover.return_value = unittest.TestSuite()
-            runner_type.return_value.run.return_value = fake
             self.assertEqual(manage.main(['check', '--json']), 0)
         payload = json.loads(out.getvalue())
         self.assertTrue(payload['ok'])

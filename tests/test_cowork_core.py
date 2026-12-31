@@ -570,13 +570,13 @@ class CliTests(unittest.TestCase):
 
         forbidden = r"[　-〿一-鿿＀-￯]"
         commands = (
-            "pm", "run", "accept", "init", "status", "check", "doctor", "git-preflight", "guide",
+            "queue", "pm", "run", "accept", "init", "status", "check", "doctor", "git-preflight", "guide",
             "taxonomy", "budget", "route", "ui", "cleanup", "gate", "quota",
             "member", "sessions", "pill", "monitor", "resume", "watch", "pack-context",
         )
         subcommands = {
             "pm": ("start", "board", "reject", "export-thread", "run", "dispatch", "decide", "finish"),
-            "gate": ("pre-review", "check-role", "check-delivery", "check-dispatch", "check-review", "check-skip"),
+            "gate": ("check-counterexamples", "pre-review", "check-role", "check-delivery", "check-dispatch", "check-review", "check-skip"),
             "quota": ("status", "set", "clear", "low", "clear-low", "mode", "clear-mode", "pause", "resume", "toggle"),
             "member": ("off", "disable", "pause", "on", "enable", "resume", "toggle", "status"),
             "sessions": ("claim", "status", "usage", "tasks"),
@@ -620,6 +620,7 @@ class CliTests(unittest.TestCase):
                 self.assertFalse(cli.doctor()["ok"])
             probe.assert_not_called()
 
+    @patch.dict("os.environ", COWORK_MCP_PID_FILE="")
     def test_doctor_http_mcp_health(self):
         binaries = dict.fromkeys(("agy", "claude", "codex", "deepseek", "ego-browser"), "/bin/test")
         with tempfile.TemporaryDirectory() as tmp, patch.object(cli, "STATE_DIR", Path(tmp)), \

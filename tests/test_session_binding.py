@@ -627,7 +627,8 @@ class BoundDispatchTests(unittest.TestCase):
         sessions.set_active_main(("deepseek", "sid-async"))
         captured = {}
 
-        def fake_spawn(payload, limit):
+        def fake_spawn(payload, limit, *, reservation):
+            self.assertTrue(reservation.in_transaction)
             captured.update(payload)
             return "job-key", None
 

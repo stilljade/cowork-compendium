@@ -91,9 +91,7 @@ class InitAutoDiscoverTests(unittest.TestCase):
             "COWORK_TASK_SESSIONS_FILE": str(self.root / "task_sessions.json"),
             "COWORK_MCP_PID_FILE": str(self.root / "offline.pid"),
             "COWORK_ANTIGRAVITY_BRAIN_DIR": str(self.root / "empty-brain"),
-        }), patch.object(config, "load_team", return_value=loaded), \
-             patch.object(cli, "load_team", return_value=loaded), \
-             patch.object(dashboard.config, "load_team", return_value=loaded), \
+        }), patch.object(config, "TEAM_FILE", self.team_path), \
              patch.object(dashboard.provider_quota, "get_cached_quotas", return_value={}), \
              patch.object(dispatch, "resolve_bin", side_effect=lambda name, **_: installed_bins.get(name)), \
              patch.object(cli, "_http_mcp_health", return_value={"ok": True, "running": False, "pid": None, "stale": False}):

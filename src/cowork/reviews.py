@@ -1,4 +1,6 @@
 """Short-lived, cross-connection async job store for CLI and DeepSeek dispatches."""
+from __future__ import annotations
+
 import json
 import os
 import secrets
@@ -7,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 
 from cowork import config as _config
@@ -27,7 +29,7 @@ from cowork import budget, quota, sessions
 
 _JOB_KINDS = ("cli", "deepseek")
 _CLI_JOB_FIELDS = frozenset({
-    "role", "reviewed_attempt_id", "reviewed_files",
+    "write_scopes", "allow_health_override", "role", "reviewed_attempt_id", "reviewed_files",
     "task_profile", "difficulty", "risk", "long_context", "reasoning_insufficient", "same_hypothesis_failures",
     "member", "prompt", "cwd", "timeout_sec", "model", "effort", "reviewer",
     "task_kind", "platform", "fallback_reason", "fallback_evidence",
@@ -37,7 +39,7 @@ _CLI_JOB_FIELDS = frozenset({
     "allow_rework_override", "review_scope", "fresh_session", "task_id", "allow_cache", "terminal",
 })
 _DEEPSEEK_JOB_FIELDS = frozenset({
-    "role", "reviewed_attempt_id", "reviewed_files",
+    "write_scopes", "allow_health_override", "role", "reviewed_attempt_id", "reviewed_files",
     "task_profile", "difficulty", "risk", "long_context", "reasoning_insufficient", "same_hypothesis_failures",
     "task", "cwd", "timeout_sec", "effort", "author", "task_kind",
     "platform", "fallback_reason", "fallback_evidence", "channel_fallback_reason",
@@ -83,7 +85,7 @@ def _ensure_schema(db):
     def columns():
         return {row[1] for row in db.execute("PRAGMA table_info(reviews)")}
 
-    if {"pid", "proc_start"} <= columns():
+    if {"pid", "proc_start", "metadata"} <= columns():
         return
     # Recheck after locking: another worker may have migrated the same file.
     with db:
@@ -91,10 +93,21 @@ def _ensure_schema(db):
         db.execute("CREATE TABLE IF NOT EXISTS reviews "
                    "(id TEXT PRIMARY KEY, status TEXT, result TEXT, deadline REAL, pid INTEGER, proc_start TEXT)")
         existing = columns()
+        if "metadata" not in existing:
+            db.execute("ALTER TABLE reviews ADD COLUMN metadata TEXT")
         if "pid" not in existing:
             db.execute("ALTER TABLE reviews ADD COLUMN pid INTEGER")
         if "proc_start" not in existing:
             db.execute("ALTER TABLE reviews ADD COLUMN proc_start TEXT")
+
+
+def running_limit():
+    return max(1, int(os.getenv("COWORK_REVIEW_SLOTS") or 6))
+
+
+def running_metadata(db):
+    return [json.loads(raw) if raw else dict(family=None, cwd="/", role="unknown")
+            for raw, in db.execute("SELECT metadata FROM reviews WHERE status='running'")]
 
 
 def _cleanup(db):
@@ -180,6 +193,7 @@ def _write_job_artifacts(
     result: str | None = None,
     created_at: float | None = None,
     finished_at: float | None = None,
+    metadata: dict | None = None,
 ) -> tuple[str, str] | None:
     paths = _job_artifact_paths(key)
     if paths is None:
@@ -196,6 +210,8 @@ def _write_job_artifacts(
     if result is not None:
         _atomic_write_text(output_path, result)
     meta = {
+        **existing_meta,
+        **(metadata or {}),
         "job_id": key,
         "kind": kind if kind is not None else existing_meta.get("kind"),
         "status": status,
@@ -253,17 +269,35 @@ def _read_disk_job(key: str, *, include_result: bool = True) -> dict | None:
     return payload
 
 
-def _spawn_job(payload_data: dict, limit: int | None, full_error: str = "后台任务已满，请稍后重试") -> tuple[str | None, str | None]:
+SLOTS_FULL = "后台任务已满，请稍后重试"
+WRITE_CONFLICT = "写入范围与运行中的任务冲突"
+
+
+def _admission_error(db, metadata, full_error):
+    from .queue_scheduler import conflicts
+
+    running = running_metadata(db)
+    if metadata and any(conflicts(metadata, row) for row in running):
+        return WRITE_CONFLICT
+    if len(running) >= running_limit():
+        return full_error
+    return None
+
+
+def _spawn_job(payload_data: dict, limit: int | None, full_error: str = SLOTS_FULL,
+               *, reservation=None) -> tuple[str | None, str | None]:
     key = secrets.token_urlsafe(20)
     now = time.time()
     proc_pid: int | None = None
     evicted = []
     try:
-        with database(reserve=True) as db:
-            total, running = db.execute("SELECT count(*), count(CASE WHEN status='running' "
-                                        "THEN 1 END) FROM reviews").fetchone()
-            if running >= 4:
-                return None, full_error
+        with (database(reserve=True) if reservation is None else nullcontext(reservation)) as db:
+            metadata = payload_data.get("metadata")
+            if reservation is None:
+                error = _admission_error(db, metadata, full_error)
+                if error:
+                    return None, error
+            total = db.execute("SELECT count(*) FROM reviews").fetchone()[0]
             if total >= 32:
                 evicted = db.execute(
                     "SELECT id FROM reviews WHERE status IS NOT 'running' ORDER BY deadline, rowid LIMIT ?",
@@ -271,8 +305,8 @@ def _spawn_job(payload_data: dict, limit: int | None, full_error: str = "后台�
                 ).fetchall()
                 db.executemany("DELETE FROM reviews WHERE id=?", evicted)
             deadline = (now + limit + 15) if limit is not None else None
-            db.execute("INSERT INTO reviews (id, status, deadline) VALUES (?, 'running', ?)",
-                       (key, deadline))
+            db.execute("INSERT INTO reviews (id, status, deadline, metadata) VALUES (?, 'running', ?, ?)",
+                       (key, deadline, json.dumps(metadata) if metadata else None))
             # Inherit an anonymous input file; prompts never enter argv or the job table.
             with tempfile.TemporaryFile() as payload:
                 payload.write(json.dumps(payload_data).encode())
@@ -312,7 +346,7 @@ def _spawn_job(payload_data: dict, limit: int | None, full_error: str = "后台�
             pass
     try:
         kind = payload_data.get("kind") if isinstance(payload_data, dict) else None
-        _write_job_artifacts(key, status="running", kind=kind or "codex_ro", pid=proc_pid, created_at=now)
+        _write_job_artifacts(key, status="running", kind=kind or "codex_ro", pid=proc_pid, created_at=now, metadata=metadata)
     except OSError:
         pass
     return key, None
@@ -332,43 +366,52 @@ def _launch_budgeted_job(
     id_field: str,
     full_error: str | None = None,
 ) -> dict:
-    try:
-        attempt_id = budget.begin_dispatch(
-            member=member,
-            worker=member,
-            team=team,
-            model=meta.get("model"),
-            requested_effort=meta.get("effort_requested") or meta.get("effective_effort"),
-            effective_effort=meta.get("effective_effort"),
-            effort_clamped=meta.get("effort_clamped"),
-            route_reason=meta.get("route_reason"),
-            task_kind=request.get("task_kind"),
-            task_profile=request.get("task_profile"),
-            task_id=request.get("task_id"),
-            prompt_chars=len(prompt_text) if isinstance(prompt_text, str) else 0,
-            source=source,
-            role=role,
-            access=meta.get("permission_mode") or sessions.worker_access(member),
-            reviewed_attempt_id=request.get("reviewed_attempt_id"),
-            reviewed_files=request.get("reviewed_files"),
-        )
-    except (ValueError, OSError) as exc:
-        return {"error": str(exc)}
+    from .queue_scheduler import metadata
 
-    request.pop("reviewed_files", None)
-    started = time.perf_counter()
-    spawn_kwargs = {"full_error": full_error} if full_error is not None else {}
-    key, error = _spawn_job({**payload, "attempt_id": attempt_id}, limit, **spawn_kwargs)
-    if error:
-        try:
-            budget.finish_dispatch(
-                attempt_id,
-                outcome="error",
-                duration_ms=(time.perf_counter() - started) * 1000,
-                error=error,
+    attempt_id = None
+    try:
+        payload["metadata"] = metadata(member, role, request.get("cwd"), request.get("task_id"),
+                                       request.pop("write_scopes", None), team=team)
+        with database(reserve=True) as db:
+            error = _admission_error(db, payload["metadata"], full_error or SLOTS_FULL)
+            if error:
+                return {"error": error}
+            started = time.perf_counter()
+            attempt_id = budget.begin_dispatch(
+                member=member,
+                worker=member,
+                team=team,
+                model=meta.get("model"),
+                requested_effort=meta.get("effort_requested") or meta.get("effective_effort"),
+                effective_effort=meta.get("effective_effort"),
+                effort_clamped=meta.get("effort_clamped"),
+                route_reason=meta.get("route_reason"),
+                task_kind=request.get("task_kind"),
+                task_profile=request.get("task_profile"),
+                task_id=request.get("task_id"),
+                prompt_chars=len(prompt_text) if isinstance(prompt_text, str) else 0,
+                source=source,
+                role=role,
+                access=meta.get("permission_mode") or sessions.worker_access(member),
+                reviewed_attempt_id=request.get("reviewed_attempt_id"),
+                reviewed_files=request.get("reviewed_files"),
             )
-        except (ValueError, OSError) as exc:
-            print(f"budget finish failed: {exc}", file=sys.stderr)
+            request.pop("reviewed_files", None)
+            key, error = _spawn_job({**payload, "attempt_id": attempt_id}, limit, reservation=db)
+            if error or not key:
+                raise RuntimeError(error or "后台任务未返回 job_id")
+    except Exception as exc:
+        error = str(exc) or type(exc).__name__
+        if attempt_id is not None:
+            try:
+                budget.finish_dispatch(
+                    attempt_id,
+                    outcome="error",
+                    duration_ms=(time.perf_counter() - started) * 1000,
+                    error=error,
+                )
+            except (ValueError, OSError):
+                pass
         return {"error": error}
     return _attach_artifacts({id_field: key, "status": "running"}, key)
 
@@ -437,6 +480,7 @@ def start_job(kind: str, **request) -> dict:
                 request["member"],
                 request.get("prompt"), role=role,
                 terminal=request.get("terminal", False),
+                allow_health_override=request.get("allow_health_override", False),
                 timeout_sec=limit,
                 model=request.get("model"),
                 effort=request.get("effort"),
@@ -468,6 +512,7 @@ def start_job(kind: str, **request) -> dict:
             _instruction, team = validate_deepseek_dispatch(
                 request.get("task"), role=role,
                 terminal=request.get("terminal", False),
+                allow_health_override=request.get("allow_health_override", False),
                 timeout_sec=limit,
                 effort=request.get("effort"),
                 task_profile=request.get("task_profile"),

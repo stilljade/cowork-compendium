@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import ast
 import contextlib
-import io
 import hashlib
 import json
 import os
@@ -158,6 +157,8 @@ def status(main_cli: str | None = None, main_session_id: str | None = None) -> d
     members_availability = quota.member_availability(
         team, active_pm=active_pm, cooldowns=active_cooldowns, dynamic_low=dynamic_low, dynamic_paused=dynamic_paused,
     )
+    for ident, circuit in quota.health_circuits(members_availability).items():
+        members_availability[ident]["health_circuit"] = circuit
     for ident, mode_info in member_modes.items():
         if ident in members_availability and isinstance(mode_info, dict):
             q_slot, pm_slot = quota.extract_member_mode_slots(ident, mode_info)
@@ -275,7 +276,10 @@ class _CheckBinding(argparse.Action):
         setattr(namespace, self.dest, groups)
 
 
-def check() -> dict[str, Any]:
+_ORIGINAL_DISCOVER = unittest.TestLoader.discover
+
+
+def check(workers: int | None = None) -> dict[str, Any]:
     started = time.perf_counter()
     result = status()
     syntax = syntax_audit()
@@ -285,10 +289,6 @@ def check() -> dict[str, Any]:
     original_path = list(sys.path)
     original_cwd = Path.cwd()
     original_dont_write_bytecode = sys.dont_write_bytecode
-    output = io.StringIO()
-    stderr = io.StringIO()
-    test_result = None
-    test_error = None
     for folder in reversed([ROOT, ROOT / "src", *test_dirs]):
         if str(folder) not in sys.path:
             sys.path.insert(0, str(folder))
@@ -298,17 +298,10 @@ def check() -> dict[str, Any]:
     active_pm = os.environ.pop("COWORK_ACTIVE_PM", None)
     try:
         os.chdir(ROOT)
-        loader = unittest.TestLoader()
-        suite = unittest.TestSuite()
-        for folder in test_dirs:
-            if folder.is_dir():
-                suite.addTests(loader.discover(str(folder), pattern="test_*.py", top_level_dir=str(folder)))
-        with contextlib.redirect_stdout(output):
-            test_result = unittest.TextTestRunner(stream=stderr, verbosity=2).run(suite)
-        if test_result.testsRun == 0:
-            test_error = "unittest discovery ran 0 tests"
-    except Exception as exc:
-        test_error = f"unittest discovery/runner failed: {type(exc).__name__}: {exc}"
+        from . import check_engine
+
+        green = syntax["ok"] and all(item["exists"] for item in result["databases"].values())
+        result["tests"] = check_engine.execute(ROOT, test_files, workers, _ORIGINAL_DISCOVER, green)
     finally:
         if active_pm is None:
             os.environ.pop("COWORK_ACTIVE_PM", None)
@@ -318,30 +311,7 @@ def check() -> dict[str, Any]:
         os.chdir(original_cwd)
         sys.dont_write_bytecode = original_dont_write_bytecode
         sys.path[:] = original_path
-    test_returncode = 0 if test_result is not None and test_result.wasSuccessful() and test_error is None else 1
-    if test_error:
-        stderr.write(test_error + "\n")
-    skipped = len(test_result.skipped) if test_result is not None else 0
-    if skipped:
-        test_returncode = 1
-        stderr.write("skipped tests are forbidden in check\n")
-    result["tests"] = {
-        "runner": "unittest",
-        "files": len(test_files),
-        "ran": test_result.testsRun if test_result is not None else 0,
-        "returncode": test_returncode,
-        "skipped": skipped,
-        "failures": len(test_result.failures) if test_result is not None else 0,
-        "errors": len(test_result.errors) if test_result is not None else 0,
-        "unexpected_successes": len(test_result.unexpectedSuccesses) if test_result is not None else 0,
-        "output": output.getvalue(),
-        "stderr": stderr.getvalue(),
-    }
-    result["ok"] = (
-        syntax["ok"]
-        and test_returncode == 0
-        and all(item["exists"] for item in result["databases"].values())
-    )
+    result["ok"] = green and result["tests"]["returncode"] == 0
     result["workspace_fingerprint"] = workspace_fingerprint()
     result["duration_ms"] = round((time.perf_counter() - started) * 1000, 1)
     return result
@@ -1227,6 +1197,10 @@ def _build_gate_parser() -> Parser:
     parser = Parser(prog="cowork gate", description="Check roles and evidence before dispatch, review, or delivery.")
     sub = parser.add_subparsers(dest="command", required=True, parser_class=Parser)
 
+    examples = sub.add_parser("check-counterexamples", help="Run contract counterexamples")
+    examples.add_argument("--task-dir", required=True)
+    examples.add_argument("--phase", required=True, choices=("pre_write", "post_write"))
+    examples.add_argument("--json", action="store_true")
     pre = sub.add_parser("pre-review")
     pre.add_argument("--task-dir", required=True)
     pre.add_argument("--task-id")
@@ -1456,7 +1430,10 @@ def gate_main(argv: list[str] | None = None) -> int:
         parser = _build_gate_parser()
         args = vars(parser.parse_args(argv))
         cmd = args.pop("command")
-        if cmd == "pre-review":
+        if cmd == "check-counterexamples":
+            from . import contract
+            result = contract.run_counterexamples(args["task_dir"], args["phase"])
+        elif cmd == "pre-review":
             args.pop("json", None)
             result = gate.check_pre_review(**args)
         elif cmd == "check-role":
@@ -2466,7 +2443,7 @@ Setup and checks
   init --dry-run
   status --json
   doctor [--e2e]
-  check --json [--bind <task> <attempt> --delivery-file <file>]
+  check --json [--workers N] [--bind <task> <attempt> --delivery-file <file>]
   git-preflight --json
   guide [--json]
   taxonomy [--json]
@@ -2477,7 +2454,8 @@ Tasks and verification
   accept --task-id <id> --run-check
   pm decide|start|run|finish|board|reject|export-thread
   pm export-thread --task-id <id> [--out <path>] [--json]
-  gate pre-review|check-role|check-dispatch|check-review|check-delivery|check-skip
+  queue status|drain [--json]
+  gate check-counterexamples|pre-review|check-role|check-dispatch|check-review|check-delivery|check-skip
   pack-context --goal "Review changes" --files app.py:1-80 --include-diff
 
 Team and usage
@@ -2692,6 +2670,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
     from . import pm
+    queue = sub.add_parser("queue", help="List queued jobs or start eligible jobs")
+    queue.add_argument("action", choices=("status", "drain"))
+    queue.add_argument("--json", action="store_true")
     pm.configure(sub.add_parser("pm", help="Plan tasks, dispatch work, and track attempts"))
     run = sub.add_parser("run", help="Run an existing task or create one with acceptance criteria")
     accept = sub.add_parser("accept", help="Verify a delivery against its contract")
@@ -2700,6 +2681,7 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--json", action="store_true")
         command.add_argument("--dry-run", action="store_true")
     run.add_argument("--prompt", required=True)
+    run.add_argument("--allow-health-override", action="store_true", help="Retry once after resolving a health circuit failure")
     run.add_argument("--task-kind", choices=gate.get_kinds())
     for option in ("task-profile", "goal", "scope", "deliverable", "verify", "stop", "reviewer", "cwd"):
         run.add_argument("--" + option)
@@ -2725,6 +2707,7 @@ def main(argv: list[str] | None = None) -> int:
         p = sub.add_parser(name, help=help_text)
         p.add_argument("--json", action="store_true")
         if name == "check":
+            p.add_argument("--workers", type=int, help="Parallel test processes (use 1 for serial execution)")
             p.add_argument("--bind", nargs=2, metavar=("TASK_ID", "ATTEMPT_ID"), dest="bindings",
                            action=_CheckBinding, help="Bind files to a task and attempt (repeatable). Passing checks return verify_evidence valid for one hour. Set COWORK_NO_VERIFY_REUSE=1 to rerun checks")
             p.add_argument("--delivery-file", metavar="FILE", dest="bindings", action=_CheckBinding,
@@ -2806,7 +2789,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("unrecognized arguments: " + " ".join(rest))
 
     try:
-        if args.command == "run":
+        if args.command == "queue":
+            from . import queue_scheduler
+            result = queue_scheduler.status() if args.action == "status" else queue_scheduler.drain()
+        elif args.command == "run":
             result = pm.run_task(args)
         elif args.command == "accept":
             result = _accept(args)
@@ -2977,11 +2963,12 @@ def main(argv: list[str] | None = None) -> int:
                 result = {k: v for k, v in result.items() if k != "content"}
         elif args.bindings:
             from .verification import run
-            result = run(args.bindings)
+            result = run(args.bindings, workers=args.workers)
         else:
-            result = check()
+            result = check() if args.workers is None else check(args.workers)
     except (ValueError, OSError, UnicodeError, TypeError, RuntimeError) as exc:
         hints = {
+            "queue": "检查队列文件与成员可用性。",
             "init": "检查 config/team.json 权限与本机 PATH 配置。",
             "pm": "检查任务编号、角色与验收记录",
             "run": "检查任务卡、实时 PM 与可用的跨家族复核人。",

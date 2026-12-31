@@ -59,6 +59,7 @@ def patch_unpaused_team(testcase: unittest.TestCase, *, pm=None, headless=False)
     testcase.addCleanup(p.stop)
     env = patch.dict(os.environ, {
         "COWORK_TERMINAL_AUTO_OPEN": "0",
+        "COWORK_QUOTA_FILE": "",
         "COWORK_MONITOR_DIR": str(Path(session_dir.name) / "monitor"),
     })
     env.start()

@@ -458,6 +458,8 @@ def check_pre_review(task_dir, *, task_id=None, author_log=None, delivery_files=
                 if path.name == "guide.json":
                     check(f"guide {path}", lambda: config.load_guide(path))
                 check(f"team {path}", lambda: config.load_team(path) if path.name == "team.json" else config.load_team())
+    if card and card.get("counterexamples"):
+        check("counterexamples", lambda: contract.require_counterexamples(folder, "post_write"))
     return {"ok": not failures, "checks": checks, "failures": failures}
 
 
@@ -507,6 +509,8 @@ def _check_delivery_impl(
                             main_cli=main_cli, main_session_id=main_session_id)
         if card and any(result[key] != value for key, value in card["roles"].items()):
             raise GateInputError("contract.json role mismatch")
+        if card and card.get("counterexamples"):
+            contract.require_counterexamples(folder, "post_write")
     except GateInputError:
         raise
     except (OSError, ValueError) as exc:
