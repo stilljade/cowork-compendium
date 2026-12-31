@@ -8,7 +8,7 @@
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab)](pyproject.toml)
 [![macOS HUD](https://img.shields.io/badge/macOS_HUD-Swift_6_Native-f05138)](#视觉画廊)
 [![MCP](https://img.shields.io/badge/MCP-Streamable_HTTP_%2F_stdio-475569)](#mcp)
-[![Tests](https://img.shields.io/badge/Tests-790_passed-16803c)](tests/)
+[![Tests](https://img.shields.io/badge/Tests-794_passed-16803c)](tests/)
 [![License](https://img.shields.io/badge/License-MIT-475569)](LICENSE)
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [变更记录](CHANGELOG.md) · [互动图谱](docs/index.html) · [常见问题](FAQ.md)
@@ -27,7 +27,7 @@
 | 多会话反复撞上 429 | 官方额度探针、共享冷却账本 `state/quota_cooldowns.json` 和 `avoid_windows` | 其他会话能读到冷却状态，并避开配置的高峰时段。 |
 | 无头上下文膨胀，常规任务误用顶档 | 默认 `cost_effective`，限时 `high_quality`，四端精简无头启动上下文 | 基线输入 Token 降幅为 16.5% 至 63.0%，交互式会话零改动。 |
 | 后台 Agent 难以观察和干预 | Swift 6 macOS HUD、实时 Web SSE 控制台、`monitor` 和 `watch` | 可只读围观，支持的会话可用 `manage.py resume --stop-running` 运行中即时接管（Running Takeover）。 |
-| 提示词规范漂移，冗余注释堆积 | 零外部依赖的 Python 标准库内核用 `pm decide` 自动路由，`annotation_guard` 硬拦冗余注解。 | 790 项测试通过，0 项跳过。 |
+| 提示词规范漂移，冗余注释堆积 | 零外部依赖的 Python 标准库内核用 `pm decide` 自动路由，`annotation_guard` 硬拦冗余注解。 | 794 项测试通过，0 项跳过。 |
 
 **无头输入变化** · Codex -16.5% · DeepSeek 约 -39% · Claude -50.7% · Gemini Pi -63.0%。实际省量取决于本机 MCP 服务和技能数量。限时 `high_quality` 仅在 `architecture`、`core_review`、`decision`、`breakthrough` 四类关键任务开放顶档。
 
@@ -189,7 +189,7 @@ tools/
   workflow_entry.py
   audit_public_repo.py
   render_compendium_html.py
-tests/                         790 项测试
+tests/                         794 项测试
 ```
 
 ## 文档与模板

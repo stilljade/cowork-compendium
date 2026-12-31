@@ -34,7 +34,7 @@ from ..config import ROOT, STATE_DIR
 DEFAULT_SERVER_URL = "http://127.0.0.1:8765"
 SOURCE_REL = Path("src") / "cowork" / "pill" / "CoWorkPill.swift"
 BUILD_TIMEOUT_SEC = 180.0
-START_TIMEOUT_SEC = 5.0
+START_TIMEOUT_SEC = 20.0
 STOP_TIMEOUT_SEC = 5.0
 _LOG_TAIL_LINES = 12
 _MEMBER_ID_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
@@ -470,12 +470,15 @@ def _safe_unlink(path: Path) -> bool:
         return False
 
 
-def _tail_log(path: Path, lines: int = _LOG_TAIL_LINES) -> str:
+def _tail_log(log_file: Path, *, offset: int = 0) -> str:
     try:
-        content = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        with log_file.open("rb") as stream:
+            if offset > 0 and os.fstat(stream.fileno()).st_size >= offset:
+                stream.seek(offset)
+            content = stream.read().decode("utf-8", errors="replace").splitlines()
     except OSError:
         return ""
-    return "\n".join(content[-lines:])
+    return "\n".join(content[-_LOG_TAIL_LINES:])
 
 
 def _normalize_server_url(raw: str | None) -> str:
@@ -714,13 +717,15 @@ def _clean_stale_pid_file(pid_file: Path) -> bool:
     return False
 
 
-def _wait_for_started(proc: Any, pid_file: Path, log_file: Path) -> dict[str, Any]:
+def _wait_for_started(
+    proc: Any, pid_file: Path, log_file: Path, *, log_offset: int = 0
+) -> dict[str, Any]:
     deadline = time.monotonic() + START_TIMEOUT_SEC
     expected_pid = str(proc.pid)
     while time.monotonic() < deadline:
         returncode = proc.poll()
         if returncode is not None:
-            tail = _tail_log(log_file)
+            tail = _tail_log(log_file, offset=log_offset)
             return {
                 "ok": False,
                 "running": False,
@@ -758,7 +763,7 @@ def _wait_for_started(proc: Any, pid_file: Path, log_file: Path) -> dict[str, An
                 proc.wait(timeout=1.0)
             except (OSError, subprocess.SubprocessError):
                 pass
-    tail = _tail_log(log_file)
+    tail = _tail_log(log_file, offset=log_offset)
     return {
         "ok": False,
         "running": False,
@@ -857,6 +862,7 @@ def _spawn_foreground_locked(
     log_file = plan["log_file"]
     build = plan["build"]
     try:
+        log_offset = log_file.stat().st_size if log_file.is_file() else 0
         proc = subprocess.Popen(args)
     except (OSError, subprocess.SubprocessError) as exc:
         return ({
@@ -871,7 +877,7 @@ def _spawn_foreground_locked(
             "pid_file": str(pid_file),
             "build": build,
         }, None)
-    state = _wait_for_started(proc, pid_file, log_file)
+    state = _wait_for_started(proc, pid_file, log_file, log_offset=log_offset)
     if not state.get("ok"):
         _clean_stale_pid_file(pid_file)
         state.update({
@@ -893,7 +899,24 @@ def _wait_foreground_exit(proc: Any, plan: dict[str, Any]) -> dict[str, Any]:
     pid_file = str(plan["pid_file"])
     log_file = str(plan["log_file"])
     build = plan["build"]
+    previous: dict[signal.Signals, Any] = {}
+
+    def forward(signum: int, frame: Any) -> None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
     try:
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                try:
+                    handler = signal.getsignal(sig)
+                    if handler is not None:
+                        signal.signal(sig, forward)
+                        previous[sig] = handler
+                except (OSError, ValueError):
+                    continue
         returncode = proc.wait()
     except (OSError, subprocess.SubprocessError) as exc:
         return {
@@ -909,6 +932,9 @@ def _wait_foreground_exit(proc: Any, plan: dict[str, Any]) -> dict[str, Any]:
             "log_path": log_file,
             "build": build,
         }
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
     result: dict[str, Any] = {
         "ok": returncode == 0,
         "running": False,
@@ -1039,6 +1065,7 @@ def _start_pill_unlocked(
     log_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     _check_path(log_file.parent)
     try:
+        log_offset = log_file.stat().st_size if log_file.is_file() else 0
         log_stream = log_file.open("a", encoding="utf-8")
     except OSError as exc:
         return {
@@ -1076,7 +1103,7 @@ def _start_pill_unlocked(
     finally:
         log_stream.close()
 
-    state = _wait_for_started(proc, pid_file, log_file)
+    state = _wait_for_started(proc, pid_file, log_file, log_offset=log_offset)
     if not state.get("ok"):
         state.update({
             "binary": str(binary),
@@ -1315,13 +1342,18 @@ def autostart_status(*, launch_agents_dir: Path | None = None) -> dict[str, Any]
             parsed = loaded
     except Exception:
         parsed = {}
+    ka = parsed.get("KeepAlive")
     return {
         "ok": True,
         "enabled": True,
         "label": str(parsed.get("Label") or AUTOSTART_LABEL),
         "plist": str(plist_file),
         "run_at_load": bool(parsed.get("RunAtLoad")),
-        "keep_alive": bool(parsed.get("KeepAlive")),
+        "keep_alive": ka if isinstance(ka, dict) else bool(ka),
+        "keep_alive_on_failure": isinstance(ka, dict) and ka.get("SuccessfulExit") is False,
+        "throttle_interval": parsed.get("ThrottleInterval"),
+        "session_type": parsed.get("LimitLoadToSessionType"),
+        "process_type": parsed.get("ProcessType"),
         "program_arguments": list(parsed.get("ProgramArguments") or []),
     }
 
@@ -1347,11 +1379,12 @@ def install_autostart(
     payload = {
         "Label": AUTOSTART_LABEL,
         "ProgramArguments": [
-            sys.executable,
+            os.path.realpath(sys.executable),
             "-B",
             str(manage_py),
             "pill",
             "start",
+            "--foreground",
             "--server-url",
             url,
             "--edge",
@@ -1363,7 +1396,10 @@ def install_autostart(
             "PATH": "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
         },
         "RunAtLoad": True,
-        "KeepAlive": False,
+        "KeepAlive": {"SuccessfulExit": False},
+        "ThrottleInterval": 10,
+        "LimitLoadToSessionType": "Aqua",
+        "ProcessType": "Interactive",
         "StandardOutPath": str(autostart_log),
         "StandardErrorPath": str(autostart_log),
     }
@@ -1381,6 +1417,19 @@ def install_autostart(
             stderr=subprocess.DEVNULL,
             check=False,
         )
+        stop_result = stop_pill()
+        if not stop_result.get("ok") or stop_result.get("running"):
+            return {
+                "ok": False,
+                "enabled": True,
+                "label": AUTOSTART_LABEL,
+                "plist": str(plist_file),
+                "server_url": url,
+                "edge": edge_value,
+                "bootstrapped": False,
+                "reason": stop_result.get("reason") or "无法停止既有后台胶囊，自启未能接管",
+                "stop": stop_result,
+            }
         proc = subprocess.run(
             ["launchctl", "bootstrap", domain, str(plist_file)],
             capture_output=True,

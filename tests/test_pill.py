@@ -664,6 +664,67 @@ class PillStartStopTests(PillTestBase):
         self.assertTrue(result["ok"])
         self.assertEqual(result["pid"], 5556)
 
+    def test_cold_start_timeout(self):
+        self.assertGreaterEqual(manager.START_TIMEOUT_SEC, 15.0)
+
+    def test_start_timeout_only_reports_current_log(self):
+        log = manager.log_path()
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text("历史错误\n", encoding="utf-8")
+
+        def spawn(args, **kwargs):
+            stream = kwargs.get("stdout")
+            if stream:
+                stream.write("当前错误\n")
+                stream.flush()
+            return FakeProcess(7777)
+
+        with patch.object(manager, "pill_status", return_value={"ok": True, "running": False}), patch.object(
+            manager, "build_pill", return_value={"ok": True, "built": False}
+        ), patch.object(manager, "START_TIMEOUT_SEC", 0), patch.object(
+            manager.subprocess, "Popen", side_effect=spawn
+        ):
+            background = manager.start_pill()
+            foreground = manager.start_pill(foreground=True)
+        self.assertIn("启动超时", background["reason"])
+        self.assertIn("当前错误", background["reason"])
+        self.assertNotIn("历史错误", background["reason"])
+        self.assertIn("启动超时", foreground["reason"])
+        self.assertNotIn("错误", foreground["reason"])
+        offset = log.stat().st_size
+        self.assertEqual(manager._tail_log(log, offset=offset), "")
+        log.write_text("新日志", encoding="utf-8")
+        self.assertEqual(manager._tail_log(log, offset=offset), "新日志")
+        self.assertEqual(manager._tail_log(log, offset=1), "\ufffd\ufffd日志")
+
+    def test_foreground_exit_and_signal_forwarding(self):
+        plan = dict(binary="pill", server_url="", pid_file="pid", log_file="log", build={})
+        original = {sig: signal.getsignal(sig) for sig in (signal.SIGTERM, signal.SIGINT)}
+        for code in (0, 7, -signal.SIGABRT):
+            with self.subTest(code=code):
+                result = manager._wait_foreground_exit(FakeProcess(7777, code), plan)
+                self.assertEqual(result["returncode"], code)
+                self.assertIs(result["ok"], code == 0)
+
+        for sig in original:
+            with self.subTest(sig=sig):
+                proc = ForegroundFakeProcess(7777)
+                proc.release.set()
+                wait = proc.wait
+
+                def interrupted_wait():
+                    handler = signal.getsignal(sig)
+                    self.assertIsNot(handler, original[sig])
+                    handler(sig, None)
+                    return wait()
+
+                with patch.object(proc, "wait", side_effect=interrupted_wait):
+                    result = manager._wait_foreground_exit(proc, plan)
+                self.assertTrue(proc.terminated and proc.waited)
+                self.assertTrue(result["ok"])
+                for registered, previous in original.items():
+                    self.assertIs(signal.getsignal(registered), previous)
+
     def test_start_reports_immediate_exit_and_timeout(self):
         def exit_popen(args, **kwargs):
             kwargs["stdout"].write("fatal launch error\n")
@@ -2005,6 +2066,55 @@ class PillSwiftSourceTests(unittest.TestCase):
                 self.assertGreater(raw_h, max_h)
                 self.assertEqual(min(max_h, raw_h), max_h)
 
+    def test_install_autostart_stops_existing_pill_before_bootstrap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            agents_dir = Path(tmp) / "LaunchAgents"
+            plist = str(agents_dir / f"{manager.AUTOSTART_LABEL}.plist")
+            domain = manager._launchctl_domain()
+            bootout = ["launchctl", "bootout", domain, plist]
+            bootstrap = ["launchctl", "bootstrap", domain, plist]
+            calls = []
+
+            def run(args, **kwargs):
+                calls.append(args)
+                return subprocess.CompletedProcess(args, 0)
+
+            def stop():
+                calls.append("stop_pill")
+                return stop_result
+
+            for stop_result, reason in (
+                ({"ok": True, "running": False}, None),
+                ({"ok": False, "running": False, "reason": "拒绝终止"}, "拒绝终止"),
+                ({"ok": True, "running": True}, "无法停止既有后台胶囊，自启未能接管"),
+            ):
+                with self.subTest(stop=stop_result), patch.object(
+                    manager, "STATE_DIR", Path(tmp) / "state"
+                ), patch.object(sys, "platform", "darwin"), patch.object(
+                    shutil, "which", return_value="/bin/launchctl"
+                ), patch.object(subprocess, "run", side_effect=run), patch.object(
+                    manager, "stop_pill", side_effect=stop
+                ):
+                    calls.clear()
+                    result = manager.install_autostart(launch_agents_dir=agents_dir, register_launchctl=True)
+                    if reason is None:
+                        self.assertEqual(calls, [bootout, "stop_pill", bootstrap])
+                        self.assertTrue(result["ok"])
+                        self.assertTrue(result["bootstrapped"])
+                    else:
+                        self.assertEqual(calls, [bootout, "stop_pill"])
+                        self.assertEqual(result, {
+                            "ok": False,
+                            "enabled": True,
+                            "label": manager.AUTOSTART_LABEL,
+                            "plist": plist,
+                            "server_url": manager.DEFAULT_SERVER_URL,
+                            "edge": "top",
+                            "bootstrapped": False,
+                            "reason": reason,
+                            "stop": stop_result,
+                        })
+
     def test_pill_autostart_install_status_and_uninstall(self):
         with tempfile.TemporaryDirectory() as tmp:
             agents_dir = Path(tmp) / "LaunchAgents"
@@ -2012,12 +2122,17 @@ class PillSwiftSourceTests(unittest.TestCase):
             self.assertTrue(st0["ok"])
             self.assertFalse(st0["enabled"])
 
-            ins = manager.install_autostart(
-                server_url="http://127.0.0.1:8765",
-                edge="top",
-                launch_agents_dir=agents_dir,
-                register_launchctl=False,
-            )
+            python_link = Path(tmp) / "python-link"
+            python_link.symlink_to(sys.executable)
+            with patch.object(sys, "executable", str(python_link)), patch.object(
+                manager, "STATE_DIR", Path(tmp) / "state"
+            ):
+                ins = manager.install_autostart(
+                    server_url="http://127.0.0.1:8765",
+                    edge="top",
+                    launch_agents_dir=agents_dir,
+                    register_launchctl=False,
+                )
             self.assertTrue(ins["ok"])
             self.assertTrue(ins["enabled"])
             self.assertEqual(ins["label"], manager.AUTOSTART_LABEL)
@@ -2026,9 +2141,16 @@ class PillSwiftSourceTests(unittest.TestCase):
             st1 = manager.autostart_status(launch_agents_dir=agents_dir)
             self.assertTrue(st1["enabled"])
             self.assertTrue(st1["run_at_load"])
-            self.assertFalse(st1["keep_alive"])
-            self.assertIn("pill", st1["program_arguments"])
-            self.assertIn("start", st1["program_arguments"])
+            self.assertEqual(st1["keep_alive"], {"SuccessfulExit": False})
+            self.assertIs(st1["keep_alive_on_failure"], True)
+            self.assertEqual(st1["throttle_interval"], 10)
+            self.assertEqual(st1["session_type"], "Aqua")
+            self.assertEqual(st1["process_type"], "Interactive")
+            self.assertEqual(st1["program_arguments"], [
+                os.path.realpath(sys.executable), "-B", str(ROOT / "manage.py"),
+                "pill", "start", "--foreground", "--server-url", "http://127.0.0.1:8765",
+                "--edge", "top",
+            ])
 
             un = manager.uninstall_autostart(
                 launch_agents_dir=agents_dir,

@@ -21,6 +21,9 @@
 - **验收重试**：必需文件缺失、验证格式错误、要求的工作区指纹无效或不匹配、误传报错日志或打回复核回执会触发 `GateInputError`。门禁拒收并保留原尝试，修正后可用同一派单编号重试。角色校验失败或验证结果明确失败会记为返修。
 - **复核回执**：64 KiB 以内全文检查。更大文件先查开头 32 KiB，未命中再查末尾 32 KiB，跳过尾段开头的残行。以首个可识别的 `VERDICT:` 行为准，忽略大小写并兼容常见 Markdown 修饰。通过用 `APPROVE`，兼容 `APPROVED`、`PASS`、`PASSED`。打回用 `REJECT`，兼容 `REJECTED`、`FAIL`、`FAILED`。旧回执缺少结论行时仍执行其他证据检查。
 - **PM 临时直接接手模式下**：可省略 `--attempt-id`，但仍必须传入真实落盘的 `--author-log`、跨家族只读复核回执 `--review-file` 及必填 `--task-kind`；交付前先确保 `author-log` 与 `review-file` 已同步写入最新产物指纹和闭环修复说明。
+- **外部仓可信凭证** 在 `<external-repo>` 中运行 `python3 -B "<hub-root>/manage.py" check --json --bind <TASK_ID> <ATTEMPT_ID> --delivery-file <f1> --delivery-file <f2>`，再向 `gate check-delivery` 传入 `--verify-evidence ~/.cowork-verification-v1/<run_id>.json`。手写凭证会触发 `trusted check run_id required`。每个 `--delivery-file` 只接一个路径，逐项重复以覆盖全部文本、代码和 SVG。检查器按 `utf-8-sig` 解码并拒绝空字节，严禁传入 PNG、GIF、MP4 等二进制文件。媒体用作者日志和独立视觉抽检回执佐证。
+- **在 `check --bind` 前做 0 秒预检** 在外部仓运行 `PYTHONPATH="<hub-root>/src" python3 -B -c "from cowork import annotation_guard; annotation_guard.check_files('code', ['<f1>', '<f2>'], [])"`。路径列表须与正式检查一致。检查覆盖各文件相对目标仓 `HEAD` 的全部改动，其他会话遗留的未提交注释也可能触发拦截。
+- **`pm start` 参数名** 交付物、验收标准和停止条件依次使用 `--deliverable`、`--verify`、`--stop`。误用 `--deliverables`、`--verification` 或 `--acceptance` 会导致建卡失败。
 
 ## 3. 跨家族闭环复核控轮写法
 - 首轮复核提示词明确要求「仅报真实生产/越界/渲染/UI/内存 P0–P1 缺陷并附行号或可复现依据，末尾单独输出 `VERDICT: APPROVE` 或 `VERDICT: REJECT`」。

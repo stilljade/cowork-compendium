@@ -8,7 +8,7 @@ Coordinate multiple AI CLI subscriptions, track each run in a native Swift 6 mac
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab)](pyproject.toml)
 [![macOS HUD](https://img.shields.io/badge/macOS_HUD-Swift_6_Native-f05138)](#visual-gallery)
 [![MCP](https://img.shields.io/badge/MCP-Streamable_HTTP_%2F_stdio-475569)](#mcp)
-[![Tests](https://img.shields.io/badge/Tests-790_passed-16803c)](tests/)
+[![Tests](https://img.shields.io/badge/Tests-794_passed-16803c)](tests/)
 [![License](https://img.shields.io/badge/License-MIT-475569)](LICENSE)
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [Changelog](CHANGELOG.md) · [Interactive Compendium](docs/index.html) · [FAQ](FAQ.md)
@@ -27,7 +27,7 @@ Follow a task from dispatch to completion · [1080p demo](docs/assets/showcase/d
 | Sessions repeat the same 429 | Official quota probes, shared `state/quota_cooldowns.json` and `avoid_windows` | Other sessions see the cooldown and avoid dispatch during configured peak hours. |
 | Headless context grows and routine jobs use premium tiers | Default `cost_effective`, timed `high_quality` and lean startup on four CLIs | Baseline input tokens fell 16.5% to 63.0%. Interactive sessions are unchanged. |
 | Background agents are hard to inspect | Swift 6 macOS HUD, live Web SSE console, `monitor` and `watch` | Inspect a live run read-only or take over a supported session with `manage.py resume --stop-running` (Running Takeover). |
-| Prompt rules drift and redundant comments accumulate | A standard-library-only Python core routes via `pm decide` and blocks redundant annotations via `annotation_guard`. | 790 tests passed, 0 skipped. |
+| Prompt rules drift and redundant comments accumulate | A standard-library-only Python core routes via `pm decide` and blocks redundant annotations via `annotation_guard`. | 794 tests passed, 0 skipped. |
 
 **Headless input delta** · Codex -16.5% · DeepSeek ≈-39% · Claude -50.7% · Gemini Pi -63.0%. Savings depend on local MCP servers and installed skills. Timed `high_quality` reserves top tiers for `architecture`, `core_review`, `decision` and `breakthrough`.
 
@@ -189,7 +189,7 @@ tools/
   workflow_entry.py
   audit_public_repo.py
   render_compendium_html.py
-tests/                         790 tests
+tests/                         794 tests
 ```
 
 ## Documentation & Templates
