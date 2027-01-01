@@ -15,7 +15,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from cowork import cli, config, dispatch, gate, monitor, sessions
+from cowork import browser_policy, cli, config, dispatch, gate, monitor, sessions
 from cowork.adapters import get_adapter
 from cowork.taxonomy import (
     LLM_TASK_KINDS,
@@ -636,6 +636,9 @@ class GrokDispatchResumeTests(unittest.TestCase):
         self.assertIn("[session_id: grok-sess-e2e-1]", second)
 
         first_cmd, second_cmd = commands
+        for cmd in commands:
+            self.assertEqual(cmd[:3], browser_policy.seatbelt([]))
+        first_cmd, second_cmd = first_cmd[3:], second_cmd[3:]
         self.assertEqual(first_cmd[0], "/fake/grok")
         self.assertEqual(
             first_cmd[:10],
@@ -692,9 +695,9 @@ class GrokDispatchResumeTests(unittest.TestCase):
         self.assertEqual(result["protocol"], "grok")
         self.assertEqual(
             result["command"],
-            f"cd -- {self.cwd} && exec /fake/grok --sandbox read-only "
+            browser_policy.resume(f"cd -- {self.cwd} && exec /fake/grok --sandbox read-only "
             "--permission-mode dontAsk --disallowed-tools StrReplace,Delete,EditNotebook "
-            "--no-memory --resume grok-sess-resume-1",
+            "--no-memory --resume grok-sess-resume-1", "grok", self.cwd),
         )
 
     def test_resume_task_grok_rw_uses_workspace_sandbox(self):
@@ -716,8 +719,8 @@ class GrokDispatchResumeTests(unittest.TestCase):
         self.assertEqual(result["protocol"], "grok")
         self.assertEqual(
             result["command"],
-            f"cd -- {self.cwd} && exec /fake/grok --sandbox workspace "
-            "--permission-mode bypassPermissions --no-memory --resume grok-sess-resume-rw-1",
+            browser_policy.resume(f"cd -- {self.cwd} && exec /fake/grok --sandbox workspace "
+            "--permission-mode bypassPermissions --no-memory --resume grok-sess-resume-rw-1", "grok", self.cwd),
         )
 
 

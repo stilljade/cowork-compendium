@@ -1,0 +1,13 @@
+[
+  "Google Chrome", "Google Chrome Beta", "Google Chrome Dev", "Google Chrome Canary",
+  "Google Chrome for Testing", "Google Chrome Headless Shell", "Chromium", "Chrome",
+  "google-chrome", "google-chrome-stable", "google-chrome-beta", "google-chrome-unstable",
+  "chromium-browser", "chrome-headless-shell", "chrome_headless_shell", "headless_shell",
+  "headless-shell", "chromedriver", "chrome-wrapper", "chrome-for-testing",
+  "Brave Browser", "Brave Browser Beta", "Brave Browser Nightly", "brave", "brave-browser",
+  "Microsoft Edge", "Microsoft Edge Beta", "Microsoft Edge Dev", "Microsoft Edge Canary",
+  "msedge", "msedgedriver", "microsoft-edge", "microsoft-edge-stable",
+  "Firefox", "Firefox Nightly", "Firefox Developer Edition", "firefox-bin", "geckodriver",
+  "Safari", "Safari Technology Preview", "safaridriver", "MiniBrowser", "Playwright",
+  "WebKitTestRunner", "Opera", "Vivaldi", "Arc", "Tor Browser", "DuckDuckGo"
+]

@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__, update_check
-from . import budget, dispatch, gate, monitor, quota, router, sessions, terminal as terminal_io
+from . import browser_policy, budget, dispatch, gate, monitor, quota, router, sessions, terminal as terminal_io
 from .pill import manager as pill_manager
 from .config import (
     DEEPSEEK_PATCH_DIR,
@@ -1821,6 +1821,10 @@ def _resume_preview(
         resume=True,
         resume_file=resume_file,
     )
+    worker = protocol
+    if protocol == "codex":
+        writable = meta["member"] == "codex_rw" or (not meta["member"] and meta["mode"] == "workspace-write")
+        worker = "codex_rw" if writable else "codex_ro"
     return {
         "ok": True,
         "task_id": normalized,
@@ -1828,7 +1832,7 @@ def _resume_preview(
         "protocol": protocol,
         "session_id": session_id,
         "cwd": cwd,
-        "command": command,
+        "command": browser_policy.resume(command, worker, cwd),
         "resume_file": str(resume_file) if resume_file is not None else record.get("session_file"),
         "dry_run": bool(dry_run),
     }
@@ -2328,8 +2332,18 @@ def _ui_payload(open_browser: bool) -> dict[str, Any]:
     health = _http_mcp_health()
     running = health["running"]
     opened = False
-    if open_browser and running and sys.platform == "darwin":
-        opened = subprocess.run(["open", url], check=False).returncode == 0
+    if open_browser and running:
+        script = (
+            'const task = await createTaskSpace("共事录控制台 " + Date.now());'
+            'const page = task.page("p1");'
+            f'await page.goto({json.dumps(url)});'
+            'await task.finish({keep: [page]});'
+            'console.log("COWORK_DASHBOARD_OPENED");'
+        )
+        response = dispatch.run_ego_browser(["nodejs"], stdin_text=script)
+        opened = not response.startswith("[ERROR]") and "COWORK_DASHBOARD_OPENED" in response.splitlines()
+        if not opened:
+            raise ValueError("EGO 无法打开控制台，请检查 ego-browser 连接")
     return {
         "ok": health["ok"] and (opened or not open_browser),
         "url": url, "running": running, "pid": health["pid"],

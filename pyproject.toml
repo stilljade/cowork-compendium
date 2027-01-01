@@ -23,3 +23,6 @@ where = ["src"]
 testpaths = ["tests"]
 pythonpath = ["src", "."]
 norecursedirs = ["archive", "dist", "state", "tasks", "runs", "tools/.venv", ".venv"]
+
+[tool.setuptools.package-data]
+cowork = ["browser_runtime/*.json", "browser_runtime/*.cjs", "browser_runtime/sitecustomize.py"]

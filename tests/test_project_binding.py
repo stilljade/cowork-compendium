@@ -163,8 +163,9 @@ class ProjectBindingTests(unittest.TestCase):
             self.assertNotIn('PYTHONPATH', kwargs['env'])
             self.assertNotIn('COWORK_ACTIVE_PM', kwargs['env'])
             self.assertFalse(kwargs.get('shell'))
-            calls.append(command)
-            return subprocess.CompletedProcess(command, int(command[0] == 'go'), '', '')
+            self.assertEqual(command[:3], verification.browser_policy.seatbelt([]))
+            calls.append(command[3:])
+            return subprocess.CompletedProcess(command, int(command[3] == 'go'), '', '')
         with patch.dict(os.environ, PYTHONPATH='hub', COWORK_ACTIVE_PM='codex'), \
                 patch.object(verification.subprocess, 'run', side_effect=execute):
             result = verification._external_check(self.project, [binding])

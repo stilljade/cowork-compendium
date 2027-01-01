@@ -353,11 +353,11 @@ class DispatchTests(unittest.TestCase):
                     continue
                 self.assertEqual(result, 'answer')
                 cmd = run.call_args.args[0]
-                self.assertEqual(cmd, [path,
+                self.assertEqual(cmd, dispatch.browser_policy.seatbelt([path,
                     '--profile', 'headless', '--patch', str(config.DEEPSEEK_PATCH_DIR / 'low.yml'),
                     '--patch', str(config.DEEPSEEK_PATCH_DIR / 'headless_slim.yml'),
                     '--permission-mode', 'read-only', '--json', '-',
-                ])
+                ]))
                 self.assertIn('task', run.call_args.kwargs['input'])
 
 

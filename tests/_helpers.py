@@ -17,6 +17,7 @@ def patch_unpaused_team(testcase: unittest.TestCase, *, pm=None, headless=False)
     Explicit `load_team(custom_path)` calls are left untouched so schema and
     custom-config tests continue to validate exact file contents.
     """
+    testcase.enterContext(patch.object(dispatch.host_dispatch, "protected_client", return_value=False))
     real_load = config.load_team
 
     def _unpaused_load(path=None):

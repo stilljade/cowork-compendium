@@ -266,6 +266,7 @@ class EndToEndTests(unittest.TestCase):
                 self.assertEqual(len(self.ledger.read_text(encoding='utf-8').splitlines()), 1)
 
     def test_real_dispatch_returns_block_and_allows_dialogue(self):
+        self.enterContext(mock.patch("cowork.host_dispatch.protected_client", return_value=False))
         fake = self.root / 'fake-agent'
         fake.write_text(
             "#!/usr/bin/env python3\n"

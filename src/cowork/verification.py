@@ -17,6 +17,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
+from . import browser_policy
 from .config import ROOT
 
 _TTL = 3600
@@ -322,7 +323,7 @@ def _run_verifier(root: Path, runner: str, command: list[str]) -> dict[str, Any]
             else:
                 command = [*command, str(output)]
         try:
-            result = subprocess.run(command, cwd=str(root), env=env, stdin=subprocess.DEVNULL,
+            result = subprocess.run(browser_policy.seatbelt(command), cwd=str(root), env=env, stdin=subprocess.DEVNULL,
                                     capture_output=True, text=True, errors='replace')
         except OSError as exc:
             raise ValueError(f'external {runner} verifier unavailable: {exc}') from exc

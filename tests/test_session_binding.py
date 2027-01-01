@@ -395,8 +395,10 @@ class BoundDispatchTests(unittest.TestCase):
             second_cmd[second_cmd.index("--conversation") + 1],
             "55555555-5555-4555-8555-555555555555",
         )
-        self.assertEqual(first_cmd[:5], ["/fake/agy", "--mode", "auto", "--sandbox", "--print"])
-        self.assertTrue(first_cmd[5].endswith("first" + dispatch._ANNOTATION_CONSTRAINT))
+        prefix = dispatch.browser_policy.seatbelt(["/fake/agy", "--mode", "auto", "--sandbox", "--print"])
+        self.assertEqual(first_cmd[:len(prefix)], prefix)
+        self.assertEqual(second_cmd[:len(prefix)], prefix)
+        self.assertTrue(first_cmd[len(prefix)].endswith("first" + dispatch._ANNOTATION_CONSTRAINT))
         binding = sessions.list_bindings()[0]
         self.assertEqual(binding["session_id"], "55555555-5555-4555-8555-555555555555")
         self.assertEqual(binding["turns"], 2)

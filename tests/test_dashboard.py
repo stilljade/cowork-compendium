@@ -600,12 +600,17 @@ class DashboardTests(unittest.TestCase):
         })
         health = dict(ok=True, running=True, pid=123, stale=False)
         with patch.object(cli, "_http_mcp_health", return_value=health), patch.object(sys, "platform", "darwin"), \
-                patch.object(subprocess, "run") as launch, contextlib.redirect_stdout(io.StringIO()) as output:
-            launch.return_value.returncode = 0
+                patch.object(cli.dispatch, "run_ego_browser") as launch, contextlib.redirect_stdout(io.StringIO()) as output:
+            launch.return_value = "COWORK_DASHBOARD_OPENED\n[finished]"
             self.assertEqual(cli.main(["ui", "--open", "--json"]), 0)
             result = json.loads(output.getvalue())
             self.assertTrue(result["opened"])
-            launch.assert_called_once_with(["open", result["url"]], check=False)
+            launch.assert_called_once()
+            self.assertEqual(launch.call_args.args[0], ["nodejs"])
+            self.assertIn(json.dumps(result["url"]), launch.call_args.kwargs["stdin_text"])
+            launch.return_value = "[ERROR] COWORK_DASHBOARD_OPENED"
+            with self.assertRaisesRegex(ValueError, "EGO"):
+                cli._ui_payload(True)
 
     def test_html_offline(self):
         html = Path(dashboard.__file__).with_suffix(".html").read_text(encoding="utf-8")

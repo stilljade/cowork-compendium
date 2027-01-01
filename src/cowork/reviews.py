@@ -25,7 +25,7 @@ from cowork.dispatch import (
     validate_cli_dispatch,
     validate_deepseek_dispatch,
 )
-from cowork import budget, quota, sessions
+from cowork import budget, host_dispatch, quota, sessions
 
 _JOB_KINDS = ("cli", "deepseek")
 _CLI_JOB_FIELDS = frozenset({
@@ -425,6 +425,12 @@ def start_job(kind: str, **request) -> dict:
         request.get("reviewer"), "dispatch_deepseek" if kind == "deepseek" else "cli_job", request.get("role"),
         request.get("allowed_tools"),
     )
+    if kind == "cli" and request.get("member") in ("codex_ro", "codex_rw"):
+        try:
+            if host_dispatch.protected_client():
+                return host_dispatch.forward("start_cli_job", request)
+        except Exception as exc:
+            return {"error": f"中台 Codex 后台派单未完成，请先核对任务状态，未回退本地启动：{exc}"}
     if request.get("review_scope") is not None or (role == "reviewer" and request.get("risk") == "high"):
         key = "prompt" if kind == "cli" else "task"
         try:

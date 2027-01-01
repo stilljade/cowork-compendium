@@ -383,7 +383,8 @@ class AWSQuickDispatchResumeTests(unittest.TestCase):
         self.assertIn("[session_id: conv-e2e-123]", second)
 
         first_cmd, second_cmd = commands
-        self.assertEqual(first_cmd[0], "/fake/aws-quick")
+        for cmd in commands:
+            self.assertEqual(cmd[:4], dispatch.browser_policy.seatbelt(["/fake/aws-quick"]))
         self.assertEqual(first_cmd[first_cmd.index("--mode") + 1], "balanced")
         self.assertEqual(first_cmd[first_cmd.index("--thinking") + 1], "medium")
         self.assertEqual(first_cmd.count("--json"), 1)

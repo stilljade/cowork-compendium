@@ -71,7 +71,8 @@
         "绑定键 = `(main_cli, main_session_id, worker, mode, project_root)`：同一主会话在同一项目反复派给同一 worker 时复用原生会话（Codex `exec resume <id>`、Claude `--resume <id>`）；切主会话时必须带新 `main_cli`/`main_session_id`（或重新 claim）以覆盖活动主会话，旧绑定休眠按最后使用时间满 14 天清理。",
         "新主会话可用 `manage.py sessions tasks` 查旧任务及其 worker 会话。用 `--task-id` 精确查询，或用 `--search` 按任务 ID 或简报标题搜索（忽略大小写）。`--since` 和 `--until` 按上海时间的更新日期筛选（YYYY-MM-DD，含当天），筛选条件可组合，`--limit` 限制返回记录数。找到任务 ID 后传给 `dispatch_cli(..., task_id=..., fresh_session=False)` 续接。",
         "会话按角色和 worker 读写变体分槽（如 `codex_ro` / `codex_rw`），同一绑定串行执行；同一任务按原生 session ID 续接。业务返修或额度节流引起模型或思考深度变化时，验证绑定后重建会话。续接失败时保留原任务会话并报告错误；绑定及 usage 指标落盘 `state/sessions/bindings.json`（`manage.py sessions status --json` 查看）。原生 resume 已接入 Codex（`exec resume`）、Claude（`--resume`）、Gemini Pi（Pi `--session`）与Antigravity（agy `--conversation`）；Gemini Pi/agy 的绑定派单结果末尾附 `[session_id: <id>]`（即终端/会话 ID），未接入原生续接的 worker 按一次性派单处理。同步与异步派单均禁止手传 `timeout_sec`，保持默认 `None`。长任务优先走异步 job。`fresh_session=True` 强制新会话；新 `task_id` 默认新建会话。上下文 token 用于观测，压缩由支持该功能的 worker CLI 原生处理，Cowork 不按固定 token 阈值重置或拒绝续接。**Gemini Pi硬约束**：派单必须传 `task_id`（同任务续调用同 id，新任务换 id 即默认新建会话）。正文创作（`novel_writing`）默认用 `gemini-pro` + `medium` 思考档。派单自动前置收敛提示，要求先产出最小可交付结果再深挖。",
-        "**默认原生非交互流与真实只读沙箱**：`dispatch_cli` / `dispatch_deepseek` / `start_cli_job` / `start_deepseek_job` 默认 `terminal=False`，不再每次弹可见终端：`codex_ro` 固定带 `--sandbox read-only`（`codex_rw` 为 `workspace-write`），`deepseek_ro`/`dispatch_deepseek` 固定 `--permission-mode read-only`（`deepseek_rw` 为 `workspace-write`），全量真实 usage 入账并写入 `state/monitor/events.jsonl`、`live.log` 与 `runs.json`；仅在显式传 `terminal=True` 时才走交互终端。若 `config/team.json` 的 `policies.require_visible_terminal` 显式改回 `true`，门禁仍会拦截 `terminal=False`。",
+        "**受管浏览器** 先读 `ego-browser skill`。只使用 ego-browser 或 EGO MCP。macOS 下派单、接管和验收的子进程受浏览器启动限制。",
+        "**默认原生非交互流与真实只读沙箱**：`dispatch_cli` / `dispatch_deepseek` / `start_cli_job` / `start_deepseek_job` 默认 `terminal=False`，不再每次弹可见终端：`codex_ro` 和 `codex_rw` 分别继承 `:read-only` 和 `:workspace` 权限并附加浏览器限制，`deepseek_ro`/`dispatch_deepseek` 固定 `--permission-mode read-only`（`deepseek_rw` 为 `workspace-write`），全量真实 usage 入账并写入 `state/monitor/events.jsonl`、`live.log` 与 `runs.json`；仅在显式传 `terminal=True` 时才走交互终端。若 `config/team.json` 的 `policies.require_visible_terminal` 显式改回 `true`，门禁仍会拦截 `terminal=False`。",
         "**实时监控与一键接管**：`manage.py monitor [--follow] [--open] [--active] [--limit 20] [--interval 1.0] [--dry-run] [--json]` 查看活跃/最近 run（含 queued_for_lock 等锁状态和 AGY 停滞提示、成员/角色/模式、耗时、最新进度、真实 token 与缓存率、接管命令）；`--open` 复用单个固定 tmux 监控窗 `cowork-monitor`（不重复弹窗）。`manage.py resume --task-id <id> [--member <m>] [--dry-run] [--json]` 校验原生会话文件/ID 后，用原生交互命令（`codex resume <sid>`、`deepseek --profile headless --permission-mode <read-only|workspace-write> --session-id <sid> -`、`pi --approve --session <file>`、`claude --resume <sid>`、`agy --resume <sid>`）在单个 macOS Terminal 窗口接管。"
       ]
     }
@@ -103,7 +104,7 @@
     "python3 -B manage.py pm export-thread --task-id <id> [--out <path>] [--json]  # 从任务卡与账本导出尝试、用量和验收意见",
     "python3 -B manage.py route --report --json  # 按任务查看首过率、平均返修轮次和每项交付的净输入",
     "python3 -B manage.py cleanup --dry-run --json  # 预览失效派单、终端与会话锁的清理范围",
-    "python3 -B manage.py ui [--open] [--json]  # 实时控制台 http://127.0.0.1:8765/dashboard，--open 在 macOS 打开浏览器",
+    "python3 -B manage.py ui [--open] [--json]  # 实时控制台 http://127.0.0.1:8765/dashboard，--open 使用 ego-browser 打开控制台",
     "python3 -B manage.py pill status --json  # 查看 macOS 原生顶部悬浮胶囊运行状态与二进制指纹",
     "python3 -B manage.py pill {start,stop,restart,build} [--json] [--force] [--foreground] [--server-url URL] [--expanded]  # 管理顶部胶囊生命周期（不安装 LaunchAgent）",
     "python3 -B manage.py monitor --json   # 活跃/最近派单监控快照（真实 token 与缓存率）",

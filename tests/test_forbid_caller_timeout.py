@@ -29,6 +29,7 @@ EXPECTED_TIMEOUT_POLICY_ERROR = (
 
 class ForbidCallerTimeoutPolicyTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.enterContext(patch("cowork.host_dispatch.protected_client", return_value=False))
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.state_root = Path(self.tmp.name)

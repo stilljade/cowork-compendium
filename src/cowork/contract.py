@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from . import config
+from . import browser_policy, config
 from .taxonomy import TASK_SPECS, TaskGroup, TaskKind, known_kinds
 
 _REVIEW = dict(required=True, cross_family=True, strict_version_binding=True)
@@ -160,7 +160,7 @@ def run_counterexamples(folder, phase):
             continue
         row = dict(name=item["name"], ok=False, returncode=None)
         try:
-            proc = subprocess.run(item["argv"], cwd=card["cwd"], timeout=item["timeout_sec"],
+            proc = subprocess.run(browser_policy.seatbelt(item["argv"]), cwd=card["cwd"], timeout=item["timeout_sec"],
                                   stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
             row.update(returncode=proc.returncode, ok=proc.returncode > 0 if before else proc.returncode == 0,
                        stdout=proc.stdout, stderr=proc.stderr)

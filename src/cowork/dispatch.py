@@ -33,7 +33,7 @@ from .taxonomy import (
     validate_model_capability,
     validate_prompt_budget,
 )
-from . import annotation_guard, budget, monitor, quota, sessions, terminal as terminal_io
+from . import annotation_guard, browser_policy, budget, host_dispatch, monitor, quota, sessions, terminal as terminal_io
 terminal = terminal_io
 from .adapters import (
     base as adapter_base,
@@ -72,6 +72,7 @@ _ANNOTATION_CONSTRAINT = (
     "prove empirically 在授权内实跑用户路径，给出预期、实见和证据。"
     "编译不能代替验收。修复要有反例，未验证须明示。复核发现违规即打回。"
     "获授权发布 npm 时同步 GitHub Release，标题用 v 加版本号，先中文后英文，仅最新正式版标 Latest。"
+    + browser_policy.RULE
 )
 
 
@@ -379,7 +380,7 @@ def _run_command(
     on_process_start: Callable[[int], None] | None = None,
 ) -> subprocess.CompletedProcess:
     """Run a CLI command in its own process group and clean up the whole tree on timeout."""
-    del terminal, terminal_label
+    command = browser_policy.worker(command, terminal_label)
     if on_stdout_line is not None:
         if subprocess.run is _REAL_SUBPROCESS_RUN:
             return _run_streaming_command(
@@ -2680,6 +2681,12 @@ def dispatch_cli(
     _budget_attempt_id: str | None = None,
 ) -> str:
     role = dispatch_role(member, task_kind, reviewer, "dispatch_cli", role, allowed_tools)
+    if member in ("codex_ro", "codex_rw") and not _background:
+        try:
+            if host_dispatch.protected_client():
+                return host_dispatch.forward("dispatch_cli", locals())
+        except Exception as exc:
+            return f"[ERROR] 中台 Codex 派单未完成，请先核对任务状态，未回退本地启动：{exc}"
     try:
         fresh_session, prompt = review_policy(role, risk, review_scope, fresh_session, prompt)
     except ValueError as exc:
@@ -3200,7 +3207,7 @@ def run_ego_browser(
     logger.info("run_ego_browser args=%s cwd=%s", list(args), cwd)
     try:
         result = subprocess.run(
-            cmd,
+            browser_policy.seatbelt(cmd),
             cwd=cwd,
             env=subprocess_env(),
             input=stdin_text,

@@ -569,6 +569,7 @@ class RunningTakeoverTests(unittest.TestCase):
         self.assertTrue(preview["running"] and preview["can_stop_and_takeover"])
         self.assertEqual((preview["source"], preview["attempt_id"], preview["pid"]), ("monitor", "a", proc.pid))
         self.assertIn("-s read-only", preview["command"])
+        self.assertIn("browser_policy.py", preview["command"])
         self.assertNotIn("workspace-write", preview["command"])
         with self.assertRaisesRegex(ValueError, "--stop-running"):
             cli.resume_task("task")
@@ -1076,8 +1077,9 @@ class DefaultHeadlessSandboxTests(unittest.TestCase):
             )
         self.assertEqual(result, "CODEX_OK")
         cmd = run.call_args.args[0]
-        self.assertIn("--sandbox", cmd)
-        self.assertEqual(cmd[cmd.index("--sandbox") + 1], "read-only")
+        self.assertIn('default_permissions="cowork_ego"', cmd)
+        self.assertIn('permissions.cowork_ego.extends=":read-only"', cmd)
+        self.assertNotIn("--sandbox", cmd)
         binding = sessions.list_bindings()[0]
         self.assertEqual(binding["usage_totals"]["input_tokens"], 25)
         self.assertEqual(binding["usage_totals"]["cached_input_tokens"], 7)
