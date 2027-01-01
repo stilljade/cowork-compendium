@@ -31,20 +31,13 @@ USAGE_DIR = STATE_DIR / "usage"
 LEDGER_FILE = USAGE_DIR / "ledger.jsonl"
 CHARS_PER_TOKEN = 4
 
-_BUDGET_KEYS = frozenset({
-    "enforce",
-    "daily_calls",
-    "daily_input_tokens",
-    "daily_output_tokens",
-    "member_daily_calls",
-    "member_daily_input_tokens",
-    "member_daily_output_tokens",
-})
+_GLOBAL_CAP_KEYS = ("daily_calls", "daily_input_tokens", "daily_output_tokens")
 _MEMBER_CAP_KEYS = frozenset({
     "member_daily_calls",
     "member_daily_input_tokens",
     "member_daily_output_tokens",
 })
+_BUDGET_KEYS = frozenset({"enforce", *_GLOBAL_CAP_KEYS, *_MEMBER_CAP_KEYS})
 
 
 def _now() -> float:
@@ -531,6 +524,15 @@ def _load_team_for(team: dict[str, Any] | None) -> dict[str, Any]:
     return load_team()
 
 
+def _has_active_budget_limits(team: dict[str, Any]) -> bool:
+    limits = team.get("budget")
+    if not isinstance(limits, dict) or limits.get("enforce") is False:
+        return False
+    return any(isinstance(limits.get(key), int) for key in _GLOBAL_CAP_KEYS) or any(
+        limits.get(key) for key in _MEMBER_CAP_KEYS
+    )
+
+
 def _enforce_limits(
     member: str,
     event: dict[str, Any],
@@ -652,6 +654,9 @@ def begin_dispatch(
         "cached": False,
     }
     with _ledger_lock() as path:
+        if source != "pm.current_session" and not _has_active_budget_limits(data):
+            _append_event(path, event)
+            return event["attempt_id"]
         events = _read_events(path)
         if source == "pm.current_session":
             attempts = [row for row in _merge_attempts(events) if row.get("task_id") == task_id and not row.get("cached")]
@@ -1089,7 +1094,7 @@ def validate_budget_config(budget: Any, members: dict[str, Any]) -> None:
         raise ValueError(f"budget: unknown keys {sorted(unknown)}")
     if "enforce" in budget and not isinstance(budget["enforce"], bool):
         raise ValueError("budget.enforce must be a boolean")
-    for key in ("daily_calls", "daily_input_tokens", "daily_output_tokens"):
+    for key in _GLOBAL_CAP_KEYS:
         if key in budget:
             value = budget[key]
             if value is not None and (type(value) is not int or value <= 0):
