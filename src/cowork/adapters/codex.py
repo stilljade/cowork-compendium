@@ -8,6 +8,7 @@ import shlex
 import stat
 from pathlib import Path
 
+from .. import quota
 from . import base
 from .base import (
     ProviderAdapter,
@@ -65,6 +66,11 @@ def headless_slim_flags(config_path: Path | None = None) -> list[str]:
     for name in _enabled_mcp_server_names(config_path):
         flags.extend(["-c", f"mcp_servers.{name}.enabled=false"])
     return flags
+
+
+def codex_service_tier_flags(service_tier: str | None = None) -> list[str]:
+    tier = service_tier if service_tier in ("default", "priority") else quota.get_member_speed_tier("codex")
+    return ["-c", f'service_tier="{tier}"']
 
 
 def codex_progress(stderr: str, prompt: str) -> str:
@@ -181,10 +187,16 @@ class CodexAdapter(ProviderAdapter):
         prompt: str,
         session_protocol: str | None = None,
     ) -> list[str]:
+        prefix_flags = list(headless_slim_flags())
+        if not any(
+            isinstance(flag, str) and "service_tier=" in flag
+            for flag in flags
+        ):
+            prefix_flags.extend(codex_service_tier_flags())
         return super().assemble_command(
             executable=executable,
             base_args=base_args,
-            flags=headless_slim_flags() + list(flags),
+            flags=prefix_flags + list(flags),
             session_flags=session_flags,
             prompt=prompt,
             session_protocol=session_protocol,
@@ -293,6 +305,7 @@ class CodexAdapter(ProviderAdapter):
             args.extend(["-m", model])
         if isinstance(effort, str) and effort:
             args.extend(["-c", f'model_reasoning_effort="{effort}"'])
+        args.extend(codex_service_tier_flags())
         if resume:
             base.sessions_module.validate_session_id(session_id)
             args.extend(["resume", session_id])

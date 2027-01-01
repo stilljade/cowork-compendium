@@ -148,6 +148,7 @@ def status(main_cli: str | None = None, main_session_id: str | None = None) -> d
     dynamic_low = quota_snap.get("low_quota") if isinstance(quota_snap.get("low_quota"), dict) else {}
     member_modes = quota_snap.get("member_modes") if isinstance(quota_snap.get("member_modes"), dict) else {}
     dynamic_paused = quota_snap.get("paused_members") if isinstance(quota_snap.get("paused_members"), dict) else {}
+    speed_tiers = quota_snap.get("speed_tiers") if isinstance(quota_snap.get("speed_tiers"), dict) else {}
     entry = resolve_main_cli(main_cli, main_session_id)
     active_pm = resolve_active_pm(team, main_cli=entry, required=False)
     paused_map = quota.effective_paused_members(team, dynamic_paused=dynamic_paused, active_pm=active_pm)
@@ -179,6 +180,17 @@ def status(main_cli: str | None = None, main_session_id: str | None = None) -> d
                         "fallback_mode": pm_slot.get("fallback_mode", "pm_only"),
                     }
                 members_availability[ident]["active_mode"] = active_entry
+    codex_speed_record = speed_tiers.get("codex") if isinstance(speed_tiers.get("codex"), dict) else None
+    if isinstance(codex_speed_record, dict) and codex_speed_record.get("tier") == "priority":
+        codex_speed_entry: dict[str, Any] = {
+            "tier": "priority",
+            "reset_at": codex_speed_record.get("reset_at"),
+            "fallback_tier": codex_speed_record.get("fallback_tier", "default"),
+        }
+    else:
+        codex_speed_entry = {"tier": "default", "reset_at": None, "fallback_tier": "default"}
+    if "codex" in members_availability:
+        members_availability["codex"]["speed_tier"] = codex_speed_entry
     routing_live = quota.live_routing(team, availability=members_availability)
     review_live = quota.live_review_candidates(team, availability=members_availability)
     _, pm_direct_mode = (
@@ -220,6 +232,7 @@ def status(main_cli: str | None = None, main_session_id: str | None = None) -> d
         "locks": {},
         "quota_cooldowns": active_cooldowns,
         "member_modes": member_modes,
+        "speed_tiers": speed_tiers,
     }
 
 
@@ -1258,7 +1271,8 @@ def _build_gate_parser() -> Parser:
 def _build_quota_parser() -> Parser:
     parser = Parser(prog="cowork quota", description="Manage quota limits and member availability.")
     sub = parser.add_subparsers(dest="command", required=True, parser_class=Parser)
-    sub.add_parser("status", help="Show current quota settings")
+    status_parser = sub.add_parser("status", help="Show current quota settings")
+    status_parser.add_argument("--json", action="store_true")
     set_parser = sub.add_parser("set", help="Set a cooldown until the reset time")
     set_parser.add_argument("--member", required=True)
     set_parser.add_argument("--reset-at", required=True)
@@ -1279,6 +1293,16 @@ def _build_quota_parser() -> Parser:
     mode_parser.add_argument("--reason", default="")
     clear_mode_parser = sub.add_parser("clear-mode", help="Clear a mode override")
     clear_mode_parser.add_argument("--member", required=True, help="Member ID, or all to clear all quality overrides")
+    speed_parser = sub.add_parser("speed", help="Set Codex service tier (default or priority)")
+    speed_parser.add_argument("--member", required=True)
+    speed_parser.add_argument("--tier", required=True, choices=quota.SPEED_TIERS)
+    speed_parser.add_argument("--duration", default=None)
+    speed_parser.add_argument("--reset-at", default=None)
+    speed_parser.add_argument("--reason", default="")
+    speed_parser.add_argument("--json", action="store_true")
+    clear_speed_parser = sub.add_parser("clear-speed", help="Clear a Codex speed tier override")
+    clear_speed_parser.add_argument("--member", required=True)
+    clear_speed_parser.add_argument("--json", action="store_true")
     pause_parser = sub.add_parser("pause", help="Pause a member")
     pause_parser.add_argument("--member", required=True, help="Member ID, variant, alias, or display name")
     pause_parser.add_argument("--reason", default="", help="Reason for pausing the member")
@@ -1299,6 +1323,7 @@ def quota_main(argv: list[str] | None = None) -> int:
     try:
         args = vars(_QUOTA_PARSER.parse_args(argv))
         command = args.pop("command")
+        args.pop("json", None)
         if command == "status":
             result = quota.list_cooldowns()
         elif command == "set":
@@ -1311,6 +1336,10 @@ def quota_main(argv: list[str] | None = None) -> int:
             result = quota.clear_low_quota(**args)
         elif command == "mode":
             result = quota.set_member_mode(**args)
+        elif command == "speed":
+            result = quota.set_member_speed_tier(**args)
+        elif command == "clear-speed":
+            result = quota.clear_member_speed_tier(**args)
         elif command == "pause":
             result = quota.pause_member(**args)
         elif command == "resume":
@@ -2739,7 +2768,7 @@ def main(argv: list[str] | None = None) -> int:
                            help="Treat attempts running longer than this many hours as stale (default: 2)")
             p.add_argument("--dry-run", action="store_true", help="Count items without removing them")
     sub.add_parser("gate", add_help=False, help="Validate roles, dispatches, reviews, and deliveries")
-    sub.add_parser("quota", add_help=False, help="Manage cooldowns, low quotas, modes, and availability")
+    sub.add_parser("quota", add_help=False, help="Manage cooldowns, low quotas, modes, speed tiers, and availability")
     sub.add_parser("member", add_help=False, help="Enable or pause team members")
     sub.add_parser("sessions", add_help=False, help="Manage main and worker sessions")
     sub.add_parser("pill", add_help=False, help="Manage the native macOS status pill")

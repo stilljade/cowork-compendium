@@ -465,6 +465,8 @@ AGY_MODE_PRESETS: dict[str, dict[str, Any]] = MEMBER_MODE_PRESETS["agy_worker"]
 QUALITY_MODES: tuple[str, ...] = ("cost_effective", "high_quality")
 ACTIVE_QUALITY_MODES = QUALITY_MODES[1:]
 PM_DIRECT_AUTHOR_MODES: tuple[str, ...] = ("pm_only", "direct_author")
+SPEED_TIERS: tuple[str, ...] = ("default", "priority")
+SPEED_TIER_MEMBERS: tuple[str, ...] = ("codex",)
 
 _DURATION_RE = re.compile(
     r"^\s*(?:(\d+)\s*d)?\s*(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?\s*$",
@@ -551,12 +553,12 @@ def parse_reset_at(value: str, *, now: datetime | None = None) -> datetime:
 
 def _load_full_state(
     target: Path,
-) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
     target = _path(target)
     try:
         fd = os.open(target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except FileNotFoundError:
-        return {}, {}, {}, {}
+        return {}, {}, {}, {}, {}
     try:
         with os.fdopen(fd, "r", encoding="utf-8") as stream:
             data = json.load(stream)
@@ -570,6 +572,7 @@ def _load_full_state(
         or not isinstance(data.get("low_quota", {}), dict)
         or not isinstance(data.get("member_modes", {}), dict)
         or not isinstance(data.get("paused_members", {}), dict)
+        or not isinstance(data.get("speed_tiers", {}), dict)
     ):
         raise ValueError(f"额度文件格式无效: {target}")
     return (
@@ -577,11 +580,12 @@ def _load_full_state(
         data.get("low_quota", {}),
         data.get("member_modes", {}),
         data.get("paused_members", {}),
+        data.get("speed_tiers", {}),
     )
 
 
 def _load_state(target: Path) -> tuple[dict[str, Any], dict[str, Any]]:
-    cooldowns, low_quota, _, _ = _load_full_state(target)
+    cooldowns, low_quota, _, _, _ = _load_full_state(target)
     return cooldowns, low_quota
 
 
@@ -591,10 +595,16 @@ def _write_full_state(
     low_quota: dict[str, Any] | None = None,
     member_modes: dict[str, Any] | None = None,
     paused_members: dict[str, Any] | None = None,
+    speed_tiers: dict[str, Any] | None = None,
 ) -> None:
     target = _path(target)
     if _is_test_runner_unisolated(target):
         raise ValueError("测试不得写入中台实际额度文件")
+    if speed_tiers is None:
+        try:
+            _, _, _, _, speed_tiers = _load_full_state(target)
+        except (FileNotFoundError, OSError, ValueError):
+            speed_tiers = {}
     payload: dict[str, Any] = {"cooldowns": cooldowns}
     if low_quota:
         payload["low_quota"] = low_quota
@@ -602,6 +612,8 @@ def _write_full_state(
         payload["member_modes"] = member_modes
     if paused_members:
         payload["paused_members"] = paused_members
+    if speed_tiers:
+        payload["speed_tiers"] = speed_tiers
     dirfd = os.open(target.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
     try:
         try:
@@ -647,14 +659,16 @@ def _write_state(
     low_quota: dict[str, Any] | None = None,
     member_modes: Any = _KEEP,
     paused_members: Any = _KEEP,
+    speed_tiers: Any = _KEEP,
 ) -> None:
     existing_modes: dict[str, Any] = {}
     existing_paused: dict[str, Any] = {}
-    if member_modes is _KEEP or paused_members is _KEEP:
+    existing_speed: dict[str, Any] = {}
+    if member_modes is _KEEP or paused_members is _KEEP or speed_tiers is _KEEP:
         try:
-            _, _, existing_modes, existing_paused = _load_full_state(target)
+            _, _, existing_modes, existing_paused, existing_speed = _load_full_state(target)
         except (FileNotFoundError, ValueError):
-            existing_modes, existing_paused = {}, {}
+            existing_modes, existing_paused, existing_speed = {}, {}, {}
     if member_modes is _KEEP:
         modes_to_write: dict[str, Any] | None = existing_modes or None
     else:
@@ -663,15 +677,22 @@ def _write_state(
         paused_to_write: dict[str, Any] | None = existing_paused or None
     else:
         paused_to_write = paused_members if isinstance(paused_members, dict) and paused_members else None
-    _write_full_state(target, cooldowns, low_quota, modes_to_write, paused_to_write)
+    if speed_tiers is _KEEP:
+        speed_to_write: dict[str, Any] | None = existing_speed
+    else:
+        speed_to_write = speed_tiers if isinstance(speed_tiers, dict) else None
+    _write_full_state(target, cooldowns, low_quota, modes_to_write, paused_to_write, speed_to_write)
 
 
 def _write(target: Path, records: dict[str, Any]) -> None:
     try:
-        _, existing_low, existing_modes, existing_paused = _load_full_state(target)
+        _, existing_low, existing_modes, existing_paused, existing_speed = _load_full_state(target)
     except (FileNotFoundError, ValueError):
-        existing_low, existing_modes, existing_paused = {}, {}, {}
-    _write_full_state(target, records, existing_low or None, existing_modes or None, existing_paused or None)
+        existing_low, existing_modes, existing_paused, existing_speed = {}, {}, {}, {}
+    _write_full_state(
+        target, records, existing_low or None, existing_modes or None,
+        existing_paused or None, existing_speed,
+    )
 
 
 def _reset(record: Any, current: datetime) -> datetime | None:
@@ -886,6 +907,167 @@ def _filter_member_modes(records: dict[str, Any], current: datetime) -> tuple[di
     return active, discarded
 
 
+def _filter_speed_tiers(records: Any, current: datetime) -> tuple[dict[str, Any], list[str]]:
+    if not isinstance(records, Mapping):
+        return {}, []
+    active: dict[str, Any] = {}
+    discarded: list[str] = []
+    for member, record in records.items():
+        if not isinstance(member, str) or not member.strip() or not isinstance(record, Mapping):
+            discarded.append(str(member))
+            continue
+        if record.get("tier") not in SPEED_TIERS:
+            discarded.append(member)
+            continue
+        reset = _reset(dict(record), current)
+        if reset is None or reset <= current:
+            discarded.append(member)
+            continue
+        active[member] = dict(record)
+    return active, discarded
+
+
+def _resolve_speed_tier_member(member: str, team: dict[str, Any] | None) -> str:
+    canonical = _canonical(member, team)
+    if canonical not in SPEED_TIER_MEMBERS:
+        raise ValueError(
+            f"成员 {member!r} ({canonical!r}) 不支持速度档位切换"
+            f"（可切换成员: {list(SPEED_TIER_MEMBERS)}）"
+        )
+    return canonical
+
+
+def active_speed_tiers(
+    *,
+    path: Path | None = None,
+    now: datetime | None = None,
+) -> dict[str, dict[str, Any]]:
+    current = _now(now)
+    target = _path(path)
+    with _read_lock(target):
+        _, _, _, _, speed_records = _load_full_state(target)
+    active, _ = _filter_speed_tiers(speed_records, current)
+    return active
+
+
+def get_member_speed_tier(
+    member: str,
+    *,
+    path: Path | None = None,
+    now: datetime | None = None,
+    team: dict[str, Any] | None = None,
+) -> str:
+    if _is_test_runner_unisolated(path):
+        return "default"
+    try:
+        canonical = _canonical(member, team)
+    except ValueError:
+        return "default"
+    if canonical not in SPEED_TIER_MEMBERS:
+        return "default"
+    record = active_speed_tiers(path=path, now=now).get(canonical)
+    if isinstance(record, dict) and record.get("tier") == "priority":
+        return "priority"
+    return "default"
+
+
+def clear_member_speed_tier(
+    member: str,
+    *,
+    path: Path | None = None,
+    now: datetime | None = None,
+    team: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    canonical = _resolve_speed_tier_member(member, team)
+    target = _path(path)
+    with _locked(target):
+        cooldowns, low_records, mode_records, paused_records, speed_records = _load_full_state(target)
+        removed = speed_records.pop(canonical, None) is not None
+        if removed:
+            current = _now(now)
+            cooldowns = {
+                key: record for key, record in cooldowns.items()
+                if (reset := _reset(record, current)) is not None and reset > current
+            }
+            low_records, _ = _filter_low_quota(low_records, current)
+            mode_records, _ = _filter_member_modes(mode_records, current)
+            paused_records = _filter_paused_members(paused_records)
+            speed_records, _ = _filter_speed_tiers(speed_records, current)
+            _write_full_state(
+                target, cooldowns, low_records, mode_records, paused_records, speed_records,
+            )
+    return {"ok": True, "member": canonical, "removed": removed}
+
+
+def set_member_speed_tier(
+    member: str,
+    tier: str,
+    *,
+    reset_at: str | datetime | None = None,
+    duration: str | None = None,
+    reason: str = "",
+    path: Path | None = None,
+    now: datetime | None = None,
+    team: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    canonical = _resolve_speed_tier_member(member, team)
+    if not isinstance(tier, str) or tier.strip() not in SPEED_TIERS:
+        raise ValueError(f"不支持的速度档位: {tier!r}，允许值: {list(SPEED_TIERS)}")
+    norm_tier = tier.strip()
+    if norm_tier == "default":
+        cleared = clear_member_speed_tier(canonical, path=path, now=now, team=team)
+        return {
+            "ok": True,
+            "member": canonical,
+            "tier": "default",
+            "fallback_tier": "default",
+            "reset_at": None,
+            "removed": cleared["removed"],
+        }
+    current = _now(now)
+    has_reset = reset_at is not None and (not isinstance(reset_at, str) or bool(reset_at.strip()))
+    has_duration = duration is not None and (not isinstance(duration, str) or bool(duration.strip()))
+    if has_reset and has_duration:
+        raise ValueError("reset_at 与 duration 不能同时指定")
+    if not has_reset and not has_duration:
+        raise ValueError("priority 速度档必须指定 reset_at 或 duration 以确保到期自动恢复")
+    if has_duration:
+        if not isinstance(duration, str):
+            raise ValueError("duration 必须是字符串（如 2d21h, 3h30m, 45m）")
+        reset_dt = current + parse_duration(duration)
+    else:
+        reset_dt = parse_reset_at(reset_at, now=current) if isinstance(reset_at, str) else reset_at
+        if not isinstance(reset_dt, datetime):
+            raise ValueError("reset_at 必须是日期时间或 ISO-8601 字符串")
+        if reset_dt.tzinfo is None:
+            reset_dt = reset_dt.replace(tzinfo=current.tzinfo)
+        if reset_dt <= current:
+            raise ValueError("重置时间已过；如需次日请显式传入日期")
+    target = _path(path)
+    with _locked(target):
+        cooldowns, low_records, mode_records, paused_records, speed_records = _load_full_state(target)
+        cooldowns = {
+            key: record for key, record in cooldowns.items()
+            if (reset := _reset(record, current)) is not None and reset > current
+        }
+        low_records, _ = _filter_low_quota(low_records, current)
+        mode_records, _ = _filter_member_modes(mode_records, current)
+        paused_records = _filter_paused_members(paused_records)
+        speed_records, _ = _filter_speed_tiers(speed_records, current)
+        record = {
+            "tier": norm_tier,
+            "reset_at": reset_dt.isoformat(),
+            "fallback_tier": "default",
+            "reason": str(reason).strip(),
+            "recorded_at": current.isoformat(),
+        }
+        speed_records[canonical] = record
+        _write_full_state(
+            target, cooldowns, low_records, mode_records, paused_records, speed_records,
+        )
+    return {"ok": True, "member": canonical, **record}
+
+
 def set_cooldown(member: str, reset_at: str, reason: str = "", *, path: Path | None = None,
                  now: datetime | None = None, team: dict[str, Any] | None = None) -> dict[str, Any]:
     current = _now(now)
@@ -899,16 +1081,17 @@ def set_cooldown(member: str, reset_at: str, reason: str = "", *, path: Path | N
         raise ValueError("重置时间已过；如需次日请显式传入日期")
     target = _path(path)
     with _locked(target):
-        records, low_records, mode_records, paused_records = _load_full_state(target)
+        records, low_records, mode_records, paused_records, speed_records = _load_full_state(target)
         records = {key: record for key, record in records.items()
                    if (r := _reset(record, current)) is not None and r > current}
         low_records, _ = _filter_low_quota(low_records, current)
         mode_records, _ = _filter_member_modes(mode_records, current)
         paused_records = _filter_paused_members(paused_records)
+        speed_records, _ = _filter_speed_tiers(speed_records, current)
         result = {"ok": True, "member": canonical, "reset_at": reset.isoformat(),
                   "reason": str(reason), "recorded_at": current.isoformat()}
         records[canonical] = {k: result[k] for k in ("reset_at", "reason", "recorded_at")}
-        _write_full_state(target, records, low_records, mode_records, paused_records)
+        _write_full_state(target, records, low_records, mode_records, paused_records, speed_records)
     return result
 
 
@@ -917,7 +1100,7 @@ def clear_cooldown(member: str, *, path: Path | None = None, now: datetime | Non
     canonical = _canonical(member, team)
     target = _path(path)
     with _locked(target):
-        records, low_records, mode_records, paused_records = _load_full_state(target)
+        records, low_records, mode_records, paused_records, speed_records = _load_full_state(target)
         removed = records.pop(canonical, None) is not None
         if removed:
             current = _now(now)
@@ -926,7 +1109,8 @@ def clear_cooldown(member: str, *, path: Path | None = None, now: datetime | Non
             low_records, _ = _filter_low_quota(low_records, current)
             mode_records, _ = _filter_member_modes(mode_records, current)
             paused_records = _filter_paused_members(paused_records)
-            _write_full_state(target, records, low_records, mode_records, paused_records)
+            speed_records, _ = _filter_speed_tiers(speed_records, current)
+            _write_full_state(target, records, low_records, mode_records, paused_records, speed_records)
     return {"ok": True, "member": canonical, "removed": removed}
 
 
@@ -947,16 +1131,17 @@ def set_low_quota(member: str, reason: str = "", *, reset_at: str | datetime | N
         reset_iso = reset.isoformat()
     target = _path(path)
     with _locked(target):
-        cooldowns, low_records, mode_records, paused_records = _load_full_state(target)
+        cooldowns, low_records, mode_records, paused_records, speed_records = _load_full_state(target)
         cooldowns = {key: record for key, record in cooldowns.items()
                      if (r := _reset(record, current)) is not None and r > current}
         low_records, _ = _filter_low_quota(low_records, current)
         mode_records, _ = _filter_member_modes(mode_records, current)
         paused_records = _filter_paused_members(paused_records)
+        speed_records, _ = _filter_speed_tiers(speed_records, current)
         result = {"ok": True, "member": canonical, "reason": str(reason).strip(),
                   "reset_at": reset_iso, "recorded_at": current.isoformat()}
         low_records[canonical] = {k: result[k] for k in ("reason", "reset_at", "recorded_at")}
-        _write_full_state(target, cooldowns, low_records, mode_records, paused_records)
+        _write_full_state(target, cooldowns, low_records, mode_records, paused_records, speed_records)
     return result
 
 
@@ -965,7 +1150,7 @@ def clear_low_quota(member: str, *, path: Path | None = None, now: datetime | No
     canonical = _canonical(member, team)
     target = _path(path)
     with _locked(target):
-        cooldowns, low_records, mode_records, paused_records = _load_full_state(target)
+        cooldowns, low_records, mode_records, paused_records, speed_records = _load_full_state(target)
         removed = low_records.pop(canonical, None) is not None
         if removed:
             current = _now(now)
@@ -974,7 +1159,8 @@ def clear_low_quota(member: str, *, path: Path | None = None, now: datetime | No
             low_records, _ = _filter_low_quota(low_records, current)
             mode_records, _ = _filter_member_modes(mode_records, current)
             paused_records = _filter_paused_members(paused_records)
-            _write_full_state(target, cooldowns, low_records, mode_records, paused_records)
+            speed_records, _ = _filter_speed_tiers(speed_records, current)
+            _write_full_state(target, cooldowns, low_records, mode_records, paused_records, speed_records)
     return {"ok": True, "member": canonical, "removed": removed}
 
 
@@ -983,7 +1169,7 @@ def list_low_quota(*, path: Path | None = None, now: datetime | None = None, pru
     target = _path(path)
     guard = _locked(target) if prune else _read_lock(target)
     with guard:
-        cooldowns, low_records, mode_records, paused_records = _load_full_state(target)
+        cooldowns, low_records, mode_records, paused_records, speed_records = _load_full_state(target)
         active, discarded = _filter_low_quota(low_records, current)
         if prune and discarded:
             cooldowns = {key: record for key, record in cooldowns.items()
@@ -991,7 +1177,9 @@ def list_low_quota(*, path: Path | None = None, now: datetime | None = None, pru
             active_modes, _ = _filter_member_modes(mode_records, current)
             unisolated = _is_test_runner_unisolated(path)
             paused_to_persist = paused_records if unisolated else _filter_paused_members(paused_records)
-            _write_full_state(target, cooldowns, active, active_modes, paused_to_persist)
+            active_speed, _ = _filter_speed_tiers(speed_records, current)
+            speed_to_persist = speed_records if unisolated else active_speed
+            _write_full_state(target, cooldowns, active, active_modes, paused_to_persist, speed_to_persist)
     return {"ok": True, "path": str(target), "active": active,
             "expired_pruned": discarded if prune else []}
 
@@ -1004,7 +1192,7 @@ def _clear_all_quality_modes(
     current = _now(now)
     target = _path(path)
     with _locked(target):
-        cooldowns, low_records, raw_mode_records, paused_records = _load_full_state(target)
+        cooldowns, low_records, raw_mode_records, paused_records, speed_records = _load_full_state(target)
         active_modes, discarded_modes = _filter_member_modes(raw_mode_records, current)
         cleared_members: list[str] = []
         next_modes: dict[str, Any] = {}
@@ -1022,7 +1210,8 @@ def _clear_all_quality_modes(
             }
             low_records, _ = _filter_low_quota(low_records, current)
             paused_clean = _filter_paused_members(paused_records)
-            _write_full_state(target, cooldowns, low_records, next_modes, paused_clean)
+            speed_clean, _ = _filter_speed_tiers(speed_records, current)
+            _write_full_state(target, cooldowns, low_records, next_modes, paused_clean, speed_clean)
     return {
         "ok": True,
         "member": "all",
@@ -1127,7 +1316,7 @@ def set_member_mode(
             raise ValueError("重置时间已过；如需次日请显式传入日期")
     target = _path(path)
     with _locked(target):
-        cooldowns, low_records, mode_records, paused_records = _load_full_state(target)
+        cooldowns, low_records, mode_records, paused_records, speed_records = _load_full_state(target)
         cooldowns = {
             key: record for key, record in cooldowns.items()
             if (r := _reset(record, current)) is not None and r > current
@@ -1135,6 +1324,7 @@ def set_member_mode(
         low_records, _ = _filter_low_quota(low_records, current)
         mode_records, _ = _filter_member_modes(mode_records, current)
         paused_records = _filter_paused_members(paused_records)
+        speed_records, _ = _filter_speed_tiers(speed_records, current)
         result = {
             "ok": True,
             "member": canonical,
@@ -1155,7 +1345,7 @@ def set_member_mode(
             composed = _compose_member_mode_record(existing_q, new_slot)
         assert composed is not None
         mode_records[canonical] = composed
-        _write_full_state(target, cooldowns, low_records, mode_records, paused_records)
+        _write_full_state(target, cooldowns, low_records, mode_records, paused_records, speed_records)
     return result
 
 
@@ -1175,7 +1365,7 @@ def clear_member_mode(
     q_slot: dict[str, Any] | None = None
     pm_slot: dict[str, Any] | None = None
     with _locked(target):
-        cooldowns, low_records, mode_records, paused_records = _load_full_state(target)
+        cooldowns, low_records, mode_records, paused_records, speed_records = _load_full_state(target)
         existing = mode_records.get(canonical)
         q_slot, pm_slot = _extract_member_mode_slots(canonical, existing)
         if only_mode in QUALITY_MODES:
@@ -1209,7 +1399,8 @@ def clear_member_mode(
             low_records, _ = _filter_low_quota(low_records, current)
             mode_records, _ = _filter_member_modes(mode_records, current)
             paused_records = _filter_paused_members(paused_records)
-            _write_full_state(target, cooldowns, low_records, mode_records, paused_records)
+            speed_records, _ = _filter_speed_tiers(speed_records, current)
+            _write_full_state(target, cooldowns, low_records, mode_records, paused_records, speed_records)
     if only_mode == "direct_author" or (only_mode is None and pm_slot is not None and q_slot is None):
         cleared_mode = "pm_only"
     elif only_mode in QUALITY_MODES or canonical in MEMBER_MODE_PRESETS:
@@ -1231,7 +1422,7 @@ def list_member_modes(
     target = _path(path)
     guard = _locked(target) if prune else _read_lock(target)
     with guard:
-        cooldowns, low_records, mode_records, paused_records = _load_full_state(target)
+        cooldowns, low_records, mode_records, paused_records, speed_records = _load_full_state(target)
         active, discarded = _filter_member_modes(mode_records, current)
         if prune and discarded:
             cooldowns = {
@@ -1241,7 +1432,9 @@ def list_member_modes(
             active_low, _ = _filter_low_quota(low_records, current)
             unisolated = _is_test_runner_unisolated(path)
             paused_to_persist = paused_records if unisolated else _filter_paused_members(paused_records)
-            _write_full_state(target, cooldowns, active_low, active, paused_to_persist)
+            active_speed, _ = _filter_speed_tiers(speed_records, current)
+            speed_to_persist = speed_records if unisolated else active_speed
+            _write_full_state(target, cooldowns, active_low, active, paused_to_persist, speed_to_persist)
     return {
         "ok": True,
         "path": str(target),
@@ -1518,7 +1711,7 @@ def list_cooldowns(*, path: Path | None = None, now: datetime | None = None, pru
     unisolated_test = _is_test_runner_unisolated(path)
     guard = _locked(target) if prune else _read_lock(target)
     with guard:
-        records, low_records, mode_records, paused_records = _load_full_state(target)
+        records, low_records, mode_records, paused_records, speed_records = _load_full_state(target)
         active: dict[str, Any] = {}
         discarded: list[str] = []
         for member, record in records.items():
@@ -1530,19 +1723,25 @@ def list_cooldowns(*, path: Path | None = None, now: datetime | None = None, pru
         active_low, discarded_low = _filter_low_quota(low_records, current)
         active_modes, discarded_modes = _filter_member_modes(mode_records, current)
         active_paused = _filter_paused_members(paused_records)
+        active_speed, discarded_speed = _filter_speed_tiers(speed_records, current)
         dirty_paused = len(active_paused) != len(paused_records)
         if prune and (
             discarded
             or discarded_low
+            or discarded_speed
             or ((discarded_modes or dirty_paused) and not unisolated_test)
         ):
             modes_to_persist = mode_records if unisolated_test else active_modes
             paused_to_persist = paused_records if unisolated_test else active_paused
-            _write_full_state(target, active, active_low, modes_to_persist, paused_to_persist)
+            speed_to_persist = speed_records if unisolated_test else active_speed
+            _write_full_state(
+                target, active, active_low, modes_to_persist, paused_to_persist, speed_to_persist,
+            )
     return {"ok": True, "path": str(target), "active": active,
             "low_quota": active_low,
             "member_modes": {} if unisolated_test else active_modes,
             "paused_members": {} if unisolated_test else active_paused,
+            "speed_tiers": {} if unisolated_test else active_speed,
             "expired_pruned": discarded if prune else [],
             "low_quota_expired_pruned": discarded_low if prune else []}
 
@@ -1656,7 +1855,7 @@ def _apply_member_pause(
 
     target = _path(path)
     with _locked(target):
-        cooldowns, low_records, mode_records, raw_paused = _load_full_state(target)
+        cooldowns, low_records, mode_records, raw_paused, speed_records = _load_full_state(target)
         paused_records = _filter_paused_members(raw_paused)
         prev_map = effective_paused_members(resolved_team, dynamic_paused=paused_records)
         previous_paused = canonical in prev_map
@@ -1677,6 +1876,7 @@ def _apply_member_pause(
         }
         low_records, _ = _filter_low_quota(low_records, current)
         mode_records, _ = _filter_member_modes(mode_records, current)
+        speed_records, _ = _filter_speed_tiers(speed_records, current)
 
         static_paused = bool(member_cfg.get("paused") is True)
         clean_reason = str(reason).strip() if target_paused else ""
@@ -1693,7 +1893,7 @@ def _apply_member_pause(
             source = "dynamic"
             effective_reason = clean_reason
 
-        _write_full_state(target, cooldowns, low_records, mode_records, paused_records)
+        _write_full_state(target, cooldowns, low_records, mode_records, paused_records, speed_records)
 
     return {
         "ok": True,

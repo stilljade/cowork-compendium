@@ -142,6 +142,7 @@ class HeadlessCommandTests(AdapterTestBase):
         expected = CODEX_FEATURE_FLAGS + [
             "-c", "mcp_servers.alpha_tools.enabled=false",
             "-c", "mcp_servers.zulu-tools.enabled=false",
+            "-c", 'service_tier="default"',
         ]
         model_flags = ["-m", "gpt-5", "-c", 'model_reasoning_effort="medium"']
         session_id = "11111111-1111-4111-8111-111111111111"
