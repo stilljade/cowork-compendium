@@ -71,6 +71,7 @@ _ANNOTATION_CONSTRAINT = (
     "be empirical 用一手证据检验假设。"
     "prove empirically 在授权内实跑用户路径，给出预期、实见和证据。"
     "编译不能代替验收。修复要有反例，未验证须明示。复核发现违规即打回。"
+    "获授权发布 npm 时同步 GitHub Release，标题用 v 加版本号，先中文后英文，仅最新正式版标 Latest。"
 )
 
 

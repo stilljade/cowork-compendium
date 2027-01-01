@@ -307,6 +307,7 @@ class StandardPromptTests(unittest.TestCase):
         self.assertEqual(suffix.count(dispatch._ANNOTATION_CONSTRAINT_MARKER), 1)
         self.assertEqual(suffix.count("be empirical"), 1)
         self.assertEqual(suffix.count("prove empirically"), 1)
+        self.assertEqual(suffix.count("同步 GitHub Release"), 1)
         self.assertLess(suffix.index("be empirical"), suffix.index("prove empirically"))
         self.assertLessEqual(len(re.findall(r"[\u4e00-\u9fff]", suffix)), 170)
 

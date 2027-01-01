@@ -20,7 +20,7 @@ class DynamicPMTests(unittest.TestCase):
         os.environ.pop('COWORK_ACTIVE_PM', None)
         self.active = self.enterContext(patch.object(sessions, 'get_active_main', return_value=None))
         self.enterContext(patch.object(sessions, 'set_active_main', side_effect=AssertionError))
-        self.enterContext(patch.object(cli.quota, 'list_cooldowns', return_value={'active': {}}))
+        self.enterContext(patch.object(cli.quota, 'list_cooldowns', return_value={'active': {}, 'low_quota': {}, 'member_modes': {}}))
 
     def test_status_role_dispatch(self):
         team = config.load_team()

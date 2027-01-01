@@ -134,13 +134,14 @@ class QualityFirstRoutingTests(unittest.TestCase):
     def test_reset_grace_and_critical_floor(self):
         now = datetime(2026, 12, 28, 8, tzinfo=timezone.utc)
         for label, remaining, hours, throttle in (
-            ("周限额", .20, 15, False), ("weekly", .20, 72, True),
+            ("周限额", .19, 15, False), ("weekly", .19, 72, True),
+            ("weekly", .20, 72, False), ("weekly", .21, 72, False),
             ("周限额", .03, 10, True), ("MONTH", .05, 18, False),
-            ("月限额", .20, 18.01, True), ("plan", .20, 15, False),
+            ("月限额", .19, 18.01, True), ("plan", .19, 15, False),
             ("5h", .18, 3, True), ("5h", .18, .5, False),
             ("5h", .05, 1, False), ("5h", .049, .5, True),
-            ("周限额", .20, 0, True), ("周限额", .20, -1, True),
-            ("weekly", .20, None, True), ("weekly", .20, "invalid", True),
+            ("周限额", .19, 0, True), ("周限额", .19, -1, True),
+            ("weekly", .19, None, True), ("weekly", .19, "invalid", True),
         ):
             with self.subTest(label=label, remaining=remaining, hours=hours):
                 reset = ((now + timedelta(hours=hours)).isoformat().replace("+00:00", "Z")
@@ -149,7 +150,9 @@ class QualityFirstRoutingTests(unittest.TestCase):
                     "fetched_ts": now.timestamp(), "remaining_ratio": remaining,
                     "window_label": label, "reset_at": reset,
                 }}}))
-                routed = self.apply(now)
+                routed = quota.apply_member_modes(
+                    self.team, path=self.path, quota_cache_path=self.cache, now=now, auto_economy_threshold=.20,
+                )["members"]
                 for member in ("codex", "chatgpt_web"):
                     self.assertEqual(routed[member].get("_active_member_mode"),
                                      "auto_economy" if throttle else None)
@@ -175,8 +178,8 @@ class QualityFirstRoutingTests(unittest.TestCase):
     def test_reset_grace_does_not_mask_another_low_window(self):
         now = datetime.fromisoformat("2026-12-28T16:00:00+08:00")
         for short_ratio, short_hours, weekly_ratio, weekly_hours in (
-            (.15, .5, .20, 72),
-            (.20, 3, .15, 10),
+            (.15, .5, .19, 72),
+            (.19, 3, .15, 10),
         ):
             with self.subTest(short_hours=short_hours, weekly_hours=weekly_hours):
                 short = dict(id="gemini-5h", remaining_ratio=short_ratio,
@@ -188,7 +191,7 @@ class QualityFirstRoutingTests(unittest.TestCase):
                 self.assertEqual(quota._read_cached_remaining_ratios(self.cache, now=now), {"antigravity": .15})
                 worker = self.apply(now)["agy_worker"]
                 self.assertEqual(worker.get("_active_member_mode"), "auto_economy")
-                self.assertEqual(worker["_auto_economy_reason"], "remaining_ratio=0.2<0.25")
+                self.assertEqual(worker["_auto_economy_reason"], "remaining_ratio=0.19<0.25")
 
     def test_doubao_profiles_and_modes(self):
         writer_model = "deepseek-v3"
@@ -253,6 +256,8 @@ class QualityFirstRoutingTests(unittest.TestCase):
             row = (entry.get("cli") or entry["web"])["task_profiles"][profile]
             self.assertEqual((row["model"], row["effort"]), (model, effort), member)
         quota.set_member_mode("codex", "high_quality", duration="1h", path=self.path)
+        self.assertEqual(self.apply()["codex"]["_active_member_mode"], "high_quality")
+        quota.clear_low_quota("codex", path=self.path, team=self.team)
         self.assertEqual(self.apply()["codex"]["_active_member_mode"], "high_quality")
 
     def test_agy_worker_uses_antigravity_quota_sources(self):

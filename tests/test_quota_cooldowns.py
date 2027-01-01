@@ -933,7 +933,10 @@ class QuotaCooldownTests(unittest.TestCase):
                 codex_ov = next(m for m in ov["members"] if m["id"] == "codex")
                 self.assertEqual(codex_ov["active_mode"]["mode"], "high_quality")
                 self.assertEqual(codex_ov["active_mode"]["pm_mode"]["mode"], "direct_author")
-                sig_dual = dashboard._signature()
+                with patch.object(dashboard, "datetime", wraps=datetime) as clock:
+                    clock.now.return_value = self.now
+                    sig_dual = dashboard._signature()
+                    self.assertIn(expected_hq_reset, str(sig_dual))
 
             # 3. Independent expiry: at 2h+1s high_quality expires & reverts to cost_effective, direct_author (4h) survives!
             t_after_2h = self.now + timedelta(hours=2, seconds=1)
@@ -957,7 +960,12 @@ class QuotaCooldownTests(unittest.TestCase):
                     "COWORK_MONITOR_DIR": str(Path(self.temp.name) / "dash-monitor"),
                     "COWORK_ANTIGRAVITY_BRAIN_DIR": str(Path(self.temp.name) / "empty-brain"),
                 }), patch.object(dashboard.provider_quota, "get_cached_quotas", return_value={}):
-                    self.assertNotEqual(sig_dual, dashboard._signature())
+                    with patch.object(dashboard, "datetime", wraps=datetime) as clock:
+                        clock.now.return_value = t_after_2h
+                        sig_after = dashboard._signature()
+                        self.assertNotEqual(sig_dual, sig_after)
+                        self.assertNotIn(expected_hq_reset, str(sig_after))
+                        self.assertIn(expected_da_reset, str(sig_after))
 
                 pruned_2h = quota.list_member_modes(path=self.path, now=t_after_2h, prune=True)
                 self.assertCountEqual(pruned_2h["expired_pruned"], ["deepseek", "codex"])
