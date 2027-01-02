@@ -575,44 +575,59 @@ def read(key, wait_sec: int = 0, poll_interval: float = 0.5, *, include_result: 
     wait = max(0.0, min(float(wait_sec), _MAX_READ_WAIT_SEC))
     deadline = time.monotonic() + wait
     while True:
-        with database(cleanup=False) as db:
-            row = db.execute("SELECT status, result, deadline, pid, proc_start FROM reviews WHERE id=?",
-                             (key,)).fetchone()
-            if row is None:
-                disk = _read_disk_job(key, include_result=include_result)
-                if disk is not None:
-                    return disk
-                return {"status": "unknown", "error": "请求不存在或结果已过期"}
-            status, result, expires, pid, start = row
-            if status != "running":
-                payload: dict = {"status": status}
-                if include_result:
-                    payload["result"] = result
-                return _attach_artifacts(payload, key)
-            now = time.time()
-            failure = None
-            if expires is not None and now > expires:
-                failure = "任务未在期限内写回结果"
-            elif pid is not None and not _pid_alive(pid, start):
-                failure = "后台任务进程已意外退出（无结果写回）"
-            if failure:
-                # The worker may have written its result during the liveness check.
-                updated = db.execute("UPDATE reviews SET status='failed', result=?, deadline=? "
-                                     "WHERE id=? AND status='running' AND deadline IS ? "
-                                     "AND pid IS ? AND proc_start IS ?",
-                                     (failure, now + 600, key, expires, pid, start))
-                if updated.rowcount:
-                    paths = _job_artifact_paths(key)
-                    if paths is not None and (paths[1].is_file() or paths[0].is_file()):
-                        try:
-                            _write_job_artifacts(key, status="failed", pid=pid, result=failure, finished_at=now)
-                        except OSError:
-                            pass
-                    payload = {"status": "failed"}
+        try:
+            with database(cleanup=False) as db:
+                row = db.execute("SELECT status, result, deadline, pid, proc_start FROM reviews WHERE id=?",
+                                 (key,)).fetchone()
+                if row is None:
+                    disk = _read_disk_job(key, include_result=include_result)
+                    if disk is not None:
+                        return disk
+                    return {"status": "unknown", "error": "请求不存在或结果已过期"}
+                status, result, expires, pid, start = row
+                if status != "running":
+                    payload: dict = {"status": status}
                     if include_result:
-                        payload["result"] = failure
+                        payload["result"] = result
                     return _attach_artifacts(payload, key)
-                continue
+                now = time.time()
+                failure = None
+                if expires is not None and now > expires:
+                    failure = "任务未在期限内写回结果"
+                elif pid is not None and not _pid_alive(pid, start):
+                    failure = "后台任务进程已意外退出（无结果写回）"
+                if failure:
+                    # The worker may have written its result during the liveness check.
+                    updated = db.execute("UPDATE reviews SET status='failed', result=?, deadline=? "
+                                         "WHERE id=? AND status='running' AND deadline IS ? "
+                                         "AND pid IS ? AND proc_start IS ?",
+                                         (failure, now + 600, key, expires, pid, start))
+                    if updated.rowcount:
+                        paths = _job_artifact_paths(key)
+                        if paths is not None and (paths[1].is_file() or paths[0].is_file()):
+                            try:
+                                _write_job_artifacts(key, status="failed", pid=pid, result=failure, finished_at=now)
+                            except OSError:
+                                pass
+                        payload = {"status": "failed"}
+                        if include_result:
+                            payload["result"] = failure
+                        return _attach_artifacts(payload, key)
+                    continue
+        except (sqlite3.OperationalError, PermissionError) as exc:
+            disk = _read_disk_job(key, include_result=include_result)
+            if disk is not None:
+                return disk
+            meta = read_job_metadata(key)
+            if meta.get("status") == "running":
+                pid = meta.get("pid")
+                if isinstance(pid, int) and _pid_alive(pid):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return _attach_artifacts({"status": "running"}, key, meta=meta)
+                    time.sleep(min(poll_interval, remaining))
+                    continue
+            return {"status": "unknown", "error": f"只读环境无法读取任务库: {exc}"}
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return _attach_artifacts({"status": "running"}, key)
@@ -620,6 +635,15 @@ def read(key, wait_sec: int = 0, poll_interval: float = 0.5, *, include_result: 
 
 
 read_job = read
+
+
+def wait_job(key: str, *, poll_interval: float = 0.5, include_result: bool = True) -> dict:
+    interval = max(0.05, float(poll_interval))
+    while True:
+        state = read_job(key, wait_sec=0, poll_interval=interval, include_result=include_result)
+        if state.get("status") != "running":
+            return state
+        time.sleep(interval)
 
 
 def _routing_probe() -> str:

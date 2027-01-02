@@ -140,6 +140,28 @@ def sync_skill_text(skill_text: str, team: dict[str, Any]) -> str:
     return skill_text[:start_idx] + expected_block + skill_text[end_idx:]
 
 
+def check_all_skills_sync(
+    repo_root: Path = REPO_ROOT,
+    team: dict[str, Any] | None = None,
+) -> tuple[bool, list[str]]:
+    errors: list[str] = []
+    team_path = repo_root / "config" / "team.json"
+    skill_path = repo_root / ".agents" / "skills" / "code-first-ops" / "SKILL.md"
+    guide_path = repo_root / "config" / "guide.json"
+    resolved_team = team if team is not None else load_team_config(team_path)
+    if not skill_path.is_file():
+        errors.append(f"缺少技能文件: {skill_path}")
+    else:
+        ok, detail = check_skill_sync(skill_path.read_text(encoding="utf-8"), resolved_team)
+        if not ok:
+            errors.append(f"SKILL.md 与 config/team.json 漂移:\n{detail}")
+    if guide_path.is_file():
+        guide_text = guide_path.read_text(encoding="utf-8")
+        if "无缺陷仅回 `APPROVE`" in guide_text or "无缺陷仅回 APPROVE" in guide_text:
+            errors.append("config/guide.json 含冲突的裸「无缺陷仅回 `APPROVE`」，应与 VERDICT: APPROVE 同源")
+    return (not errors, errors)
+
+
 def load_team_config(path: Path = DEFAULT_TEAM_PATH) -> dict[str, Any]:
     with path.open("r", encoding="utf-8") as handle:
         data = json.load(handle)

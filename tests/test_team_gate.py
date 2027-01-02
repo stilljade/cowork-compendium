@@ -248,6 +248,9 @@ class TeamGateTests(unittest.TestCase):
         receipt = self.root / 'receipt.json'
         data = {'task_id': self.root.name, 'frozen_file': str(self.root / 'author.log'), 'frozen_sha256': hashlib.sha256((self.root / 'author.log').read_bytes()).hexdigest(), 'evidence_file': str(self.root / 'review.md'), 'channel': 'google_flow', 'author_family': 'gpt'}
         receipt.write_text(json.dumps(data))
+        with self.assertRaises(ValueError):
+            team_gate.check_delivery(**self.delivery, task_kind='image', web_receipt=str(receipt))
+        (self.root / 'review.md').write_text('VERDICT: PASS\nVISUAL-PASS\n', encoding='utf-8')
         self.assertTrue(team_gate.check_delivery(**self.delivery, task_kind='image', web_receipt=str(receipt))['ok'])
         self.assertTrue(team_gate.check_delivery(**{**self.delivery, 'task_dir': self.root / '.'}, task_kind='image', web_receipt=str(receipt))['ok'])
         alias = self.root.parent / (self.root.name + '-alias')
@@ -361,6 +364,7 @@ class TeamGateTests(unittest.TestCase):
                         target.write_text('evidence', encoding='utf-8')
 
     def test_delivery_platform_cli(self):
+        (self.root / 'review.md').write_text('VERDICT: PASS\nVISUAL-PASS\n', encoding='utf-8')
         receipt = self.root / 'receipt.json'
         receipt.write_text(json.dumps({'task_id': self.root.name, 'frozen_file': str(self.root / 'author.log'), 'frozen_sha256': hashlib.sha256((self.root / 'author.log').read_bytes()).hexdigest(), 'evidence_file': str(self.root / 'review.md'), 'channel': 'chatgpt_web', 'author_family': 'gpt'}))
         args = ['check-delivery', '--author', 'codex', '--reviewer', 'deepseek', '--task-dir', str(self.root), '--author-log', str(self.root / 'author.log'), '--review-file', str(self.root / 'review.md'), '--task-kind', 'image', '--web-receipt', str(receipt)]

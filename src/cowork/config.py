@@ -876,6 +876,16 @@ def resolve_web_config(
         raise ValueError(
             f"model {selected_model!r} is not in {member_id}.web.allowed_models: {allowed_models}"
         )
+    cap = get_model_capability(selected_model)
+    if (
+        cap is not None
+        and (set(cap.supported_task_kinds) & {"image", "video"})
+        and task_kind not in cap.supported_task_kinds
+    ):
+        raise ValueError(
+            f"model {selected_model!r} does not support task_kind {task_kind!r} "
+            f"(supported: {sorted(cap.supported_task_kinds)})"
+        )
 
     selected_effort = (
         effort

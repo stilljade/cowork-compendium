@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import shlex
 import shutil
 import subprocess
@@ -216,6 +217,9 @@ def deepseek_instruction(task: str) -> str:
     return instruction
 
 
+_DSML_FRAGMENT_RE = re.compile(r"</[｜|]{1,2}DSML[｜|]{1,2}|<[｜|]{1,2}DSML[｜|]{1,2}")
+
+
 def extract_deepseek_final_text(raw_stdout: str, returncode: int) -> tuple[bool, str]:
     for line in reversed(raw_stdout.splitlines()):
         try:
@@ -223,10 +227,15 @@ def extract_deepseek_final_text(raw_stdout: str, returncode: int) -> tuple[bool,
         except json.JSONDecodeError:
             continue
         if isinstance(event, dict) and event.get("type") == "final":
-            reason = event.get("reason") or {}
+            reason = event.get("reason")
+            reason = reason if isinstance(reason, dict) else {}
             if returncode == 0 and reason.get("kind") == "completed":
-                return True, (event.get("text") or "").strip() or "(DeepSeek 执行完成，无答复文本)"
-            error = reason.get("error") or {}
+                text = (event.get("text") or "").strip()
+                if text and _DSML_FRAGMENT_RE.search(text):
+                    return False, "[ERROR] DeepSeek 输出包含截断的 DSML 工具标记残片"
+                return True, text or "(DeepSeek 执行完成，无答复文本)"
+            error = reason.get("error")
+            error = error if isinstance(error, dict) else {}
             detail = error.get("code") or reason.get("kind") or "unknown"
             return False, f"[ERROR] DeepSeek 未完成（exit={returncode}, reason={detail}）"
     return False, f"[ERROR] DeepSeek 未返回结束事件（exit={returncode}）"

@@ -68,9 +68,10 @@ class StandardPromptTests(unittest.TestCase):
                 self.assertTrue(out.startswith(self.ro_prefix), f"{member}/{kind} must get read_only_prefix")
 
     def test_exempt_kinds_members_probes_and_skip_flag(self) -> None:
+        claude_prefix = self.team["dispatch_prompts"]["member_prefixes"]["claude"]
         self.assertEqual(
             dispatch.apply_standard_prompt("claude", "run check", task_kind="deterministic", team=self.team),
-            "run check",
+            claude_prefix + "\n\nrun check",
         )
         self.assertEqual(
             dispatch.apply_standard_prompt("deepseek", "quick lookup", task_kind="research", team=self.team),
@@ -138,19 +139,19 @@ class StandardPromptTests(unittest.TestCase):
         self.assertEqual(rw_to_ro, ro_once)
 
     def test_synthetic_disabled_and_malformed_config(self) -> None:
+        claude_prefix = self.team["dispatch_prompts"]["member_prefixes"]["claude"]
         disabled = copy.deepcopy(self.team)
         disabled["dispatch_prompts"]["complex_task_prefix"]["enabled"] = False
         self.assertEqual(
             dispatch.apply_standard_prompt("claude", "raw", task_kind="code", team=disabled),
-            "raw",
+            claude_prefix + "\n\nraw",
         )
 
-        # String "false" must not be treated as enabled True
         str_enabled = copy.deepcopy(self.team)
         str_enabled["dispatch_prompts"]["complex_task_prefix"]["enabled"] = "false"
         self.assertEqual(
             dispatch.apply_standard_prompt("claude", "raw", task_kind="code", team=str_enabled),
-            "raw",
+            claude_prefix + "\n\nraw",
         )
 
         # Leading '-' prefix fails closed
@@ -186,11 +187,11 @@ class StandardPromptTests(unittest.TestCase):
             # Complex task injects read_only_prefix for codex_ro
             ok = dispatch.dispatch_cli("codex_ro", "请审阅总纲", task_kind="doc_review", task_profile="doc_review", terminal=False)
             self.assertEqual(ok, "done")
+            from cowork import gate as _gate
             sent_prompt = run.call_args.args[0][-1]
             self.assertTrue(sent_prompt.startswith(self.ro_prefix))
-            self.assertEqual(sent_prompt, self.ro_prefix + "请审阅总纲" + dispatch._ANNOTATION_CONSTRAINT)
+            self.assertEqual(sent_prompt, self.ro_prefix + "请审阅总纲" + _gate.REVIEW_VERDICT_INSTRUCTION + dispatch._ANNOTATION_CONSTRAINT)
 
-            # claude with add_dirs & allowed_tools preserves '--' sentinel right before injected prompt
             ok_claude = dispatch.dispatch_cli(
                 "claude",
                 "审阅文档",
@@ -203,13 +204,13 @@ class StandardPromptTests(unittest.TestCase):
             self.assertEqual(ok_claude, "done")
             argv = run.call_args.args[0]
             self.assertEqual(argv[-2], "--")
-            self.assertTrue(argv[-1].startswith(self.ro_prefix))
+            self.assertIn(self.ro_prefix, argv[-1])
 
             ok2 = dispatch.dispatch_cli(
                 "codex_ro", "请审阅总纲", task_kind="doc_review", task_profile="doc_review", skip_standard_prompt=True, terminal=False
             )
             self.assertEqual(ok2, "done")
-            self.assertEqual(run.call_args.args[0][-1], "请审阅总纲" + dispatch._ANNOTATION_CONSTRAINT)
+            self.assertEqual(run.call_args.args[0][-1], "请审阅总纲" + _gate.REVIEW_VERDICT_INSTRUCTION + dispatch._ANNOTATION_CONSTRAINT)
 
     def test_dispatch_deepseek_injects_prefix_skip_and_probe_exempt(self) -> None:
         deepseek_final = json.dumps({"type": "final", "reason": {"kind": "completed"}, "text": "PASS"})
@@ -220,18 +221,18 @@ class StandardPromptTests(unittest.TestCase):
             run.return_value.stdout = deepseek_final + "\n"
             run.return_value.stderr = ""
 
+            from cowork import gate as _gate
             out = dispatch.dispatch_deepseek("审阅世界观提案", author="codex", task_kind="doc_review", task_profile="doc_review", terminal=False)
             self.assertEqual(out, "PASS")
             sent_input = run.call_args.kwargs["input"]
             self.assertTrue(sent_input.startswith(self.ro_prefix))
-            self.assertEqual(sent_input, self.ro_prefix + "审阅世界观提案" + dispatch._ANNOTATION_CONSTRAINT)
+            self.assertEqual(sent_input, self.ro_prefix + "审阅世界观提案" + _gate.REVIEW_VERDICT_INSTRUCTION + dispatch._ANNOTATION_CONSTRAINT)
 
-            # skip_standard_prompt=True
             out_skip = dispatch.dispatch_deepseek(
                 "审阅世界观提案", author="codex", task_kind="doc_review", task_profile="doc_review", skip_standard_prompt=True, terminal=False
             )
             self.assertEqual(out_skip, "PASS")
-            self.assertEqual(run.call_args.kwargs["input"], "审阅世界观提案" + dispatch._ANNOTATION_CONSTRAINT)
+            self.assertEqual(run.call_args.kwargs["input"], "审阅世界观提案" + _gate.REVIEW_VERDICT_INSTRUCTION + dispatch._ANNOTATION_CONSTRAINT)
 
             # Exempt probe prompt
             out_probe = dispatch.dispatch_deepseek("仅回复 GEMINI_BRIDGE_OK", author="codex", task_kind="doc_review", task_profile="doc_review", terminal=False)
@@ -286,19 +287,20 @@ class StandardPromptTests(unittest.TestCase):
             dispatch._finalize_dispatch_prompt("claude", "   ", task_kind="code", team=self.team),
             "   ",
         )
+        claude_prefix = self.team["dispatch_prompts"]["member_prefixes"]["claude"]
         self.assertEqual(
             dispatch._finalize_dispatch_prompt("claude", "run check", task_kind="deterministic", team=self.team),
-            "run check",
+            claude_prefix + "\n\nrun check",
         )
         once = dispatch._finalize_dispatch_prompt("claude", "重构派单模块", task_kind="code", team=self.team)
-        self.assertEqual(once, "重构派单模块" + suffix)
+        self.assertEqual(once, claude_prefix + "\n\n重构派单模块" + suffix)
         twice = dispatch._finalize_dispatch_prompt("claude", once, task_kind="code", team=self.team)
         self.assertEqual(twice, once)
         self.assertEqual(twice.count(suffix), 1)
         manual = "已有正文" + suffix
         self.assertEqual(
             dispatch._finalize_dispatch_prompt("claude", manual, task_kind="code", team=self.team),
-            manual,
+            claude_prefix + "\n\n" + manual,
         )
 
     def test_annotation_constraint_english_phrases_once(self):
@@ -366,8 +368,9 @@ class StandardPromptTests(unittest.TestCase):
                     ),
                     "done",
                 )
+                from cowork import gate as _gate
                 sent_cli = captured_prompt()
-                self.assertEqual(sent_cli, self.ro_prefix + "请审阅总纲" + suffix)
+                self.assertEqual(sent_cli, self.ro_prefix + "请审阅总纲" + _gate.REVIEW_VERDICT_INSTRUCTION + suffix)
                 self.assertEqual(sent_cli.count(suffix), 1)
                 assert_empirical_phrases(sent_cli)
                 self.assertEqual(
@@ -388,7 +391,7 @@ class StandardPromptTests(unittest.TestCase):
                     "done",
                 )
                 sent_skip = captured_prompt()
-                self.assertEqual(sent_skip, "请审阅总纲" + suffix)
+                self.assertEqual(sent_skip, "请审阅总纲" + _gate.REVIEW_VERDICT_INSTRUCTION + suffix)
                 self.assertFalse(sent_skip.startswith(self.ro_prefix))
                 assert_empirical_phrases(sent_skip)
 
@@ -429,7 +432,7 @@ class StandardPromptTests(unittest.TestCase):
                     "PASS",
                 )
                 sent_deepseek = captured_prompt()
-                self.assertEqual(sent_deepseek, self.ro_prefix + "审阅世界观提案" + suffix)
+                self.assertEqual(sent_deepseek, self.ro_prefix + "审阅世界观提案" + _gate.REVIEW_VERDICT_INSTRUCTION + suffix)
                 self.assertEqual(sent_deepseek.count(suffix), 1)
                 assert_empirical_phrases(sent_deepseek)
                 self.assertEqual(
@@ -449,7 +452,7 @@ class StandardPromptTests(unittest.TestCase):
                     ),
                     "PASS",
                 )
-                self.assertEqual(captured_prompt(), "审阅世界观提案" + suffix)
+                self.assertEqual(captured_prompt(), "审阅世界观提案" + _gate.REVIEW_VERDICT_INSTRUCTION + suffix)
                 assert_empirical_phrases(captured_prompt())
 
                 self.assertEqual(
@@ -486,7 +489,7 @@ class StandardPromptTests(unittest.TestCase):
                     "PASS",
                 )
                 sent_deepseek_channel = captured_prompt()
-                self.assertEqual(sent_deepseek_channel, self.ro_prefix + "只读复核切片" + suffix)
+                self.assertEqual(sent_deepseek_channel, self.ro_prefix + "只读复核切片" + _gate.REVIEW_VERDICT_INSTRUCTION + suffix)
                 assert_empirical_phrases(sent_deepseek_channel)
 
     def test_annotation_output_guard_blocks_cli_and_deepseek_final_text(self):
@@ -575,17 +578,18 @@ class StandardPromptTests(unittest.TestCase):
                 self.assertNotIn("[ERROR]", bound_clean)
 
     def test_annotation_constraint_dedup_requires_complete_suffix(self):
+        claude_prefix = self.team["dispatch_prompts"]["member_prefixes"]["claude"]
         suffix = dispatch._ANNOTATION_CONSTRAINT
         marker_only = "正文内容\n" + dispatch._ANNOTATION_CONSTRAINT_MARKER
         once = dispatch._finalize_dispatch_prompt("claude", marker_only, task_kind="code", team=self.team)
-        self.assertEqual(once, marker_only + suffix)
+        self.assertEqual(once, claude_prefix + "\n\n" + marker_only + suffix)
         self.assertEqual(once.count(suffix), 1)
         twice = dispatch._finalize_dispatch_prompt("claude", once, task_kind="code", team=self.team)
         self.assertEqual(twice, once)
         embedded = "正文" + suffix + "\n尾部正文"
         self.assertEqual(
             dispatch._finalize_dispatch_prompt("claude", embedded, task_kind="code", team=self.team),
-            embedded + suffix,
+            claude_prefix + "\n\n" + embedded + suffix,
         )
 
 

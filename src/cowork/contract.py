@@ -83,9 +83,11 @@ def _validate(data, task_id, team):
                 or not re.fullmatch("[0-9a-f]{64}", event.get("previous_sha256", ""))
                 or event.get("rework_type") not in ("env", "reasoning", "local_fix", "missing_evidence")
                 or event["source_attempt_id"] in used or not event.get("reason")
-                or event.get("strategy") not in ("handoff_cross_family", "reroute_same_tier", "manual_handoff")
+                or event.get("strategy") not in (
+                    "handoff_cross_family", "reroute_same_tier", "manual_handoff", "reviewer_unavailable_handoff"
+                )
                 or event.get("pm") != roles["pm"]
-                or (not route and event.get("strategy") != "manual_handoff")
+                or (not route and event.get("strategy") not in ("manual_handoff", "reviewer_unavailable_handoff"))
                 or previous and event.get("from_roles") != previous):
             raise ValueError("invalid handoff_history entry")
         before, after = event["from_roles"], event["to_roles"]
@@ -96,6 +98,9 @@ def _validate(data, task_id, team):
         if event.get("strategy") == "manual_handoff":
             if before["author"] == after["author"]:
                 raise ValueError("manual handoff must change author")
+        elif event.get("strategy") == "reviewer_unavailable_handoff":
+            if before["author"] != after["author"] or before["reviewer"] == after["reviewer"]:
+                raise ValueError("reviewer_unavailable_handoff must keep author and change reviewer")
         elif (
             members[before["author"]]["family"] == members[after["author"]]["family"]
             or before["author"] == after["reviewer"]

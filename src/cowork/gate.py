@@ -42,10 +42,37 @@ VISUAL_CHANNELS = WEB_CHANNELS
 ALL_DISPATCH_CHANNELS = sorted(WEB_CHANNELS | {"local_cli"})
 PLATFORMS = ("generic", "blog", "social")
 FALLBACK_REASONS = ("quota_exhausted", "web_unavailable", "auth_or_captcha")
+REVIEW_VERDICT_INSTRUCTION = (
+    "\n\n【复核结论格式契约】复核结论首行必须独立输出 VERDICT: APPROVE 或 "
+    "VERDICT: REQUEST_CHANGES（不加前缀编号与额外修饰），随后给出一手实测依据或逐条缺陷清单。"
+)
+_VISUAL_PASS_RE = re.compile(r"\bVISUAL-PASS\b")
 _REVIEW_VERDICT = re.compile(
     r"^[#*_>`\s-]*VERDICT[*_`\s]*:[*_`\s]*(APPROVED?|PASS(?:ED)?|REJECT(?:ED)?|FAIL(?:ED)?|REQUEST_CHANGES)(?=\b|_+(?:\W|$))",
     re.IGNORECASE,
 )
+
+
+def get_web_channels(team: dict[str, Any] | None = None) -> frozenset[str]:
+    try:
+        data = load_team() if team is None else team
+    except (OSError, ValueError):
+        return WEB_CHANNELS
+    members = data.get("members") or {}
+    channels = {
+        ident
+        for ident, cfg in members.items()
+        if isinstance(cfg, dict) and isinstance(cfg.get("web"), dict)
+    }
+    return frozenset(channels) if channels else WEB_CHANNELS
+
+
+def _has_visual_pass(path: str | Path) -> bool:
+    try:
+        text = Path(path).read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError):
+        return False
+    return _VISUAL_PASS_RE.search(text) is not None
 
 
 class GateInputError(ValueError):
@@ -114,13 +141,13 @@ def _valid_receipt(data, author_family, task_kind, expected_task_id, expected_fr
         and isinstance(data.get("frozen_sha256"), str)
         and re.fullmatch(r"[0-9a-fA-F]{64}", data["frozen_sha256"]) is not None
         and nonempty(data.get("channel"))
-        and data["channel"] in VISUAL_CHANNELS
+        and data["channel"] in get_web_channels()
         and nonempty(data.get("author_family"))
         and data["author_family"].strip().lower() == author_family
     ):
         return False
     frozen_path = Path(data["frozen_file"])
-    if not evidence(frozen_path) or not evidence(data["evidence_file"]):
+    if not evidence(frozen_path) or not evidence(data["evidence_file"]) or not _has_visual_pass(data["evidence_file"]):
         return False
     try:
         actual_sha = hashlib.sha256(frozen_path.read_bytes()).hexdigest().lower()
@@ -250,16 +277,18 @@ def check_dispatch(
     channel: str,
     platform: str = "generic",
     fallback_reason: str | None = None,
+    web_evidence: str | Path | None = None,
     chatgpt_web_evidence: str | Path | None = None,
     google_flow_evidence: str | Path | None = None,
     context_file: str | Path | None = None,
     require_context_if_exists: str | Path | None = None,
 ) -> dict[str, Any]:
+    web_channels = get_web_channels()
     if platform not in PLATFORMS:
         raise ValueError(f"unsupported platform: {platform}")
     if task_kind not in get_kinds():
         raise ValueError(f"unknown task kind: {task_kind}")
-    if channel not in ALL_DISPATCH_CHANNELS:
+    if channel not in (web_channels | {"local_cli"}):
         raise ValueError(f"unknown channel: {channel}")
     if fallback_reason is not None and fallback_reason not in FALLBACK_REASONS:
         raise ValueError(f"unknown fallback reason: {fallback_reason}")
@@ -267,6 +296,10 @@ def check_dispatch(
     for value in (require_context_if_exists, context_file):
         if value is not None and not str(value).strip():
             raise ValueError("context path must be nonempty")
+
+    for ev in (web_evidence, chatgpt_web_evidence, google_flow_evidence):
+        if ev is not None and not evidence(ev):
+            raise ValueError("web evidence must be a nonempty regular non-symlink file")
 
     expected = Path(require_context_if_exists) if require_context_if_exists is not None else None
     if expected is not None and expected.exists():
@@ -279,8 +312,9 @@ def check_dispatch(
         raise ValueError("authentication or captcha prohibits fallback")
 
     if task_kind in get_kinds(TaskGroup.WEB_FIRST.value):
-        if channel not in VISUAL_CHANNELS or fallback_reason is not None:
-            raise ValueError(f"{task_kind} requires google_flow or chatgpt_web and does not permit fallback")
+        if channel not in web_channels or fallback_reason is not None:
+            names = "google_flow or chatgpt_web" if web_channels == WEB_CHANNELS else " or ".join(sorted(web_channels))
+            raise ValueError(f"{task_kind} requires {names} and does not permit fallback")
     elif channel != "local_cli":
         raise ValueError("text and code tasks require local_cli")
     return {"ok": True}
@@ -296,6 +330,7 @@ def check_review(
     expected_task_id: str | None = None,
     expected_frozen_file: str | Path | None = None,
     fallback_reason: str | None = None,
+    web_evidence: str | Path | None = None,
     google_flow_evidence: str | Path | None = None,
     chatgpt_web_evidence: str | Path | None = None,
 ) -> dict[str, Any]:
@@ -314,7 +349,15 @@ def check_review(
     if task_kind in get_kinds(TaskGroup.WEB_FIRST.value):
         if fallback_reason is not None:
             raise ValueError(f"{task_kind} does not permit fallback")
-        receipt = json_evidence(web_receipt_path)
+        effective_evidence = (
+            web_evidence
+            if web_evidence is not None
+            else (chatgpt_web_evidence if chatgpt_web_evidence is not None else google_flow_evidence)
+        )
+        effective_receipt = web_receipt_path if web_receipt_path is not None else effective_evidence
+        if effective_evidence is not None and not evidence(effective_evidence):
+            raise GateInputError("Web-first review web_evidence must be a nonempty regular non-symlink file")
+        receipt = json_evidence(effective_receipt)
         if not _valid_receipt(receipt, author, task_kind, expected_task_id, expected_frozen_file):
             raise GateInputError("Web-first review requires a valid Web JSON receipt matching the author")
     return {"ok": True}
@@ -575,6 +618,7 @@ def _check_delivery_impl(
     main_session_id: str | None = None,
     verify_evidence: str | Path | None = None,
     require_matching_fingerprint: bool = False,
+    web_evidence: str | Path | None = None,
     google_flow_evidence: str | Path | None = None,
     chatgpt_web_evidence: str | Path | None = None,
     task_id: str | None = None,
@@ -658,7 +702,7 @@ def _check_delivery_impl(
     from .annotation_guard import check_files
 
     credentials = [path for _, path in files]
-    credentials.extend((verify_evidence, fallback_evidence, web_receipt, google_flow_evidence, chatgpt_web_evidence))
+    credentials.extend((verify_evidence, fallback_evidence, web_receipt, web_evidence, google_flow_evidence, chatgpt_web_evidence))
     if delivery_files and web_receipt and task_kind in get_kinds(TaskGroup.WEB_FIRST.value):
         receipt = json_evidence(web_receipt) or {}
         credentials.extend((receipt.get('frozen_file'), receipt.get('evidence_file')))
@@ -677,6 +721,7 @@ def _check_delivery_impl(
             expected_task_id=Path(task_dir).resolve().name or None,
             expected_frozen_file=author_log,
             fallback_reason=fallback_reason,
+            web_evidence=web_evidence,
             google_flow_evidence=google_flow_evidence,
             chatgpt_web_evidence=chatgpt_web_evidence,
         )

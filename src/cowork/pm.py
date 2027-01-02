@@ -16,13 +16,14 @@ def configure(parser):
         "board": "Show task progress, attempts, and costs",
         "reject": "Return an attempt for revision",
         "handoff": "Hand off task author or reviewer",
+        "review": "Start an independent read-only review job for a task",
         "export-thread": "Export task history as Markdown",
         "run": "Run a task or preview its dispatch",
         "dispatch": "Alias for run",
         "decide": "Choose an execution mode for a task",
         "finish": "Record the outcome of a current-session attempt",
     }
-    for name in ("start", "board", "reject", "handoff", "export-thread", "run", "dispatch", "decide", "finish"):
+    for name in ("start", "board", "reject", "handoff", "review", "export-thread", "run", "dispatch", "decide", "finish"):
         sub = actions.add_parser(name, help=descriptions[name])
         sub.add_argument("--task-id", required=name not in ("board", "decide"))
         sub.add_argument("--json", action="store_true")
@@ -59,6 +60,13 @@ def configure(parser):
             sub.add_argument("--author")
             sub.add_argument("--reviewer")
             sub.add_argument("--reason")
+        if name == "review":
+            sub.add_argument("--files", nargs="*", default=[])
+            sub.add_argument("--attempt-id")
+            sub.add_argument("--prompt")
+            sub.add_argument("--include-diff", action="store_true")
+            sub.add_argument("--fresh-session", action="store_true")
+            sub.add_argument("--dry-run", action="store_true")
         if name == "reject":
             sub.add_argument("--attempt-id", required=True)
             sub.add_argument("--reason", required=True)
@@ -207,9 +215,31 @@ def start(args):
     for key in ("author", "reviewer"):
         if roles[key] in active and roles[key] != roles["pm"]:
             raise ValueError(f"{roles[key]} 冷却中，请调整分工")
-    folder = contract.create(ROOT, args, roles, auto_route._normalize_cwd(args.cwd, ROOT), auto_route.render_route,
+    selected_route = None
+    if (
+        roles["author"] != roles["pm"]
+        and args.task_profile
+        and args.task_kind not in auto_route.AUTO_EXCLUDED_KINDS
+    ):
+        selected_route = auto_route.select_route(
+            task_kind=args.task_kind,
+            task_profile=args.task_profile,
+            mode="quality" if getattr(args, "crisis", False) else args.mode,
+            risk=args.risk,
+            verifiability=args.verifiability,
+            reviewer=roles["reviewer"],
+            root=ROOT,
+            cwd=args.cwd,
+            delegate=True,
+            author=roles["author"],
+        )
+    cwd = selected_route["cwd"] if selected_route is not None else auto_route._normalize_cwd(args.cwd, ROOT)
+    folder = contract.create(ROOT, args, roles, cwd, auto_route.render_route, route=selected_route,
                              council=council)
-    return dict(roles, task_id=args.task_id, brief=str(folder / "brief.md"), status="planned")
+    result = dict(roles, task_id=args.task_id, brief=str(folder / "brief.md"), status="planned")
+    if selected_route is not None:
+        result["route"] = selected_route
+    return result
 
 
 def board(snapshot, task_id=None):
@@ -412,11 +442,181 @@ def _manual_handoff(args, snap, folder, card):
                 sha256=updated["sha256"], **updated["roles"])
 
 
+def _reviewer_unavailable_handoff(args, snap, folder, card):
+    team = load_team()
+    pm = resolve_active_pm(team)
+    old_roles = card["roles"]
+    if old_roles["pm"] != pm:
+        raise ValueError("PM 身份已变化")
+    if any(r.get("task_id") == args.task_id and r.get("outcome") == "running" for r in snap["attempts"]):
+        raise ValueError("任务存在运行中尝试")
+    old_reviewer = old_roles["reviewer"]
+    avail = quota.member_availability(team).get(old_reviewer) or {}
+    old_state = avail.get("state") or "available"
+    if old_state not in ("paused", "cooldown", "exhausted"):
+        raise ValueError(f"原复核人 {old_reviewer} 当前可用（状态：{old_state}），无需仅替换复核人")
+    new_reviewer = resolve_member_id(args.reviewer, team)
+    if new_reviewer == old_reviewer:
+        raise ValueError("新复核人不能与原复核人相同")
+    if new_reviewer != pm:
+        quota.check_available(new_reviewer, team=team)
+    author = old_roles["author"]
+    gate.check_role(
+        author, new_reviewer, pm=pm, team=team,
+        task_kind=card["task_kind"], task_profile=card.get("task_profile"),
+    )
+    used_ids = {event.get("source_attempt_id") for event in card.get("handoff_history", [])}
+    task_attempts = [
+        r for r in snap["attempts"]
+        if r.get("task_id") == args.task_id and r.get("member") == author and not r.get("cached")
+    ]
+    source_id = next(
+        (r.get("attempt_id") for r in reversed(task_attempts)
+         if isinstance(r.get("attempt_id"), str) and r.get("attempt_id") and r.get("attempt_id") not in used_ids),
+        None,
+    )
+    if source_id is None:
+        seq = len(used_ids) + 1
+        while f"reviewer-handoff-{seq}" in used_ids:
+            seq += 1
+        source_id = f"reviewer-handoff-{seq}"
+    plan = {"source_attempt_id": source_id, "rework_type": "env", "strategy": "reviewer_unavailable_handoff"}
+    reason = (args.reason or f"reviewer_unavailable:{old_reviewer}:{old_state}").strip()
+    new_roles = {"pm": pm, "author": author, "reviewer": new_reviewer}
+    old_route = card.get("route")
+    new_route = dict(old_route, reviewer=new_reviewer) if isinstance(old_route, dict) else None
+    with budget._ledger_lock():
+        latest = budget.ledger_snapshot(task_id=args.task_id, read_only=True)
+        if latest != budget._filter_snapshot_by_task(snap, args.task_id):
+            raise ValueError("交接期间任务账本已变化")
+        updated = contract.handoff(
+            folder, card, new_route, plan, reason, auto_route.render_route,
+            roles_override=new_roles,
+        )
+    return dict(ok=True, task_id=args.task_id, route=new_route, handoff_history=updated["handoff_history"],
+                sha256=updated["sha256"], **updated["roles"])
+
+
+def review_task(args):
+    from . import reviews
+
+    folder = ROOT / "tasks" / args.task_id
+    card = contract.read(folder)
+    if not card:
+        raise ValueError("复核需要有效的任务契约 contract.json")
+    team = load_team()
+    roles = card["roles"]
+    author = roles["author"]
+    reviewer = roles["reviewer"]
+    task_kind = card["task_kind"]
+    task_profile = card.get("task_profile")
+    cwd = card["cwd"]
+    snap = budget.ledger_snapshot(task_id=args.task_id, read_only=True)
+    attempt_id = getattr(args, "attempt_id", None)
+    if attempt_id:
+        source = next((r for r in snap["attempts"] if r.get("attempt_id") == attempt_id), None)
+        if (not source or source.get("task_id") != args.task_id or source.get("member") != author
+                or source.get("cached") or source.get("outcome") != "ok"
+                or budget.infer_attempt_role(source) != "author"):
+            raise ValueError(f"未找到匹配的作者成功尝试: {attempt_id}")
+    else:
+        candidates = [
+            r for r in snap["attempts"]
+            if r.get("task_id") == args.task_id and r.get("member") == author
+            and not r.get("cached") and r.get("outcome") == "ok"
+            and budget.infer_attempt_role(r) == "author"
+        ]
+        if not candidates:
+            raise ValueError(f"任务 {args.task_id} 尚无作者 {author} 的成功尝试可供复核")
+        attempt_id = candidates[-1]["attempt_id"]
+    if reviewer == "deepseek":
+        review_channel = "deepseek_ro"
+    else:
+        caps = (team["members"].get(reviewer) or {}).get("capabilities") or {}
+        review_channel = caps.get("review_channel") or caps.get("ro_channel") or reviewer
+    files = list(getattr(args, "files", None) or ())
+    verify_desc = (card.get("checks") or {}).get("description") or card.get("verify") or ""
+    custom_prompt = getattr(args, "prompt", None)
+    if custom_prompt and custom_prompt.strip():
+        prompt = custom_prompt.strip()
+    else:
+        file_line = f"待审文件：{', '.join(files)}\n" if files else ""
+        prompt = (
+            f"请作为独立只读复核人审查任务 `{args.task_id}`（作者 {author}，尝试 `{attempt_id}`）。\n"
+            f"{file_line}"
+            f"验收标准：{verify_desc}\n"
+            "仅做只读检查与实测取证，严禁修改文件。"
+        )
+    if getattr(args, "dry_run", False):
+        return {
+            "ok": True,
+            "dry_run": True,
+            "task_id": args.task_id,
+            "author": author,
+            "reviewer": reviewer,
+            "channel": review_channel,
+            "attempt_id": attempt_id,
+            "files": files,
+            "prompt": prompt,
+        }
+    if review_channel == "deepseek_ro":
+        res = reviews.start_job(
+            "deepseek",
+            task=prompt,
+            cwd=cwd,
+            author=author,
+            task_kind=task_kind,
+            task_profile=task_profile,
+            task_id=args.task_id,
+            role="reviewer",
+            reviewed_attempt_id=attempt_id,
+            reviewed_files=files or None,
+            context_files=files or None,
+            include_diff=bool(getattr(args, "include_diff", False)),
+            fresh_session=bool(getattr(args, "fresh_session", False)),
+        )
+    else:
+        res = reviews.start_job(
+            "cli",
+            member=review_channel,
+            prompt=prompt,
+            cwd=cwd,
+            task_kind=task_kind,
+            task_profile=task_profile,
+            task_id=args.task_id,
+            role="reviewer",
+            reviewed_attempt_id=attempt_id,
+            reviewed_files=files or None,
+            context_files=files or None,
+            include_diff=bool(getattr(args, "include_diff", False)),
+            fresh_session=bool(getattr(args, "fresh_session", False)),
+        )
+    if "error" in res:
+        raise ValueError(res["error"])
+    return {
+        "ok": True,
+        "task_id": args.task_id,
+        "author": author,
+        "reviewer": reviewer,
+        "channel": review_channel,
+        "reviewed_attempt_id": attempt_id,
+        "job_id": res.get("job_id"),
+        "attempt_id": res.get("attempt_id"),
+        "output_file": res.get("output_file"),
+        "meta_file": res.get("meta_file"),
+    }
+
+
 def _handoff(args, snap):
     folder = ROOT / "tasks" / args.task_id
     card = contract.read(folder)
     if not card:
         raise ValueError("交接需要任务契约")
+    if (
+        getattr(args, "reviewer", None) not in (None, "", "auto")
+        and getattr(args, "author", None) in (None, "", "auto")
+    ):
+        return _reviewer_unavailable_handoff(args, snap, folder, card)
     if not card.get("route"):
         return _manual_handoff(args, snap, folder, card)
     route = card["route"]
@@ -454,6 +654,8 @@ def run(args):
         return dict(ok=True, **_decide(args))
     if args.action == "start":
         return start(args)
+    if args.action == "review":
+        return review_task(args)
     if args.action in ("run", "dispatch"):
         return auto_route.launch_task(
             args.task_id, args.prompt, cwd=args.cwd, task_kind=args.task_kind,

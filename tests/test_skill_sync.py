@@ -16,6 +16,7 @@ from tools.sync_code_first_skill import (  # noqa: E402
     DEFAULT_TEAM_PATH,
     END_MARKER,
     START_MARKER,
+    check_all_skills_sync,
     check_skill_sync,
     load_team_config,
     render_team_routing_block,
@@ -150,6 +151,25 @@ class TestCodeFirstSkillSync(unittest.TestCase):
         ok, detail = check_skill_sync(self.skill_text, mutated)
         self.assertFalse(ok)
         self.assertIn("policies.forbid_caller_timeout_sec", detail)
+
+    def test_check_all_skills_sync(self) -> None:
+        ok, errors = check_all_skills_sync(REPO_ROOT, self.team)
+        self.assertTrue(ok, msg="\n".join(errors))
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "config").mkdir(parents=True)
+            (root / ".agents" / "skills" / "code-first-ops").mkdir(parents=True)
+            (root / ".agents" / "skills" / "code-first-ops" / "SKILL.md").write_text(
+                self.skill_text, encoding="utf-8",
+            )
+            (root / "config" / "guide.json").write_text(
+                '{"sections":[{"title":"t","items":["无缺陷仅回 `APPROVE`"]}]}',
+                encoding="utf-8",
+            )
+            bad_ok, bad_errors = check_all_skills_sync(root, self.team)
+            self.assertFalse(bad_ok)
+            self.assertTrue(any("guide.json" in err for err in bad_errors))
 
 
 if __name__ == "__main__":

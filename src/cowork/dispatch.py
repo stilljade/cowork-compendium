@@ -341,6 +341,18 @@ def _annotation_output_error(text, *, member=None, task_kind=None, team=None):
     return f"[ERROR] {member or '模型'} 交付文本第{issue[0]}行命中禁止新增{issue[1]}，已阻断输出"
 
 
+def _append_review_verdict_constraint(prompt: str, *, role: str | None = None) -> str:
+    if role != "reviewer":
+        return prompt
+    if prompt.strip() == "仅回复 GEMINI_BRIDGE_OK":
+        return prompt
+    if "VERDICT: APPROVE" in prompt and "VERDICT: REQUEST_CHANGES" in prompt:
+        return prompt
+    from . import gate as _gate
+
+    return prompt + _gate.REVIEW_VERDICT_INSTRUCTION
+
+
 def _finalize_dispatch_prompt(
     member,
     prompt,
@@ -349,6 +361,7 @@ def _finalize_dispatch_prompt(
     read_only=None,
     skip_standard_prompt=False,
     no_tools: bool | None = None,
+    role: str | None = None,
     team=None,
 ):
     effective = apply_standard_prompt(
@@ -360,6 +373,7 @@ def _finalize_dispatch_prompt(
         no_tools=no_tools,
         team=team,
     )
+    effective = _append_review_verdict_constraint(effective, role=role)
     return _append_annotation_constraint(effective, task_kind=task_kind, team=team)
 
 
@@ -1993,6 +2007,7 @@ def _dispatch_bound_cli_impl(
                             if sessions.is_valid_session_id(sid):
                                 persist(sid, status="stopped")
                             return f"[STOPPED] {member} 已停止后台，交由 Terminal 接管", failed_pi_usage
+                    pi_error = None
                     if recover_pi:
                         parsed = adapter.parse_headless_output(
                             res.stdout, output_file=output_file, sessions=sessions,
@@ -2042,7 +2057,9 @@ def _dispatch_bound_cli_impl(
                                 member,
                                 f"[ERROR] {member} {reason}\n[session_id: {expected_sid}]",
                                 team=team,
-                                raw_texts=_pi_cooldown_texts(res.stdout, res.stderr, pi_error=pi_error),
+                                raw_texts=_structured_cooldown_texts(
+                                    protocol, res.stdout, res.stderr, pi_error=pi_error,
+                                ),
                                 include_error_output=False,
                                 task_kind=task_kind,
                                 reviewer=reviewer,
@@ -2061,7 +2078,10 @@ def _dispatch_bound_cli_impl(
                                 err_msg, err_usage = failed_resume(parsed["error"], parsed)
                                 err_msg = _maybe_auto_cooldown(
                                     member, err_msg, team=team,
-                                    raw_texts=(parsed.get("error"), res.stdout, res.stderr),
+                                    raw_texts=_structured_cooldown_texts(
+                                        protocol, res.stdout, res.stderr, parsed_error=parsed.get("error"),
+                                    ),
+                                    include_error_output=False,
                                     task_kind=task_kind,
                                     reviewer=reviewer,
                                 )
@@ -2075,7 +2095,10 @@ def _dispatch_bound_cli_impl(
                                 member,
                                 f"[ERROR] {member} {parsed['error']}",
                                 team=team,
-                                raw_texts=(parsed.get("error"), res.stdout, res.stderr),
+                                raw_texts=_structured_cooldown_texts(
+                                    protocol, res.stdout, res.stderr, parsed_error=parsed.get("error"),
+                                ),
+                                include_error_output=False,
                                 task_kind=task_kind,
                                 reviewer=reviewer,
                             )
@@ -2106,12 +2129,10 @@ def _dispatch_bound_cli_impl(
                             member,
                             err_msg,
                             team=team,
-                            raw_texts=(
-                                _pi_cooldown_texts(res.stdout, res.stderr, pi_error=pi_error)
-                                if recover_pi
-                                else (res.stdout, res.stderr)
+                            raw_texts=_structured_cooldown_texts(
+                                protocol, res.stdout, res.stderr, pi_error=pi_error,
                             ),
-                            include_error_output=not recover_pi,
+                            include_error_output=False,
                             task_kind=task_kind,
                             reviewer=reviewer,
                         )
@@ -2159,12 +2180,10 @@ def _dispatch_bound_cli_impl(
                         member,
                         spilled,
                         team=team,
-                        raw_texts=(
-                            _pi_cooldown_texts(res.stdout, res.stderr, pi_error=pi_error)
-                            if recover_pi
-                            else (res.stdout, res.stderr)
+                        raw_texts=_structured_cooldown_texts(
+                            protocol, res.stdout, res.stderr, pi_error=pi_error,
                         ),
-                        include_error_output=not recover_pi,
+                        include_error_output=False,
                         task_kind=task_kind,
                         reviewer=reviewer,
                     )
@@ -2307,6 +2326,183 @@ def _pi_cooldown_texts(
     if terminal_error:
         return (terminal_error, stderr)
     return (pi_error, stderr) if pi_error else (stderr,)
+
+
+_NON_ERROR_EVENT_TYPES = frozenset({
+    "tool_result", "tool_use", "tool_call", "tool", "user", "system",
+    "progress", "assistant", "step_start", "step_end", "turn_start", "turn_end", "thinking",
+})
+_NON_ERROR_EVENT_ROLES = frozenset({"tool", "user"})
+_ERROR_DICT_SCALAR_KEYS = (
+    "status", "code", "statusCode", "type", "message", "errorMessage", "detail", "reason",
+)
+
+
+def _extract_error_dict_text(obj: dict[str, Any], *, _depth: int = 0) -> list[str]:
+    if _depth > 4:
+        return []
+    parts: list[str] = []
+    for key in _ERROR_DICT_SCALAR_KEYS:
+        val = obj.get(key)
+        if isinstance(val, bool) or val is None:
+            continue
+        if isinstance(val, (str, int, float)):
+            text = str(val).strip()
+            if text and text not in parts:
+                parts.append(text)
+    nested = obj.get("error")
+    if isinstance(nested, dict):
+        for item in _extract_error_dict_text(nested, _depth=_depth + 1):
+            if item not in parts:
+                parts.append(item)
+    elif isinstance(nested, str) and nested.strip() and nested.strip() not in parts:
+        parts.append(nested.strip())
+    return parts
+
+
+def _extract_event_text_fields(event: dict[str, Any]) -> list[str]:
+    extras: list[str] = []
+    for key in ("message", "result", "text"):
+        val = event.get(key)
+        if isinstance(val, str):
+            text = val.strip()
+            if text and text not in extras:
+                extras.append(text)
+    return extras
+
+
+def _extract_event_error_fragment(event: dict[str, Any]) -> str | None:
+    if not isinstance(event, dict):
+        return None
+    raw_type = event.get("type")
+    ev_type = raw_type.strip().lower() if isinstance(raw_type, str) else ""
+    raw_role = event.get("role")
+    ev_role = raw_role.strip().lower() if isinstance(raw_role, str) else ""
+    if ev_type in _NON_ERROR_EVENT_TYPES or ev_role in _NON_ERROR_EVENT_ROLES:
+        return None
+    if ev_type == "final":
+        reason = event.get("reason")
+        parts: list[str] = []
+        if isinstance(reason, dict):
+            if reason.get("kind") == "completed":
+                return None
+            parts.extend(_extract_error_dict_text(reason))
+        elif isinstance(reason, str):
+            text = reason.strip()
+            if not text or text.lower() == "completed":
+                return None
+            parts.append(text)
+        else:
+            return None
+        for item in _extract_event_text_fields(event):
+            if item not in parts:
+                parts.append(item)
+        return " ".join(parts) if parts else None
+    if ev_type in ("error", "failed", "turn.failed") or event.get("is_error") is True:
+        parts = _extract_error_dict_text(event)
+        for item in _extract_event_text_fields(event):
+            if item not in parts:
+                parts.append(item)
+        return " ".join(parts) if parts else None
+    err = event.get("error")
+    if isinstance(err, dict):
+        parts = _extract_error_dict_text(err)
+        return " ".join(parts) if parts else None
+    if isinstance(err, str) and err.strip():
+        return err.strip()
+    return None
+
+
+def _structured_cooldown_texts(
+    protocol: str | None,
+    stdout: str | None,
+    stderr: str | None,
+    *,
+    parsed_error: str | None = None,
+    pi_error: str | None = None,
+) -> tuple[str | None, ...]:
+    if protocol == "pi":
+        return _pi_cooldown_texts(stdout, stderr, pi_error=pi_error)
+    if protocol in ("grok", "claude", "codex", "agy", "codebuddy", "deepseek"):
+        parts: list[str] = []
+        if isinstance(parsed_error, str) and parsed_error.strip():
+            parts.append(parsed_error.strip())
+        stdout_text = stdout or ""
+        for raw_line in stdout_text.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except (json.JSONDecodeError, ValueError):
+                parts.append(line)
+                continue
+            if isinstance(obj, dict):
+                fragment = _extract_event_error_fragment(obj)
+                if fragment:
+                    parts.append(fragment)
+        if isinstance(stderr, str) and stderr.strip():
+            parts.append(stderr.strip())
+        return tuple(parts)
+    return (parsed_error, stdout, stderr)
+
+
+def _normalize_deepseek_rw_file_modes(cwd: str, *, started_at: float | None = None) -> None:
+    import stat
+
+    root = Path(cwd)
+    try:
+        proc = subprocess.Popen(
+            ["git", "-C", str(root), "status", "--porcelain", "-uall", "-z"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"),
+        )
+        raw, _ = proc.communicate(timeout=10)
+    except Exception:
+        return
+    if proc.returncode != 0 or not raw:
+        return
+    entries = raw.split(b"\x00")
+    i = 0
+    while i < len(entries):
+        entry = entries[i]
+        i += 1
+        if len(entry) < 4 or entry[2:3] != b" ":
+            continue
+        status = entry[:2]
+        rel_bytes = entry[3:]
+        if b"R" in status or b"C" in status:
+            i += 1
+        if not rel_bytes:
+            continue
+        rel_text = os.fsdecode(rel_bytes)
+        rel_path = Path(rel_text)
+        if rel_path.is_absolute() or ".." in rel_path.parts or not rel_path.parts:
+            continue
+        if any(part in (".git", "state") for part in rel_path.parts[:-1]) or rel_path.parts[0] in (".git", "state"):
+            continue
+        name_lower = rel_path.name.lower()
+        if (
+            name_lower.startswith(".env")
+            or name_lower.endswith((".pem", ".key", ".p12", ".jks"))
+            or name_lower.startswith(("id_rsa", "id_ed25519"))
+            or any(token in name_lower for token in ("token", "secret", "credential", "password"))
+        ):
+            continue
+        target = root / rel_path
+        try:
+            st = os.lstat(target)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o600:
+            continue
+        if started_at is not None and st.st_mtime < started_at - 1.0:
+            continue
+        try:
+            os.chmod(target, 0o644)
+        except OSError:
+            pass
 
 
 def _maybe_auto_cooldown(
@@ -2506,6 +2702,7 @@ def _dispatch_deepseek_headless(
                 role=role, reviewed_attempt_id=reviewed_attempt_id, reviewed_files=reviewed_files,
             )
             started = time.perf_counter()
+            started_wall = time.time()
             discovered: dict[str, str | None] = {"session_id": resume_id}
             _monitor_call(
                 monitor.record_run_start,
@@ -2634,9 +2831,15 @@ def _dispatch_deepseek_headless(
             spilled = _spill_long_output(
                 final_text, label=member, max_chars=effective_max_chars, log_dir=log_dir,
             )
+            if mode == "workspace-write" and outcome != "stopped":
+                _normalize_deepseek_rw_file_modes(cwd, started_at=started_wall)
             if outcome == "error" and not annotation_blocked:
                 spilled = _maybe_auto_cooldown(
-                    "deepseek", spilled, team=team, raw_texts=(error, final_text, stdout),
+                    "deepseek", spilled, team=team,
+                    raw_texts=_structured_cooldown_texts(
+                        "deepseek", stdout, None, parsed_error=error,
+                    ),
+                    include_error_output=False,
                     task_kind=task_kind,
                     reviewer=reviewer,
                     author=author,
@@ -2657,6 +2860,7 @@ def _prepare_deepseek_execution(
     skip_standard_prompt: bool,
     reviewer: str | None = None,
     author: str | None = None,
+    role: str | None = None,
     before_finalize: Callable[[str], str] | None = None,
 ) -> tuple[str | None, str | None, str | None]:
     try:
@@ -2680,6 +2884,7 @@ def _prepare_deepseek_execution(
             task_kind=task_kind,
             read_only=read_only,
             skip_standard_prompt=skip_standard_prompt,
+            role=role,
             team=team,
         )
     except ValueError as exc:
@@ -2793,7 +2998,7 @@ def _dispatch_deepseek_channel(
 
     executable, instruction, err = _prepare_deepseek_execution(
         team, packed_prompt, task_kind=task_kind, read_only=(mode == "read-only"),
-        skip_standard_prompt=skip_standard_prompt, reviewer=reviewer,
+        skip_standard_prompt=skip_standard_prompt, reviewer=reviewer, role=role,
         before_finalize=_append_diff_stat,
     )
     if err is not None:
@@ -3000,6 +3205,7 @@ def dispatch_cli(
             read_only=True if meta.get("permission_mode") == "read-only" else None,
             skip_standard_prompt=skip_standard_prompt,
             no_tools=no_tools,
+            role=role,
             team=team,
         )
     except ValueError as exc:
@@ -3204,12 +3410,10 @@ def dispatch_cli(
         member,
         spilled,
         team=team,
-        raw_texts=(
-            _pi_cooldown_texts(res.stdout, res.stderr, pi_error=one_shot_pi_err)
-            if one_shot_protocol == "pi"
-            else (res.stdout, res.stderr)
+        raw_texts=_structured_cooldown_texts(
+            one_shot_protocol, res.stdout, res.stderr, pi_error=one_shot_pi_err,
         ),
-        include_error_output=one_shot_protocol != "pi",
+        include_error_output=False,
         task_kind=task_kind,
         reviewer=reviewer,
     )
@@ -3616,7 +3820,7 @@ def dispatch_deepseek(
 
     executable, instruction, err = _prepare_deepseek_execution(
         data, packed_prompt, task_kind=task_kind, read_only=True,
-        skip_standard_prompt=skip_standard_prompt, author=author,
+        skip_standard_prompt=skip_standard_prompt, author=author, role=role,
     )
     if err is not None:
         return err

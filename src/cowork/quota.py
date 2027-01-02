@@ -2843,12 +2843,25 @@ def detect_quota_exhaustion(text: str | None) -> str | None:
     return None
 
 
+_TRANSIENT_RATE_LIMIT_RE = re.compile(
+    r"(?:http(?:/\d(?:\.\d)?)?\s*429|too[_\s-]+many[_\s-]+requests|rate[_\s-]?limit(?:ed|[_\s-]?exceeded)?|触发限流|请求频率超限)",
+    re.IGNORECASE,
+)
+_HARD_QUOTA_EXHAUSTION_RE = re.compile(
+    r"(?:quota[_\s-]?(?:exhausted|exceeded)|insufficient[_\s-]?quota|resource[_\s-]?exhausted|"
+    r"usage[_\s-]+limit|credits?[_\s-]?exhausted|insufficient[_\s-]+balance|"
+    r"额度已用尽|额度不足|余额不足|配额已用尽|超出配额|调用额度已耗尽)",
+    re.IGNORECASE,
+)
+
+
 def extract_reset_at(
     text: str | None,
     *,
     now: datetime | None = None,
     member: str | None = None,
     default_minutes: int = DEFAULT_AUTO_COOLDOWN_MINUTES,
+    matched_reason: str | None = None,
 ) -> datetime:
     """Infer a future reset timestamp from error text, official quota cache, or safe default."""
     current = _now(now)
@@ -2905,13 +2918,38 @@ def extract_reset_at(
         try:
             from . import provider_quota
             cached = provider_quota.get_cached_quotas().get(member)
-            raw_official = cached.get("reset_at") if isinstance(cached, dict) else None
-            if isinstance(raw_official, str) and raw_official.strip():
-                parsed = datetime.fromisoformat(raw_official.replace("Z", "+00:00"))
-                if parsed.tzinfo is None:
-                    parsed = parsed.replace(tzinfo=current.tzinfo)
-                if parsed > current:
-                    return max(min_dt, min(parsed, max_dt))
+            if isinstance(cached, dict):
+                ratio = cached.get("remaining_ratio")
+                if ratio is None:
+                    windows = cached.get("windows") if isinstance(cached.get("windows"), list) else []
+                    ratios = [
+                        float(w["remaining_ratio"])
+                        for w in windows
+                        if isinstance(w, dict) and isinstance(w.get("remaining_ratio"), (int, float))
+                    ]
+                    ratio = min(ratios) if ratios else None
+                exhausted = provider_quota.is_entry_exhausted(cached, now=current)
+                reason_text = matched_reason if matched_reason is not None else raw
+                has_hard_exhaustion = bool(
+                    _HARD_QUOTA_EXHAUSTION_RE.search(raw)
+                    or _HARD_QUOTA_EXHAUSTION_RE.search(reason_text or "")
+                )
+                if (
+                    not exhausted
+                    and not has_hard_exhaustion
+                    and isinstance(ratio, (int, float))
+                    and ratio > 0.05
+                    and _TRANSIENT_RATE_LIMIT_RE.search(reason_text or "")
+                ):
+                    minutes = max(_MIN_AUTO_COOLDOWN_MINUTES, int(default_minutes))
+                    return current + timedelta(minutes=minutes)
+                raw_official = cached.get("reset_at")
+                if isinstance(raw_official, str) and raw_official.strip():
+                    parsed = datetime.fromisoformat(raw_official.replace("Z", "+00:00"))
+                    if parsed.tzinfo is None:
+                        parsed = parsed.replace(tzinfo=current.tzinfo)
+                    if parsed > current:
+                        return max(min_dt, min(parsed, max_dt))
         except Exception:
             pass
 
@@ -2938,7 +2976,7 @@ def auto_record_cooldown(
     current = _now(now)
     canonical = _canonical(member, team)
     reset_dt = extract_reset_at(
-        error_text, now=current, member=canonical, default_minutes=default_minutes,
+        error_text, now=current, member=canonical, default_minutes=default_minutes, matched_reason=matched,
     )
     reason = f"自动检测限流/额度耗尽: {matched}"
     return set_cooldown(

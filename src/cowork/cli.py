@@ -1143,7 +1143,7 @@ def pack_context(
 
     constraint = (
         "## 范围与控长约束\n"
-        "仅基于上述切片作答，严禁全仓扫描无关文件；无缺陷仅回 APPROVE，"
+        "仅基于上述切片作答，严禁全仓扫描无关文件；无缺陷首行输出 VERDICT: APPROVE，"
         "有缺陷/改动仅列「位置｜结论｜实测证据」且总长<=600字，禁复述背景。"
     )
     # Prioritize goal and requested target files before git status/diff sections.
@@ -1241,6 +1241,7 @@ def _build_gate_parser() -> Parser:
             p.add_argument("--platform", choices=gate.PLATFORMS, default="generic")
             p.add_argument("--task-kind", required=True, choices=gate.KINDS)
             p.add_argument("--web-receipt")
+            p.add_argument("--web-evidence")
             p.add_argument("--delivery-file", dest="delivery_files", action="append", help="File to verify (repeat for each deliverable)")
             p.add_argument("--require-matching-fingerprint", action="store_true")
             p.add_argument("--task-id", help="Defaults to the task directory name unless attempt-id is supplied")
@@ -1254,6 +1255,7 @@ def _build_gate_parser() -> Parser:
     d.add_argument("--task-kind", required=True, choices=gate.KINDS)
     d.add_argument("--channel", required=True, choices=gate.ALL_DISPATCH_CHANNELS)
     d.add_argument("--fallback-reason", choices=gate.FALLBACK_REASONS)
+    d.add_argument("--web-evidence")
     d.add_argument("--context-file")
     d.add_argument("--require-context-if-exists")
 
@@ -1263,6 +1265,7 @@ def _build_gate_parser() -> Parser:
     r.add_argument("--author-family", required=True)
     r.add_argument("--reviewer-family", required=True)
     r.add_argument("--web-receipt")
+    r.add_argument("--web-evidence")
     r.add_argument("--fallback-reason")
     r.add_argument("--expected-task-id")
     r.add_argument("--expected-frozen-file")
@@ -2978,6 +2981,11 @@ def main(argv: list[str] | None = None) -> int:
     watch_p.add_argument("--stream", action="store_true", help="Stream logs in this terminal")
     watch_p.add_argument("--once", action="store_true", help="Print one snapshot and exit")
     watch_p.add_argument("--json", action="store_true")
+    wait_p = sub.add_parser("wait", help="Wait for an async background job to reach a terminal state")
+    wait_p.add_argument("--job-id", required=True)
+    wait_p.add_argument("--poll-interval", type=float, default=0.5)
+    wait_p.add_argument("--no-result", action="store_true")
+    wait_p.add_argument("--json", action="store_true")
     pack_p = sub.add_parser("pack-context", help="Build a local brief from files and a Git diff")
     pack_p.add_argument("--goal", default="", help="Briefly describe the task")
     pack_p.add_argument("--files", nargs="*", default=[], help="Files or line ranges (path or path:start-end)")
@@ -3188,6 +3196,18 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(result["command"])
             return 0 if result["ok"] else 1
+        elif args.command == "wait":
+            from . import reviews
+            state = reviews.wait_job(
+                args.job_id,
+                poll_interval=args.poll_interval,
+                include_result=not args.no_result,
+            )
+            ok = state.get("status") == "completed"
+            result = {"ok": ok, "job_id": args.job_id, **state}
+            if not args.json and not args.no_result and isinstance(state.get("result"), str):
+                print(state["result"])
+                return 0 if ok else 1
         elif args.command == "pack-context":
             result = pack_context(
                 goal=args.goal,
@@ -3226,6 +3246,7 @@ def main(argv: list[str] | None = None) -> int:
             "monitor": "先运行 status --json 或检查 state/monitor/ 权限；--limit 须为正整数、--interval 须为正数。",
             "resume": "先运行 sessions tasks --task-id <id> --json 核对任务会话与原生会话文件，再重试。",
             "watch": "请用 monitor --json 核对任务或派单编号。",
+            "wait": "请核对 --job-id 是否有效且任务产物可读。",
             "pack-context": "核对 --files 路径是否在工作区内且为非软链常规文件，--max-chars 须 >= 500。",
         }
         result = {"ok": False, "reason": str(exc), "hint": hints[args.command]}
