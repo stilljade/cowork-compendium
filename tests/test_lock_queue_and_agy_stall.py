@@ -104,7 +104,7 @@ class LockQueueTests(unittest.TestCase):
                 [queued] = monitor.list_runs(active_only=True)
                 self.assertEqual(queued["status"], "queued_for_lock")
                 self.assertEqual(queued["lock_wait"]["holder_task_id"], "owner-task")
-            outcome, _ = result.result(timeout=5)
+            outcome, _, _ = result.result(timeout=5)
         self.assertIn("test stop after lock", outcome)
         [acquired] = acquired_runs
         self.assertEqual(acquired["status"], "running")

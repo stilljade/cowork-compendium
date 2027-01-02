@@ -211,7 +211,7 @@ class ModelCapability:
 _GPT_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 _GPT_SOURCE = "config/team.json effort_levels + DeepSeek contextTimeline (base 262144 / [1M] 1000000)"
 _GEMINI_SOURCE = "pi-gemini-app openai-contract.mjs MODEL_SPECS / REASONING_EFFORT_LEVELS"
-_AGY_SOURCE = "antigravity effort-suffixed model names + pi-gemini-app Gemini 4 spec (256000/16384)"
+_AGY_SOURCE = "antigravity effort-suffixed model names + pi-gemini-app Gemini 2.5 spec (256000/16384)"
 _QUICK_TEXT_KINDS = frozenset(
     {"research", "planning", "writing", "novel_writing", "doc_review", "second_opinion"}
 )
@@ -332,11 +332,11 @@ MODEL_CAPABILITIES: dict[str, ModelCapability] = {
         model_id="grok-3",
         label="Grok 3",
         reasoning=True,
-        supported_effort_levels=("medium",),
-        context_window=256000,
+        supported_effort_levels=("low", "medium", "high", "xhigh"),
+        context_window=500000,
         max_output_tokens=None,
         supported_task_kinds=LLM_TASK_KINDS,
-        source="~/.grok/agent-host/models_cache.json (grok-3, 256k, fixed medium)",
+        source="~/.grok/agent-host/models_cache.json (grok-3, 256k/500k)",
     ),
     "Auto": ModelCapability(
         model_id="Auto",

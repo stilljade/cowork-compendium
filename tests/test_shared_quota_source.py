@@ -138,7 +138,13 @@ class SharedQuotaSourceTests(unittest.TestCase):
         self.assertEqual(web["cooldown"]["reason"], "共享额度源 Codex（codex）额度冷却中：window exhausted")
 
     def test_generated_skill_documents_shared_quota(self):
+        import copy
+
         skill = sync_code_first_skill.DEFAULT_SKILL_PATH.read_text(encoding="utf-8")
-        self.assertIn("**共享额度联动（`quota_source`）**：`chatgpt_web`（ChatGPT Web）→ `codex`（Codex）", skill)
         with redirect_stdout(io.StringIO()):
             self.assertEqual(sync_code_first_skill.main(["--check"]), 0)
+        mutated = copy.deepcopy(self.team)
+        mutated["members"]["chatgpt_web"]["quota_source"] = "claude"
+        ok, detail = sync_code_first_skill.check_skill_sync(skill, mutated)
+        self.assertFalse(ok)
+        self.assertTrue(detail)

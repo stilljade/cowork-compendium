@@ -733,6 +733,55 @@ class CliTests(unittest.TestCase):
         self.assertIn('项目索引', text)
         self.assertIn('claude', text)
 
+    def test_guide_slim_budget_and_skill_refs(self):
+        import re
+
+        guide_path = config.GUIDE_FILE
+        raw = guide_path.read_bytes()
+        self.assertLessEqual(len(raw), 6656, f"guide.json exceeded 6.5 KB slim budget: {len(raw)} bytes")
+        text = raw.decode('utf-8')
+        data = json.loads(text)
+        for key in ('schema_version', 'sections', 'team_notes', 'commands', 'projects'):
+            self.assertIn(key, data)
+        refs = re.findall(r'\.agents/skills/[A-Za-z0-9_./-]+\.md', text)
+        self.assertTrue(refs)
+        for rel in refs:
+            target = config.ROOT / rel
+            self.assertTrue(target.is_file(), f"dangling skill ref in guide.json: {rel}")
+        for required in (
+            '.agents/skills/cowork-visual-channels/SKILL.md',
+            '.agents/skills/cowork-session-ops/SKILL.md',
+            '.agents/skills/code-first-ops/references/dispatch-and-gate-pitfalls.md',
+        ):
+            self.assertIn(required, refs)
+        for skill_rel in (
+            '.agents/skills/cowork-visual-channels/SKILL.md',
+            '.agents/skills/cowork-session-ops/SKILL.md',
+        ):
+            content = (config.ROOT / skill_rel).read_text(encoding='utf-8')
+            self.assertTrue(content.startswith('---\nname: '), skill_rel)
+            self.assertIn('\ndescription:', content)
+        team = config.load_team()
+        visual_skill = (config.ROOT / '.agents/skills/cowork-visual-channels/SKILL.md').read_text(encoding='utf-8')
+        self.assertEqual(team['channel_routing']['image'][0], 'chatgpt_web')
+        self.assertEqual(team['channel_routing']['video'][0], 'google_flow')
+        cw = team['members']['chatgpt_web']['web']
+        gf = team['members']['google_flow']['web']
+        self.assertIn(f"默认 `{cw['default_model']}` / `{cw['default_effort']}`、`fast_mode={str(cw['fast_mode']).lower()}`", visual_skill)
+        ic = cw['task_profiles']['image_complex']
+        idraft = cw['task_profiles']['image_draft']
+        vf = cw['task_profiles']['video_fallback']
+        self.assertIn(f"`image_complex` 为 `{ic['model']}` / `{ic['effort']}`", visual_skill)
+        self.assertIn(f"`image_draft` 为 `{idraft['model']}` / `{idraft['effort']}`", visual_skill)
+        self.assertIn(f"`video_fallback` 为 `{vf['model']}` / `{vf['effort']}`", visual_skill)
+        self.assertIn(f"生图默认 `{gf['model_by_task_kind']['image']}` / `{gf['effort_by_task_kind']['image']}`、`fast_mode={str(gf['fast_mode']).lower()}`", visual_skill)
+        self.assertIn(f"视频默认 `{gf['model_by_task_kind']['video']}` / `{gf['effort_by_task_kind']['video']}`、`fast_mode={str(gf['fast_mode']).lower()}`", visual_skill)
+        scripts = team['policies'].get('visual_channel_scripts') or {}
+        if 'chatgpt_web' in scripts:
+            self.assertIn(scripts['chatgpt_web'], visual_skill)
+        if 'google_flow' in scripts:
+            self.assertIn(scripts['google_flow'], visual_skill)
+
     def test_load_guide_rejects_invalid_shapes(self):
         from cowork.config import load_guide
         good = {'sections': [{'title': '规则', 'items': ['一条规则']}]}

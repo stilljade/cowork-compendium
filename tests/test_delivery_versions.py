@@ -333,7 +333,7 @@ class VersionMetricsTests(unittest.TestCase):
         calls.append(dict(base, task_id="pending", attempt_id="extra"))
         report = router.cost_efficiency_report(snapshot=dict(attempts=calls, acceptances=decisions))
         self.assertEqual(report["version_metrics"], dict(
-            accepted_tasks=4, first_pass_tasks=1, first_pass_rate=0.25, business_rework_tasks=1,
+            accepted_tasks=4, first_pass_tasks=2, first_pass_rate=0.5, business_rework_tasks=1,
             env_rework_tasks=1, unclassified_rework_tasks=1, business_rework_rate=0.25,
             total_passed_acceptances=4, reviewer_bound_acceptances=1, reviewer_binding_rate=0.25,
             complete_measured_passed_tasks=2, incomplete_or_estimated_tasks=2,

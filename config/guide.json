@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "title": "Co-Work Compendium — Agent Guide",
   "priority": [
     "`Maintainer 当次原话`",
@@ -12,105 +12,74 @@
       "id": "dispatch",
       "title": "分级调度与 PM 边界",
       "items": [
-        "**开工路由** 运行 `python3 -B tools/workflow_entry.py show --entry <入口>` 读取规则。主会话用 `manage.py sessions claim --main-cli <入口> --session-id <会话编号>` 登记，再用 `manage.py status --json` 核对。运行 `pm decide` 判断执行方式。已派单成员沿用原卡，不接管主会话。",
-        "**视频/图像任务默认路由**：按 `config/team.json` 的 `channel_routing` 执行——`image` 首选 `chatgpt_web`（默认 `gpt-5-pro` / `medium`、`Fast` 关闭，复杂精修 `image_complex` 升 `high`，快速草图 `image_draft` 用 `gpt-5` / `low`，经 `config.resolve_web_config` 解析模型与思考深度配置），`video` 首选 `google_flow`（默认 `veo-3-flash` / `medium`），均配跨家族只读复核；派单前用 `pack-context` 打包最小上下文。",
-        "**单人执行** 仅在目标明确、范围局部且可逆、风险低、验证充分、不涉及核心链路、外发或付费时传 `--isolated`。确定性任务用 `deterministic` 和 `local`。",
-        "**团队执行** 核心链路、跨模块开发、公开内容与视觉任务须跨家族独立只读复核。自动路由用 `pm start --mode auto`，传任务类型、档位、风险、可验证性、复核人和五项验收字段。用 `run --dry-run` 预览，去掉预览参数执行，用 `status --task-id <编号>` 查看进度。执行返回 `current_session` 后在本会话主写，用 `pm finish` 记录结果，验收另行办理。",
-        "**入口与 PM** 由 `pm_by_main_cli` 映射。ChatGPT 与 Codex 入口由 Codex 直接主写，禁止自调。Antigravity 桌面端列入 `policies.pm_only_members`，只在担任 PM 时启用。AGY 独立执行位使用 `agy_worker`。DeepSeek 支持 `deepseek` 入口。"
+        "**开工与分级**：`sessions claim` → `status --json` → `pm decide`。满足「目标明确+确定性+低返工无外发」可单兵；定方向/公域视觉成稿/定价策略/跨文件复杂实现走团队（`pm start`/`finish`，1 写 + 1 跨家族只读审，未验收不结案）。",
+        "**PM 边界**：按 `config/team.json` 动态解析 `pm_by_main_cli` 与 `pm_direct_author_by_main_cli`；独立 AGY 为 `agy_worker`；禁 PM 子进程自调。",
+        "**浏览器与视觉**：仅用 `ego-browser`（受限时仅 EGO MCP，均不可用即停，禁 Chrome/Playwright 等）；`image` 首选 `chatgpt_web`、`video` 首选 `google_flow`，禁降级，遇 `auth_or_captcha` 即停。"
       ]
     },
     {
       "id": "gates",
       "title": "代码化硬门禁（执行前必过）",
       "items": [
-        "**跨家族复核** 运行 `manage.py gate check-role --author <A> --reviewer <B>`。未登记主会话时无静态兜底。同家族禁止互审。直接主写授权见 `policies.pm_direct_author_by_main_cli`，其他 PM 紧急接手须传 `--fallback-reason` 和 `--fallback-evidence`。",
-        "**派单默认强制（风险分级 + 省额度防护）**：`dispatch_cli` / `dispatch_deepseek` 必须显式传入 `task_kind`；写入/主写成员执行非 `research` 类任务时默认必须指定跨家族 `reviewer`，`dispatch_deepseek` 和 `start_deepseek_job` 执行非 `research` 任务时必须传原作者 `author`。`dispatch_deepseek` / `start_deepseek_job` 恒只读不提权；显式 DeepSeek 通道 `deepseek_ro` 恒只读，`deepseek_rw` 仅 `code` / `script` 且通过真实 `deepseek` 身份、跨家族 `reviewer`、PM 与配额门禁后才用 `workspace-write`，不追加目录。默认禁止 PM 通过 CLI 子进程自调（`block_pm_self_cli_dispatch: true`，防同池双扣；当前会话主写直接走 `check-role` 授权）；同步派单输出超过 `dispatch_limits.max_return_chars`（默认 1500 字）自动落盘到 `state/logs/` 并仅返回精简摘要。",
-        "**诚实红绿灯与零跳过**：`manage.py check` 自动切入项目 `.venv` 执行全量单测（含 MCP 层），任何 `skipped > 0` 或测试失败一律判红（退出码非 0）；`manage.py doctor` 检查当前配置启用的核心本地 CLI、网页渠道依赖与 DeepSeek 补丁，任一缺失即判红，红灯状态下阻断交付。",
-        "**执行与复核** 按 `channel_routing`、`review_candidates` 和实时状态派单。低额度预警 `low_quota` 和避峰时段 `avoid_window` 允许可用成员参与跨家族复核，`available=false`、暂停或冷却时不可选。用 `pack-context` 提供最小文件切片。视觉渠道遇认证或人工验证立即停止并报告，禁止擅自切换。",
-        "**交付证据** 先用 `gate pre-review` 核对作者日志和全部交付物，再派审。契约任务可用 `accept --run-check` 绑定主写和复核尝试。提供独立的 `brief.md`、作者日志和复核文件。`thread.md` 可选，如存在须为独立非空常规文件。正文、代码、脚本逐项传 `--delivery-file`。代码与脚本先运行 `manage.py check --json --bind <任务编号> <派单编号> --delivery-file <文件>`，把返回的 `verify_evidence` 路径传给 `manage.py gate check-delivery --verify-evidence`，保持任务编号、派单编号、文件组和工作区一致。图片和视频另需 `--web-receipt`。",
-        "**视觉双绿灯**：前端/视觉任务须先定 `visual_spec.md`，出实机渲染截图经独立多模态审者 `VISUAL-PASS` 后方可总装交付。",
-        "**交付禁令** 禁止新增解释性注解。保留类型、装饰器和必要指令。成稿与证据分开。检查失败或异常时阻断交付，修复后用正例和反例实测用户路径。"
+        "**跨家族复核**：先过 `gate check-role`，禁同家族互审；未授权 PM 应急主写须附 `--fallback-reason` 与 `--fallback-evidence`。",
+        "**派单与切片**：必传 `task_kind`，非 `research` 写单必传跨家族 `reviewer`（`dispatch_deepseek` 恒只读并必传 `author`）；先用 `pack-context` 切片，超 1500 字自动落盘 `state/logs/`。",
+        "**红绿灯与交付**：`check` 切 `.venv` 零跳过（`skipped>0` 判红），`doctor` 缺核心 CLI 判红；交付须齐备 `brief.md`、作者日志、跨家族复核，并用 `check --json --bind` 绑定指纹后交 `gate check-delivery`；前端/视觉须过 `visual_spec.md`、`VISUAL-PASS` 与 Web 回执。"
       ]
     },
     {
       "id": "autonomy",
       "title": "红绿灯自治边界",
       "items": [
-        "**审稿绑定实证与事前短输出协议**：代码/脚本跨家族审稿须对照运行态证据（测试退出码、关键输出或实机截图），每条缺陷须附复现命令/代码探针与实际输出，未实际验证的猜测与主观风格偏好一律不报；**事前控长**：无实质缺陷仅回复 `APPROVE` 及 `<=100` 字依据，有缺陷或改动仅按「位置｜问题/结论｜复现与证据」精炼输出且总回复控制在 `600` 字内，禁止复述背景或全文总结。",
-        "**复杂任务标准派单提示词（Codex / DeepSeek / Claude）**：仅对 `doc_review` / `second_opinion` 自动前置标准复述与控长提示词（`planning`、`script`、`code`、`writing` 等已豁免；高频小范围定向 `doc_review` 可显式传 `skip_standard_prompt=True` 省复述开销）；只读架构/主审方（`start_cli_job` / `start_deepseek_job` + `read_job`）落脚为给出可直接执行的裁决方案或逐条修改清单，严禁越权改文件。",
-        "**Attack the Premise**：同一假设连修两次仍未过门禁或测试，立即停线，写明隐含前提并设计最小实验证伪，不再堆补丁。",
-        "**出现问题就解决问题（不调度硬边界）**：成员遇脚本、超时、协议或工具异常时，**严禁绕开该成员直接换人**，必须先定位根因并修复；**只有成员额度耗尽（`cooldown` 冷却中）或已停用（`paused: true`）时才允许不调度**（机器门禁：`python3 -B manage.py gate check-skip --member <成员>`）。",
-        "**🟢 绿灯（直接做完汇报）**：只读调研、草稿、明确范围内小改、编译/单测/机检、定位并修复成员工具故障。",
-        "**🟡 黄灯（给结论 + 2–3 选项 + 推荐，等拍板）**：Bug 根因修复选型、跨模块架构改动、高影响删除/改价。",
-        "**🔴 红灯（必须 Maintainer 当次明确同意）**：任何 `git commit` / `git push` / 强推、对外发布、发消息、付费、账号登录或人工验证。"
+        "**审稿实证与控长**：缺陷必附复现与实测输出，无缺陷仅回 `APPROVE` 及 `<=100` 字依据，有缺陷按「位置｜问题｜证据」控 `600` 字内；`complex_task_prefix` 仅默认前置 `doc_review`/`second_opinion`。",
+        "**证伪与故障修根因**：同假设连修两次未过立即停线证伪；成员脚本/超时/协议异常须修根因禁绕开，仅 `paused`/`cooldown` 经 `gate check-skip` 核验后可跳过。",
+        "**🟢 绿灯**：常规只读调研、草稿、明确小改、单测机检、修复工具故障，直做汇报。",
+        "**🟡 黄灯**：外部拒签风控不可逆、内外部标尺背离、不可逆路线、架构/根因选型、高影响删改或拿不准，先跨家族合议再给 2–3 选项与推荐等拍板。",
+        "**🔴 红灯**：`git commit`/`push`、外发、发消息、付费、登录与人工验证，须当次同意。"
       ]
     },
     {
       "id": "delivery",
       "title": "精炼交付格式（每任务 1 条）",
       "items": [
-        "开篇标明「PM 个人建议」或「团队合议（含成员）」，固定 4 段：",
-        "1. **结论**：做了什么、是否达成目标；",
-        "2. **分工与记录** 说明各成员的工作与产物路径，按需使用 `pm export-thread` 导出记录。",
-        "3. **验证证据**：实测命令与退出码/结果；",
-        "4. **未覆盖项 / 待拍板项**：已知边界、风险或需 Maintainer 确认事项。"
-      ]
-    },
-    {
-      "id": "references",
-      "title": "按需领域规范",
-      "items": [
-        "公开文档与技术文章审稿须核对事实依据、链接完整性与脱敏边界。"
+        "开篇标「PM 个人建议」或「团队合议（含成员）」，固定 4 段：",
+        "1. **结论**：做了什么、是否达成；2. **分工与记录**：成员产物路径（按需 `pm export-thread`）；3. **验证证据**：实测命令与结果；4. **未覆盖/待拍板**：边界风险或待确认项。"
       ]
     },
     {
       "id": "session-binding",
       "title": "主会话与 worker 会话绑定",
       "items": [
-        "主 Agent 在主会话首次派单时传 `main_cli`（当前主 CLI，如 `deepseek` / `codex` / `claude`）与 `main_session_id`（当前主会话 ID；DeepSeek 可用 `$DEEPSEEK_SESSION_ID`，Codex/Claude 用自身会话 ID 或会话开启时生成的稳定 UUID，同一主会话内保持同值），或先执行 `manage.py sessions claim --main-cli <cli> --session-id <id>`；中台会记住当前活动主会话，之后同主会话的派单可省略这两个参数。两者只提供其一仍视为无效参数。",
-        "绑定键 = `(main_cli, main_session_id, worker, mode, project_root)`：同一主会话在同一项目反复派给同一 worker 时复用原生会话（Codex `exec resume <id>`、Claude `--resume <id>`）；切主会话时必须带新 `main_cli`/`main_session_id`（或重新 claim）以覆盖活动主会话，旧绑定休眠按最后使用时间满 14 天清理。",
-        "新主会话可用 `manage.py sessions tasks` 查旧任务及其 worker 会话。用 `--task-id` 精确查询，或用 `--search` 按任务 ID 或简报标题搜索（忽略大小写）。`--since` 和 `--until` 按上海时间的更新日期筛选（YYYY-MM-DD，含当天），筛选条件可组合，`--limit` 限制返回记录数。找到任务 ID 后传给 `dispatch_cli(..., task_id=..., fresh_session=False)` 续接。",
-        "会话按角色和 worker 读写变体分槽（如 `codex_ro` / `codex_rw`），同一绑定串行执行；同一任务按原生 session ID 续接。业务返修或额度节流引起模型或思考深度变化时，验证绑定后重建会话。续接失败时保留原任务会话并报告错误；绑定及 usage 指标落盘 `state/sessions/bindings.json`（`manage.py sessions status --json` 查看）。原生 resume 已接入 Codex（`exec resume`）、Claude（`--resume`）、Gemini Pi（Pi `--session`）与Antigravity（agy `--conversation`）；Gemini Pi/agy 的绑定派单结果末尾附 `[session_id: <id>]`（即终端/会话 ID），未接入原生续接的 worker 按一次性派单处理。同步与异步派单均禁止手传 `timeout_sec`，保持默认 `None`。长任务优先走异步 job。`fresh_session=True` 强制新会话；新 `task_id` 默认新建会话。上下文 token 用于观测，压缩由支持该功能的 worker CLI 原生处理，Cowork 不按固定 token 阈值重置或拒绝续接。**Gemini Pi硬约束**：派单必须传 `task_id`（同任务续调用同 id，新任务换 id 即默认新建会话）。正文创作（`novel_writing`）默认用 `gemini-pro` + `medium` 思考档。派单自动前置收敛提示，要求先产出最小可交付结果再深挖。",
-        "**受管浏览器** 先读 `ego-browser skill`。只使用 ego-browser 或 EGO MCP。macOS 下派单、接管和验收的子进程受浏览器启动限制。",
-        "**默认原生非交互流与真实只读沙箱**：`dispatch_cli` / `dispatch_deepseek` / `start_cli_job` / `start_deepseek_job` 默认 `terminal=False`，不再每次弹可见终端：`codex_ro` 和 `codex_rw` 分别继承 `:read-only` 和 `:workspace` 权限并附加浏览器限制，`deepseek_ro`/`dispatch_deepseek` 固定 `--permission-mode read-only`（`deepseek_rw` 为 `workspace-write`），全量真实 usage 入账并写入 `state/monitor/events.jsonl`、`live.log` 与 `runs.json`；仅在显式传 `terminal=True` 时才走交互终端。若 `config/team.json` 的 `policies.require_visible_terminal` 显式改回 `true`，门禁仍会拦截 `terminal=False`。",
-        "**实时监控与一键接管**：`manage.py monitor [--follow] [--open] [--active] [--limit 20] [--interval 1.0] [--dry-run] [--json]` 查看活跃/最近 run（含 queued_for_lock 等锁状态和 AGY 停滞提示、成员/角色/模式、耗时、最新进度、真实 token 与缓存率、接管命令）；`--open` 复用单个固定 tmux 监控窗 `cowork-monitor`（不重复弹窗）。`manage.py resume --task-id <id> [--member <m>] [--dry-run] [--json]` 校验原生会话文件/ID 后，用原生交互命令（`codex resume <sid>`、`deepseek --profile headless --permission-mode <read-only|workspace-write> --session-id <sid> -`、`pi --approve --session <file>`、`claude --resume <sid>`、`agy --resume <sid>`）在单个 macOS Terminal 窗口接管。"
+        "绑定键 `(main_cli, main_session_id, worker, mode, project_root)` 落盘 `state/sessions/bindings.json`（只读/可写分槽串行，14 天清理，切会话重 claim）；派单默认 `terminal=False` 走原生沙箱与 `state/monitor/` 监控。"
+      ]
+    },
+    {
+      "id": "skills",
+      "title": "按需通道与操作手册（Skill 路由）",
+      "items": [
+        "**视觉/浏览器**：`.agents/skills/cowork-visual-channels/SKILL.md`",
+        "**会话/监控/接管**：`.agents/skills/cowork-session-ops/SKILL.md`",
+        "**派单/DeepSeek/避坑**：`.agents/skills/code-first-ops/references/dispatch-and-gate-pitfalls.md`"
       ]
     }
   ],
   "team_notes": {
     "dispatch": [
-      "成员 ID 保留 `deepseek`，显式模式变体为 `deepseek_ro` / `deepseek_rw`。默认执行 `deepseek`；审稿/调研继续通过 `dispatch_deepseek` / `start_deepseek_job`（恒只读），需要显式选择模式时走 `dispatch_cli` / `start_cli_job` 的 `deepseek_ro` / `deepseek_rw`。",
-      "**派单备忘**：DeepSeek 使用 `deepseek --profile headless --patch config/deepseek_patches/<level>.yml --permission-mode <read-only|workspace-write> --json -`。调用 `dispatch_deepseek` 或 `start_deepseek_job` 时恒为 `read-only` 不提权，除 `research` 外须传原作者 `author`；`deepseek_ro` 恒只读；`deepseek_rw` 仅 `code` / `script` 且须传跨家族 `reviewer`，通过真实 `deepseek` 身份、PM 与配额门禁后使用 `workspace-write`，不追加目录。默认禁止 PM 自调 `agy --print`（防同池双扣）；同步派单输出超 `1500` 字符自动落盘 `state/logs/` 仅回摘要；派单前优先用 `pack-context` 裁剪上下文限制冷启动 CLI 全仓扫描。长耗时派单优先通过 MCP 异步接口 `start_cli_job` / `start_deepseek_job` + `read_job` 跨连接查回结果，避开 60s 同步客户端超时。",
-      "**复杂任务默认提示词**：仅在 `doc_review` / `second_opinion` 自动前置标准提示词（`planning` / `code` / `script` / `writing` 默认跳过以省额度；详见 `config/team.json`）。"
+      "实时成员、模型预设与权限前缀以 `config/team.json` 和 `status --json` 为准，长耗时派单走 MCP 异步 `start_*_job` + `read_job`。"
     ],
-    "effort_routing": "按 task_profile 匹配模型与思考深度。pm reject --rework-type 区分 local_fix、missing_evidence、reasoning 和 env。推理不足按 escalation_ladder 升档，其他类型优先沿用有效档位。连续两次业务返修后停止，环境故障不计入。route --report 展示验收、任务档位和复核统计。PM 主会话沿用本身的选择。",
-    "orca_bots": [
-      "**团队分工**：PM 随主会话入口动态切换（无静态默认 PM）。执行与主核查/审阅按 `channel_routing` 和 `review_candidates` 选派（如 AGY、Codex、Gemini Pi、AWS Quick、Doubao、Grok、DeepSeek、CodeBuddy、Claude；Gemini Pi、AGY 与 Antigravity 同属 Gemini 严禁互审，即使 Antigravity 是 PM 也不例外），审核使用只读通道，不得自审或同家族互审。"
-    ]
+    "effort_routing": "按成员能力与 team.json 任务预设选思考深度；route 仅展示历史不改档；PM 沿用自身选择。"
   },
   "commands": [
-    "python3 -B tools/workflow_entry.py show --entry codex --json",
-    "python3 -B manage.py pm decide --task-kind code --task-profile development --risk low --verifiability strong --isolated --json",
-    "python3 -B manage.py status --json   # 成员与内核健康",
-    "python3 -B manage.py check --json    # 只读语法审计 + 全量单测（自动切 .venv，0 skip）",
-    "python3 -B manage.py doctor          # 本机必需 CLI、DeepSeek 补丁与配置体检",
-    "python3 -B manage.py gate check-role --author claude --reviewer deepseek",
-    "python3 -B manage.py pack-context --goal \"...\" --files src/a.py:1-80 --out /tmp/brief.md  # 纯本地 0-token 打包精简派单上下文",
-    "python3 -B manage.py guide --json    # 本指南的机器可读输出",
-    "python3 -B manage.py sessions claim --main-cli <cli> --session-id <id>  # 声明/切换当前主会话",
-    "python3 -B manage.py sessions status --json  # 查看活动主会话与 worker 绑定",
-    "python3 -B manage.py sessions usage --json   # 查看各绑定 token/缓存命中，做冷热基线对比",
-    "python3 -B manage.py sessions tasks --search M4 --since 2026-12-20 --until 2026-12-20 --limit 10 --json",
-    "python3 -B manage.py pm export-thread --task-id <id> [--out <path>] [--json]  # 从任务卡与账本导出尝试、用量和验收意见",
-    "python3 -B manage.py route --report --json  # 按任务查看首过率、平均返修轮次和每项交付的净输入",
-    "python3 -B manage.py cleanup --dry-run --json  # 预览失效派单、终端与会话锁的清理范围",
-    "python3 -B manage.py ui [--open] [--json]  # 实时控制台 http://127.0.0.1:8765/dashboard，--open 使用 ego-browser 打开控制台",
-    "python3 -B manage.py pill status --json  # 查看 macOS 原生顶部悬浮胶囊运行状态与二进制指纹",
-    "python3 -B manage.py pill {start,stop,restart,build} [--json] [--force] [--foreground] [--server-url URL] [--expanded]  # 管理顶部胶囊生命周期（不安装 LaunchAgent）",
-    "python3 -B manage.py monitor --json   # 活跃/最近派单监控快照（真实 token 与缓存率）",
-    "python3 -B manage.py monitor --follow --open   # 复用单个 cowork-monitor 监控窗实时滚动",
-    "python3 -B manage.py resume --task-id <id> --member <m> --dry-run --json  # 预览原生会话接管命令",
-    "python3 -B manage.py resume --task-id <id> --member <m>  # 打开单个 Terminal 接管"
+    "python3 -B manage.py status --json | doctor | check --json",
+    "python3 -B manage.py gate {check-role,check-dispatch,check-delivery,check-skip}",
+    "python3 -B manage.py pack-context --goal <g> --files <f> --out <p>",
+    "python3 -B manage.py guide --json",
+    "python3 -B manage.py sessions {claim,status,usage,tasks} --json",
+    "python3 -B manage.py pm export-thread --task-id <id> --json",
+    "python3 -B manage.py route --report --json | cleanup --dry-run --json",
+    "python3 -B manage.py ui [--open] [--json]",
+    "python3 -B manage.py pill {status,start,stop,restart,build}",
+    "python3 -B manage.py monitor [--follow] [--active] [--json]",
+    "python3 -B manage.py resume --task-id <id> --member <m> [--json]"
   ],
   "projects": {
     "registry": "/path/to/example/projects.json",

@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import hashlib
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -17,182 +19,54 @@ DEFAULT_TEAM_PATH = REPO_ROOT / "config" / "team.json"
 DEFAULT_SKILL_PATH = REPO_ROOT / ".agents" / "skills" / "code-first-ops" / "SKILL.md"
 
 
-def _format_active_members(members: dict[str, Any], *, tier: str | None = None) -> str:
-    items: list[str] = []
-    for member_id, info in members.items():
-        if not isinstance(info, dict) or info.get("paused") is True:
+def _team_routing_snapshot(team: dict[str, Any]) -> dict[str, Any]:
+    members = team.get("members", {})
+    policies = team.get("policies", {})
+    member_snap: dict[str, Any] = {}
+    for member, info in sorted(members.items()):
+        if not isinstance(info, dict):
             continue
-        if tier is not None and info.get("tier") != tier:
-            continue
-        name = str(info.get("name") or "").strip()
-        family = str(info.get("family") or "").strip()
-        if name and family:
-            items.append(f"`{member_id}`（{name} / `{family}`）")
-        elif name:
-            items.append(f"`{member_id}`（{name}）")
-        elif family:
-            items.append(f"`{member_id}`（`{family}`）")
-        else:
-            items.append(f"`{member_id}`")
-    return "、".join(items) if items else "无"
-
-
-def _format_paused_members(members: dict[str, Any]) -> str:
-    items: list[str] = []
-    for member_id, info in members.items():
-        if not isinstance(info, dict) or info.get("paused") is not True:
-            continue
-        name = str(info.get("name") or "").strip()
-        reason = str(info.get("paused_reason") or "").strip()
-        if name and reason:
-            items.append(f"`{member_id}`（{name}：{reason}）")
-        elif name:
-            items.append(f"`{member_id}`（{name}）")
-        elif reason:
-            items.append(f"`{member_id}`（{reason}）")
-        else:
-            items.append(f"`{member_id}`")
-    return "、".join(items) if items else "无"
-
-
-def _format_low_quota_members(members: dict[str, Any]) -> str:
-    items: list[str] = []
-    for member_id, info in members.items():
-        if not isinstance(info, dict) or info.get("quota_status") != "low":
-            continue
-        name = str(info.get("name") or "").strip()
-        note = str(info.get("quota_note") or "").strip()
-        if name and note:
-            items.append(f"`{member_id}`（{name}：{note}）")
-        elif name:
-            items.append(f"`{member_id}`（{name}）")
-        elif note:
-            items.append(f"`{member_id}`（{note}）")
-        else:
-            items.append(f"`{member_id}`")
-    return "、".join(items) if items else "无"
-
-
-def _format_pm_direct_author(policies: dict[str, Any], members: dict[str, Any]) -> str:
-    direct = policies.get("pm_direct_author_by_main_cli")
-    if not isinstance(direct, dict) or not direct:
-        return "无"
-    grouped: dict[str, list[str]] = {}
-    for entry, pm_id in direct.items():
-        if not isinstance(entry, str) or not isinstance(pm_id, str):
-            continue
-        grouped.setdefault(pm_id, []).append(entry)
-    items: list[str] = []
-    for pm_id, entries in grouped.items():
-        info = members.get(pm_id)
-        name = str(info.get("name") or "").strip() if isinstance(info, dict) else ""
-        entry_text = "/".join(f"`{entry}`" for entry in entries)
-        if name:
-            items.append(f"`{pm_id}`（{name}，入口 {entry_text}）")
-        else:
-            items.append(f"`{pm_id}`（入口 {entry_text}）")
-    return "、".join(items) if items else "无"
-
-
-def _format_review_candidates(candidates: list[Any], members: dict[str, Any]) -> str:
-    items: list[str] = []
-    for candidate in candidates:
-        member_id = str(candidate)
-        info = members.get(member_id)
-        if isinstance(info, dict) and info.get("paused") is True:
-            items.append(f"`{member_id}`（暂停）")
-        elif isinstance(info, dict) and info.get("quota_status") == "low":
-            items.append(f"`{member_id}`（额度偏紧）")
-        else:
-            items.append(f"`{member_id}`")
-    return "、".join(items) if items else "无"
-
-
-def _format_web_channel_configs(members: dict[str, Any]) -> str:
-    items: list[str] = []
-    for member_id, info in members.items():
-        if not isinstance(info, dict) or info.get("paused") is True:
-            continue
+        item: dict[str, Any] = {}
+        for field in ("tier", "paused", "paused_reason", "quota_status", "quota_note", "quota_source"):
+            if field in info:
+                item[field] = info[field]
         web = info.get("web")
-        if not isinstance(web, dict):
-            continue
-        default_model = str(web.get("default_model") or "").strip()
-        default_effort = str(web.get("default_effort") or "").strip()
-        worker_levels = web.get("worker_effort_levels") or []
-        cap = str(worker_levels[-1]).strip() if isinstance(worker_levels, list) and worker_levels else ""
-        fast_label = "开" if web.get("fast_mode") else "关"
-        profiles = web.get("task_profiles") if isinstance(web.get("task_profiles"), dict) else {}
-        profile_parts: list[str] = []
-        for pkey, prow in profiles.items():
-            if not isinstance(prow, dict):
-                continue
-            pmodel = str(prow.get("model") or "").strip()
-            peffort = str(prow.get("effort") or "").strip()
-            if pkey != "image_default" and pmodel and peffort:
-                profile_parts.append(f"`{pkey}`→`{pmodel}`/`{peffort}`")
-        summary = f"`{member_id}`（默认 `{default_model}` / `{default_effort}`"
-        if cap:
-            summary += f"，自动封顶 `{cap}`"
-        summary += f"，`Fast` {fast_label}"
-        if profile_parts:
-            summary += "；分档：" + "、".join(profile_parts)
-        summary += "）"
-        items.append(summary)
-    return "；".join(items)
+        if isinstance(web, dict):
+            item["web"] = {
+                "default_model": web.get("default_model"),
+                "default_effort": web.get("default_effort"),
+            }
+        member_snap[member] = item
+    policy_keys = (
+        "pm_direct_author_by_main_cli",
+        "visual_channel_scripts",
+        "forbid_builtin_visual_subagent",
+        "forbid_caller_timeout_sec",
+        "skip_member_only_when",
+        "fix_on_error",
+        "frozen_paths",
+    )
+    policy_snap = {k: policies.get(k) for k in policy_keys if k in policies}
+    return {
+        "members": member_snap,
+        "review_candidates": list(team.get("review_candidates", [])),
+        "channel_routing": team.get("channel_routing", {}),
+        "policies": policy_snap,
+    }
 
 
-def _format_skip_policy(policies: dict[str, Any]) -> str:
-    allowed = policies.get("skip_member_only_when")
-    states = allowed if isinstance(allowed, list) and allowed else ["paused", "cooldown"]
-    labels = {"paused": "`paused`（已停用）", "cooldown": "`cooldown`（额度耗尽冷却中）"}
-    rendered = " 或 ".join(labels.get(str(s), f"`{s}`") for s in states)
-    fix_flag = policies.get("fix_on_error", True)
-    suffix = "；遇工具/超时/脚本异常一律先定位修复，禁止绕开成员" if fix_flag else ""
-    return f"仅允许在成员 {rendered} 时不调度{suffix}"
-
-
-def _format_timeout_policy(policies: dict[str, Any]) -> str:
-    if policies.get("forbid_caller_timeout_sec") is not True:
-        return ""
-    return "零超时硬边界（`forbid_caller_timeout_sec`）已全局禁止调用方传入 `timeout_sec`"
+def _team_routing_digest(team: dict[str, Any]) -> str:
+    payload = json.dumps(_team_routing_snapshot(team), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
 def render_team_routing_block(team: dict[str, Any]) -> str:
-    members = team.get("members", {})
-    policies = team.get("policies", {})
-    routing = team.get("channel_routing", {})
-    shared = [
-        f"`{mid}`（{cfg.get('name') or mid}）→ `{source}`（{members[source].get('name') or source}）"
-        for mid, cfg in members.items() if (source := cfg.get("quota_source")) in members
-    ]
-    lines = [
+    digest = _team_routing_digest(team)
+    return "\n".join([
         START_MARKER,
-        "`python3 -B tools/sync_code_first_skill.py` 根据 `config/team.json` 生成。实时查 `manage.py guide --json`。",
-        "",
-        "| 分工 | 配置 |",
-        "|---|---|",
-        f"| Tier-1 核心成员 | {_format_active_members(members, tier='core')} |",
-        f"| Tier-2 外围可插拔成员 | {_format_active_members(members, tier='peripheral')} |",
-        f"| 暂停 | {_format_paused_members(members)} |",
-        f"| 低额度预警成员 | {_format_low_quota_members(members)} |",
-        f"| 主会话 PM 可直接接手（仍须跨家族复核） | {_format_pm_direct_author(policies, members)} |",
-        f"| 复核顺位 | {_format_review_candidates(team.get('review_candidates', []), members)} |",
-        f"| 网页 | {_format_web_channel_configs(members)} |",
-        "",
-        "| task_kind | channel_routing |",
-        "|---|---|",
-    ]
-    grouped = {}
-    for kind, channels in routing.items():
-        grouped.setdefault(tuple(channels), []).append(kind)
-    for channels, kinds in grouped.items():
-        lines.append(f"| {', '.join(kinds)} | {' → '.join(channels)} |")
-    lines.extend(["", f"- 不调度硬边界 {_format_skip_policy(policies)}"])
-    if shared:
-        lines.append("- **共享额度联动（`quota_source`）**：" + "、".join(shared))
-    if rule := _format_timeout_policy(policies):
-        lines.append("- " + rule)
-    return "\n".join([*lines, END_MARKER])
+        f"team.json 指纹 {digest} · 实时路由/成员/视觉/冻结区查 `manage.py guide --json`",
+        END_MARKER,
+    ])
 
 
 def _locate_block(skill_text: str) -> tuple[int, int] | str:
@@ -208,6 +82,20 @@ def _locate_block(skill_text: str) -> tuple[int, int] | str:
     if start_idx >= end_idx:
         return "ERROR: TEAM_ROUTING start marker appears after end marker."
     return (start_idx, end_idx + len(END_MARKER))
+
+
+def _changed_keys(base: dict[str, Any], target: dict[str, Any]) -> list[str]:
+    changed: list[str] = []
+    for key in ("review_candidates", "channel_routing"):
+        if base.get(key) != target.get(key):
+            changed.append(key)
+    for section in ("members", "policies"):
+        b_map = base.get(section) or {}
+        t_map = target.get(section) or {}
+        for subkey in sorted(set(b_map) | set(t_map)):
+            if b_map.get(subkey) != t_map.get(subkey):
+                changed.append(f"{section}.{subkey}")
+    return changed
 
 
 def check_skill_sync(skill_text: str, team: dict[str, Any]) -> tuple[bool, str]:
@@ -230,7 +118,16 @@ def check_skill_sync(skill_text: str, team: dict[str, Any]) -> tuple[bool, str]:
             tofile="config/team.json (expected)",
         )
     )
-    return (False, diff)
+    hint = ""
+    try:
+        base_team = load_team_config(DEFAULT_TEAM_PATH)
+        if current_block == render_team_routing_block(base_team):
+            keys = _changed_keys(_team_routing_snapshot(base_team), _team_routing_snapshot(team))
+            if keys:
+                hint = "\nchanged_keys: " + ", ".join(keys)
+    except Exception:
+        pass
+    return (False, diff + hint)
 
 
 def sync_skill_text(skill_text: str, team: dict[str, Any]) -> str:
@@ -248,6 +145,11 @@ def load_team_config(path: Path = DEFAULT_TEAM_PATH) -> dict[str, Any]:
         data = json.load(handle)
     if not isinstance(data, dict):
         raise ValueError(f"Expected JSON object in {path}")
+    if "routing_policy" in data:
+        sys.path.insert(0, str(REPO_ROOT / "src"))
+        from cowork.config import load_team
+
+        return load_team(path)
     return data
 
 
@@ -277,12 +179,14 @@ def main(argv: list[str] | None = None) -> int:
     team = load_team_config(args.team)
     skill_text = args.skill.read_text(encoding="utf-8")
 
+    updated_text = sync_skill_text(skill_text, team)
+    if len((REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")) + len(updated_text) > 850:
+        raise ValueError("AGENTS.md + SKILL.md 必须 <= 850 字符")
     if args.check:
         ok, detail = check_skill_sync(skill_text, team)
         print(detail)
         return 0 if ok else 1
 
-    updated_text = sync_skill_text(skill_text, team)
     if updated_text != skill_text:
         args.skill.write_text(updated_text, encoding="utf-8")
         print(f"UPDATED: {args.skill}")

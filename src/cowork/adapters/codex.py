@@ -65,6 +65,7 @@ def headless_slim_flags(config_path: Path | None = None) -> list[str]:
         flags.extend(["--disable", feature])
     for name in _enabled_mcp_server_names(config_path):
         flags.extend(["-c", f"mcp_servers.{name}.enabled=false"])
+    flags.extend(["-c", "model_context_window=262144"])
     return flags
 
 
@@ -176,6 +177,7 @@ class CodexAdapter(ProviderAdapter):
     appends_session_suffix = False
     persists_failed_session_id = False
     supports_auto_recovery = False
+    uses_parsed_context_tokens = True
 
     def assemble_command(
         self,
@@ -188,10 +190,7 @@ class CodexAdapter(ProviderAdapter):
         session_protocol: str | None = None,
     ) -> list[str]:
         prefix_flags = list(headless_slim_flags())
-        if not any(
-            isinstance(flag, str) and "service_tier=" in flag
-            for flag in flags
-        ):
+        if not any(isinstance(flag, str) and "service_tier=" in flag for flag in flags):
             prefix_flags.extend(codex_service_tier_flags())
         return super().assemble_command(
             executable=executable,

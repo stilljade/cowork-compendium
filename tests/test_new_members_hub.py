@@ -37,7 +37,10 @@ class NewMembersHubTests(unittest.TestCase):
                 self.assertEqual(entry["cli"]["default_model"], model)
             else:
                 self.assertEqual(entry["cli"]["fixed_model"], model)
-            self.assertIn(member_id, team["review_candidates"])
+            if member_id == "codebuddy":
+                self.assertNotIn(member_id, team["review_candidates"])
+            else:
+                self.assertIn(member_id, team["review_candidates"])
             self.assertEqual(team["pm_by_main_cli"][member_id], member_id)
             self.assertEqual(config.resolve_member_id(f"{member_id}_ro", team), member_id)
             self.assertEqual(config.resolve_member_id(f"{member_id}_rw", team), member_id)
@@ -45,14 +48,15 @@ class NewMembersHubTests(unittest.TestCase):
         # Cross-family checks among the two new members and existing members
         with patch.dict(os.environ, {"COWORK_ACTIVE_PM": "antigravity"}):
             for author, reviewer in (
-                ("doubao", "codebuddy"),
                 ("codebuddy", "doubao"),
                 ("gemini_pi", "doubao"),
-                ("gemini_pi", "codebuddy"),
             ):
                 res = gate.check_role(author, reviewer)
                 self.assertEqual(res["author"], author)
                 self.assertEqual(res["reviewer"], reviewer)
+            for author in ("doubao", "gemini_pi"):
+                with self.assertRaisesRegex(ValueError, "can_review=false"):
+                    gate.check_role(author, "codebuddy")
 
     def test_adapters_build_headless_and_interactive_commands(self) -> None:
         team = config.load_team()
@@ -211,7 +215,7 @@ class AutoCooldownCrossSessionTests(unittest.TestCase):
                         cwd=str(ROOT),
                         task_kind="code",
                         task_profile="code_review",
-                        reviewer="codebuddy",
+                        reviewer="codex",
                         main_cli="agy",
                         main_session_id="session-A",
                     )
@@ -223,7 +227,7 @@ class AutoCooldownCrossSessionTests(unittest.TestCase):
                         cwd=str(ROOT),
                         task_kind="code",
                         task_profile="code_review",
-                        reviewer="codebuddy",
+                        reviewer="codex",
                         main_cli="pi",
                         main_session_id="session-B",
                     )

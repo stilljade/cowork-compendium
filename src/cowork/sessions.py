@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 from zoneinfo import ZoneInfo
 
-from . import config
+from . import budget, config
 from .config import STATE_DIR
 
 logger = logging.getLogger(__name__)
@@ -213,6 +213,133 @@ def _nonneg_int(usage: dict[str, Any], *keys: str) -> int | None:
         if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
             return int(value)
     return None
+
+
+def _pos_int(value: Any) -> int | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+        return int(value)
+    return None
+
+
+def _check_no_symlink_chain(start: Path, end: Path) -> bool:
+    try:
+        rel = end.relative_to(start)
+    except ValueError:
+        return False
+    cursor = start
+    try:
+        if stat.S_ISLNK(cursor.lstat().st_mode):
+            return False
+    except OSError:
+        return False
+    for part in rel.parts:
+        cursor = cursor / part
+        try:
+            if stat.S_ISLNK(cursor.lstat().st_mode):
+                return False
+        except OSError:
+            return False
+    try:
+        end.resolve().relative_to(start.resolve())
+    except (OSError, ValueError, RuntimeError):
+        return False
+    return True
+
+
+def _check_no_symlink_under_root(
+    path: Path,
+    root: Path,
+    *,
+    anchor: Path | None = None,
+) -> bool:
+    if anchor is not None and not _check_no_symlink_chain(anchor, root):
+        return False
+    if not _check_no_symlink_chain(root, path):
+        return False
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode)
+
+
+def _read_regular_file_tail(
+    path: Path,
+    *,
+    root: Path,
+    anchor: Path | None = None,
+    max_bytes: int = 131_072,
+) -> str | None:
+    if max_bytes <= 0 or not _check_no_symlink_under_root(path, root, anchor=anchor):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        truncated = st.st_size > max_bytes
+        if truncated:
+            os.lseek(fd, -max_bytes, os.SEEK_END)
+        chunks: list[bytes] = []
+        remaining = max_bytes if truncated else st.st_size
+        while remaining > 0:
+            chunk = os.read(fd, min(remaining, 65_536))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    text = b"".join(chunks).decode("utf-8", errors="replace")
+    if truncated:
+        if "\n" not in text:
+            return ""
+        text = text.split("\n", 1)[1]
+    return text
+
+
+def _read_regular_json(
+    path: Path,
+    *,
+    root: Path,
+    anchor: Path | None = None,
+    max_bytes: int = 1_048_576,
+) -> Any | None:
+    if max_bytes <= 0 or not _check_no_symlink_under_root(path, root, anchor=anchor):
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
+        chunks: list[bytes] = []
+        total_read = 0
+        while True:
+            chunk = os.read(fd, min(65_536, max_bytes - total_read + 1))
+            if not chunk:
+                break
+            total_read += len(chunk)
+            if total_read > max_bytes:
+                return None
+            chunks.append(chunk)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    try:
+        return json.loads(b"".join(chunks).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, TypeError):
+        return None
 
 
 def explicit_context_tokens(usage: Any) -> int | None:
@@ -493,7 +620,8 @@ def usage_summary() -> list[dict[str, Any]]:
     """Summarize persisted token usage for cold-start/warm-resume comparison."""
     rows: list[dict[str, Any]] = []
     for record in list_bindings():
-        totals = record.get("usage_totals") if isinstance(record.get("usage_totals"), dict) else {}
+        cumulative = _has_cumulative_usage(record)
+        totals = _binding_usage_totals(record)
 
         def total(*names: str) -> int | float:
             value = 0
@@ -521,7 +649,7 @@ def usage_summary() -> list[dict[str, Any]]:
             )
         cached_tokens = sep_cached + gross_cached
         last_usage = record.get("last_usage") if isinstance(record.get("last_usage"), dict) else {}
-        net_semantics = (
+        net_semantics = not cumulative and (
             any(key in totals for key in sep_cache_keys)
             or bool(totals.get("_input_excludes_cache"))
             or record.get("input_excludes_cache") is True
@@ -536,6 +664,7 @@ def usage_summary() -> list[dict[str, Any]]:
         rows.append({
             "main_cli": record.get("main_cli"),
             "main_session_id": record.get("main_session_id"),
+            "session_id": record.get("session_id"),
             "worker": record.get("worker"),
             "mode": record.get("mode"),
             "project_root": record.get("project_root"),
@@ -550,7 +679,32 @@ def usage_summary() -> list[dict[str, Any]]:
     return rows
 
 
-def _usage_totals(existing: Any, usage: Any) -> dict[str, int | float]:
+def _has_cumulative_usage(scope: dict[str, Any]) -> bool:
+    return any(
+        worker in budget._CUMULATIVE_USAGE_MEMBERS or worker.startswith(("codex_", "agy_"))
+        for worker in (str(scope.get("worker") or ""), str(scope.get("worker_member") or ""))
+    )
+
+
+def _binding_usage_totals(record: dict[str, Any]) -> dict[str, int | float]:
+    if _has_cumulative_usage(record) and not record.get("usage_totals_cumulative"):
+        return budget._normalize_usage(record.get("last_usage"))
+    totals = record.get("usage_totals")
+    return totals if isinstance(totals, dict) else {}
+
+
+def _usage_totals(existing: dict[str, Any], usage: Any, *, cumulative: bool) -> dict[str, int | float]:
+    if cumulative:
+        previous = _binding_usage_totals(existing)
+        normalized = budget._normalize_usage(usage)
+        if not normalized:
+            return previous
+        current = budget._usage_counts({**previous, **normalized})
+        if budget._is_monotonic_cum(current, budget._usage_counts(previous)):
+            return budget._token_counts(current)
+        return previous
+
+    existing = _binding_usage_totals(existing)
     totals: dict[str, int | float] = {}
     if isinstance(existing, dict):
         for name, value in existing.items():
@@ -599,7 +753,7 @@ def update_success(
         data = _load_store()
         existing = _binding_for_update(data["bindings"], key, scope)
         session_changed = bool(
-            (existing.get("session_id") and existing.get("session_id") != session_id)
+            existing.get("session_id") != session_id
             or rebuilt_reason
         )
         if normalized_task_id is not None:
@@ -608,6 +762,7 @@ def update_success(
             last_task_id = None
         else:
             last_task_id = existing.get("last_task_id")
+        cumulative = _has_cumulative_usage(scope)
         record = {
             **scope,
             "initial_cwd": _binding_initial_cwd(existing, scope, session_id, session_changed),
@@ -623,7 +778,8 @@ def update_success(
                 or (isinstance(usage, dict) and usage.get("_input_excludes_cache") is True)
             ),
             "context_tokens": context_tokens if context_tokens is not None else (None if session_changed else existing.get("context_tokens")),
-            "usage_totals": _usage_totals(existing.get("usage_totals"), usage),
+            "usage_totals": _usage_totals({} if session_changed else existing, usage, cumulative=cumulative),
+            "usage_totals_cumulative": cumulative,
             "last_task_id": last_task_id,
             "task_indexed": task_indexed,
             "last_rebuilt_reason": rebuilt_reason or existing.get("last_rebuilt_reason"),
@@ -657,7 +813,7 @@ def remember_session(
         data = _load_store()
         existing = _binding_for_update(data["bindings"], key, scope)
         session_changed = bool(
-            (existing.get("session_id") and existing.get("session_id") != session_id)
+            existing.get("session_id") != session_id
             or rebuilt_reason
         )
         if normalized_task_id is not None:
@@ -666,6 +822,7 @@ def remember_session(
             last_task_id = None
         else:
             last_task_id = existing.get("last_task_id")
+        cumulative = _has_cumulative_usage(scope)
         record = {
             **scope,
             "initial_cwd": _binding_initial_cwd(existing, scope, session_id, session_changed),
@@ -677,7 +834,9 @@ def remember_session(
             "turns": int(existing.get("turns", 0)),
             "last_usage": None if session_changed else existing.get("last_usage"),
             "context_tokens": None if session_changed else existing.get("context_tokens"),
-            "usage_totals": existing.get("usage_totals") or {},
+            "usage_totals": {} if session_changed else _binding_usage_totals(existing),
+            "usage_totals_cumulative": _has_cumulative_usage(scope),
+            "input_excludes_cache": bool(not session_changed and existing.get("input_excludes_cache")),
             "last_task_id": last_task_id,
             "task_indexed": task_indexed,
             "last_rebuilt_reason": rebuilt_reason or existing.get("last_rebuilt_reason"),
@@ -700,10 +859,12 @@ def mark_invalid(key: str, reason: str, *, rebuilt_reason: str | None = None,
             record.update(scope)
         record["status"] = "invalid"
         record["session_id"] = None
+        record["usage_totals"] = {}
+        record["last_usage"] = None
+        record["input_excludes_cache"] = False
         record["last_error"] = str(reason)[:500]
         if rebuilt_reason:
             record["last_rebuilt_reason"] = rebuilt_reason
-            record["last_usage"] = None
         record["last_used_at"] = _iso(now)
         record["last_used_ts"] = now
         data["bindings"][key] = record
@@ -1398,7 +1559,16 @@ def parse_deepseek_session_output(stdout: str | bytes | None) -> tuple[set[str],
             if value is not None:
                 usage[key] = usage.get(key, 0) + value
         context_tokens = explicit_context_tokens(sample)
-        if context_tokens is not None:
+        if context_tokens is None:
+            parts = [
+                _nonneg_int(sample, key)
+                for key in ("inputTokens", "cacheReadTokens", "cacheWriteTokens")
+            ]
+            if any(v is not None for v in parts):
+                total = sum(v or 0 for v in parts)
+                if total > 0:
+                    context_tokens = total
+        if context_tokens is not None and context_tokens > 0:
             usage["contextTokens"] = context_tokens
     return ids, usage
 
@@ -1442,6 +1612,73 @@ def _codex_turn_usage(events: list[dict[str, Any]]) -> dict[str, Any] | None:
     return _sum_usage_dicts(other_usages)
 
 
+def _extract_codex_context_tokens_from_events(events: list[dict[str, Any]]) -> int | None:
+    for event in reversed(events):
+        if event.get("type") == "event_msg":
+            payload = event.get("payload")
+            if isinstance(payload, dict) and payload.get("type") == "token_count":
+                info = payload.get("info")
+                if isinstance(info, dict):
+                    last_usage = info.get("last_token_usage")
+                    if isinstance(last_usage, dict):
+                        val = _nonneg_int(last_usage, "input_tokens")
+                        if val is not None and val > 0:
+                            return val
+        if event.get("type") != "turn.completed":
+            explicit = explicit_context_tokens(event.get("usage"))
+            if explicit is not None and explicit > 0:
+                return explicit
+    return None
+
+
+def _read_codex_rollout_context_tokens(session_id: str | None) -> int | None:
+    if not is_valid_session_id(session_id):
+        return None
+    home = Path.home()
+    root = home / ".codex" / "sessions"
+    if not _check_no_symlink_chain(home, root):
+        return None
+    try:
+        if not root.is_dir():
+            return None
+    except OSError:
+        return None
+    candidates: list[tuple[int, Path]] = []
+    try:
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            current = Path(dirpath)
+            safe_dirs: list[str] = []
+            for name in dirnames:
+                try:
+                    if not stat.S_ISLNK((current / name).lstat().st_mode):
+                        safe_dirs.append(name)
+                except OSError:
+                    continue
+            dirnames[:] = safe_dirs
+            for name in filenames:
+                if session_id not in name or not name.endswith(".jsonl"):
+                    continue
+                candidate = current / name
+                try:
+                    st = candidate.lstat()
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    candidates.append((st.st_mtime_ns, candidate))
+    except OSError:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    for _, candidate in candidates:
+        tail = _read_regular_file_tail(candidate, root=root, anchor=home)
+        if not tail:
+            continue
+        events = _parse_json_events(tail)
+        tokens = _extract_codex_context_tokens_from_events(events)
+        if tokens is not None:
+            return tokens
+    return None
+
+
 def parse_codex_output(stdout_text: str, output_file: str | None = None) -> dict[str, Any]:
     events = _parse_json_events(stdout_text)
     session_id = None
@@ -1472,7 +1709,15 @@ def parse_codex_output(stdout_text: str, output_file: str | None = None) -> dict
     text = file_text or (texts[-1].strip() if texts else "")
     if not text and not events:
         text = (stdout_text or "").strip()
-    return {"session_id": session_id, "text": text, "usage": usage}
+    context_tokens = _extract_codex_context_tokens_from_events(events)
+    if context_tokens is None:
+        context_tokens = _read_codex_rollout_context_tokens(session_id)
+    return {
+        "session_id": session_id,
+        "text": text,
+        "usage": usage,
+        "context_tokens": context_tokens,
+    }
 
 
 def parse_claude_output(stdout_text: str, session_id_hint: str | None = None) -> dict[str, Any]:
@@ -1607,6 +1852,46 @@ def parse_pi_output(stdout_text: str, session_id_hint: str | None = None) -> dic
     }
 
 
+def _agy_obj_context_tokens(obj: dict[str, Any]) -> int | None:
+    explicit = explicit_context_tokens(obj)
+    if explicit is not None and explicit > 0:
+        return explicit
+    input_val = _nonneg_int(obj, "input_tokens")
+    cache_val = _nonneg_int(obj, "cache_read_tokens")
+    if input_val is None and cache_val is None:
+        return None
+    total = (input_val or 0) + (cache_val or 0)
+    return total if total > 0 else None
+
+
+def _read_agy_transcript_context_tokens(session_id: str | None) -> int | None:
+    if not is_valid_session_id(session_id):
+        return None
+    home = Path.home()
+    roots = (
+        home / ".gemini" / "antigravity-cli" / "brain",
+        home / ".gemini" / "antigravity" / "brain",
+    )
+    for root in roots:
+        transcript = root / session_id / ".system_generated" / "logs" / "transcript.jsonl"
+        tail = _read_regular_file_tail(transcript, root=root, anchor=home)
+        if not tail:
+            continue
+        events = _parse_json_events(tail)
+        fallback: int | None = None
+        for event in reversed(events):
+            tokens = _agy_obj_context_tokens(event)
+            if tokens is None:
+                continue
+            if event.get("type") == "PLANNER_RESPONSE" or event.get("source") == "MODEL":
+                return tokens
+            if fallback is None:
+                fallback = tokens
+        if fallback is not None:
+            return fallback
+    return None
+
+
 def parse_agy_output(stdout_text: str, session_id_hint: str | None = None) -> dict[str, Any]:
     stripped = (stdout_text or "").strip()
     data: Any = None
@@ -1654,7 +1939,18 @@ def parse_agy_output(stdout_text: str, session_id_hint: str | None = None) -> di
             if not labels:
                 labels.append("unknown")
             error = f"AGY 权限拒绝导致无输出中止: {', '.join(labels)}"
-    return {"session_id": session_id, "text": text, "usage": usage, "error": error}
+    context_tokens = explicit_context_tokens(usage)
+    if context_tokens is None:
+        context_tokens = _read_agy_transcript_context_tokens(session_id)
+    if context_tokens is None and isinstance(data, dict) and data.get("num_turns") == 1 and isinstance(usage, dict):
+        context_tokens = _agy_obj_context_tokens(usage)
+    return {
+        "session_id": session_id,
+        "text": text,
+        "usage": usage,
+        "context_tokens": context_tokens,
+        "error": error,
+    }
 
 
 def parse_quick_output(stdout_text: str, session_id_hint: str | None = None) -> dict[str, Any]:
@@ -1751,7 +2047,83 @@ def _grok_assistant_text(event: dict[str, Any]) -> str:
     return text.strip() if isinstance(text, str) else ""
 
 
-def parse_grok_output(stdout_text: str, session_id_hint: str | None = None) -> dict[str, Any]:
+def _stream_step_context_tokens(raw: Any) -> int | None:
+    if not isinstance(raw, dict):
+        return None
+    explicit = explicit_context_tokens(raw)
+    if explicit is not None and explicit > 0:
+        return explicit
+    parts = (
+        _nonneg_int(raw, "input_tokens", "inputTokens"),
+        _nonneg_int(raw, "cache_read_input_tokens", "cacheReadTokens"),
+        _nonneg_int(raw, "cache_creation_input_tokens", "cacheCreationTokens", "cacheWriteTokens"),
+    )
+    if not any(v is not None for v in parts):
+        return None
+    total = sum(v or 0 for v in parts)
+    return total if total > 0 else None
+
+
+def _read_grok_session_usage_data(session_id: str | None) -> dict[str, Any] | None:
+    if not is_valid_session_id(session_id):
+        return None
+    home = Path.home()
+    root = home / ".grok" / "agent-host" / "sessions"
+    usage_path = root / session_id / "usage.json"
+    data = _read_regular_json(usage_path, root=root, anchor=home)
+    return data if isinstance(data, dict) else None
+
+
+def _read_grok_session_context_tokens(session_id: str | None) -> int | None:
+    data = _read_grok_session_usage_data(session_id)
+    if not isinstance(data, dict):
+        return None
+    blocks: list[dict[str, Any]] = []
+    turns = data.get("turns")
+    if isinstance(turns, list) and turns and isinstance(turns[-1], dict):
+        blocks.append(turns[-1])
+    session_data = data.get("session")
+    if isinstance(session_data, dict):
+        blocks.append(session_data)
+    for block in blocks:
+        explicit = explicit_context_tokens(block)
+        if explicit is not None and explicit > 0:
+            return explicit
+        inp = _pos_int(block.get("inputTokens"))
+        calls = _pos_int(block.get("modelCalls"))
+        if inp is not None and calls is not None:
+            per_call = inp // calls
+            if per_call > 0:
+                return per_call
+    return None
+
+
+def _read_grok_session_usage(session_id: str | None) -> dict[str, Any] | None:
+    data = _read_grok_session_usage_data(session_id)
+    if not isinstance(data, dict):
+        return None
+    session_data = data.get("session")
+    if not isinstance(session_data, dict):
+        return None
+    usage: dict[str, Any] = {}
+    for target, key in (
+        ("input_tokens", "inputTokens"),
+        ("cached_input_tokens", "cachedReadTokens"),
+        ("output_tokens", "outputTokens"),
+    ):
+        value = _nonneg_int(session_data, key)
+        if value is not None:
+            usage[target] = value
+    return usage or None
+
+
+def _parse_stream_json_output(
+    stdout_text: str,
+    session_id_hint: str | None = None,
+    *,
+    member_label: str = "grok",
+    allow_grok_session_fallback: bool = True,
+) -> dict[str, Any]:
     stripped = (stdout_text or "").strip()
     events: list[dict[str, Any]] = []
     if stripped:
@@ -1779,6 +2151,7 @@ def parse_grok_output(stdout_text: str, session_id_hint: str | None = None) -> d
     last_result: dict[str, Any] | None = None
     last_assistant: dict[str, Any] | None = None
     last_result_usage: dict[str, Any] | None = None
+    last_assistant_context: int | None = None
     fallback_usages: list[dict[str, Any]] = []
     fallback_by_msg_id: dict[str, int] = {}
     seen_event_sigs: set[str] = set()
@@ -1794,7 +2167,15 @@ def parse_grok_output(stdout_text: str, session_id_hint: str | None = None) -> d
             last_result = event
         elif kind == "assistant":
             last_assistant = event
-        event_usage = _grok_usage(event.get("usage"))
+        msg_obj = event.get("message") if isinstance(event.get("message"), dict) else {}
+        if kind != "result":
+            raw_u = event.get("usage") if isinstance(event.get("usage"), dict) else (
+                msg_obj.get("usage") if isinstance(msg_obj.get("usage"), dict) else None
+            )
+            step_ctx = _stream_step_context_tokens(raw_u)
+            if step_ctx is not None:
+                last_assistant_context = step_ctx
+        event_usage = _grok_usage(event.get("usage")) or _grok_usage(msg_obj.get("usage"))
         if event_usage is not None:
             if kind == "result":
                 last_result_usage = event_usage
@@ -1802,7 +2183,6 @@ def parse_grok_output(stdout_text: str, session_id_hint: str | None = None) -> d
                 event_sig = json.dumps(event, sort_keys=True, ensure_ascii=False, default=str)
                 if event_sig not in seen_event_sigs:
                     seen_event_sigs.add(event_sig)
-                    msg_obj = event.get("message") if isinstance(event.get("message"), dict) else {}
                     raw_msg_id = (
                         event.get("message_id")
                         or msg_obj.get("id")
@@ -1827,7 +2207,7 @@ def parse_grok_output(stdout_text: str, session_id_hint: str | None = None) -> d
             detail_text = _grok_error_text(detail)
             subtype = event.get("subtype")
             if not detail_text:
-                detail_text = f"is_error ({subtype})" if subtype else "grok CLI 返回错误"
+                detail_text = f"is_error ({subtype})" if subtype else f"{member_label} CLI 返回错误"
             error = detail_text
 
     if last_result_usage is not None:
@@ -1867,7 +2247,38 @@ def parse_grok_output(stdout_text: str, session_id_hint: str | None = None) -> d
             if candidate:
                 text = candidate
                 break
-    return {"session_id": session_id, "text": text, "usage": usage, "error": error}
+    if events and last_result is None and error is None:
+        error = f"{member_label} 缺失终态 result 事件（疑似流中断或提前终止）"
+    if allow_grok_session_fallback and usage is None and is_valid_session_id(session_id):
+        usage = _read_grok_session_usage(session_id)
+    context_tokens = last_assistant_context
+    if context_tokens is None and last_result is not None:
+        context_tokens = explicit_context_tokens(last_result.get("usage"))
+    if context_tokens is None and allow_grok_session_fallback and is_valid_session_id(session_id):
+        context_tokens = _read_grok_session_context_tokens(session_id)
+    if (
+        context_tokens is None
+        and last_result is not None
+        and last_result.get("num_turns") == 1
+        and isinstance(last_result.get("usage"), dict)
+    ):
+        context_tokens = _stream_step_context_tokens(last_result.get("usage"))
+    return {
+        "session_id": session_id,
+        "text": text,
+        "usage": usage,
+        "context_tokens": context_tokens,
+        "error": error,
+    }
+
+
+def parse_grok_output(stdout_text: str, session_id_hint: str | None = None) -> dict[str, Any]:
+    return _parse_stream_json_output(
+        stdout_text,
+        session_id_hint=session_id_hint,
+        member_label="grok",
+        allow_grok_session_fallback=True,
+    )
 
 
 def parse_stream_json_output(
@@ -1876,9 +2287,12 @@ def parse_stream_json_output(
     *,
     member_label: str = "cli",
 ) -> dict[str, Any]:
-    parsed = parse_grok_output(stdout_text, session_id_hint=session_id_hint)
-    if parsed.get("error") == "grok CLI 返回错误" and member_label != "grok":
-        parsed["error"] = f"{member_label} CLI 返回错误"
+    parsed = _parse_stream_json_output(
+        stdout_text,
+        session_id_hint=session_id_hint,
+        member_label=member_label,
+        allow_grok_session_fallback=(member_label == "grok"),
+    )
     if not parsed.get("text"):
         stripped = (stdout_text or "").strip()
         if stripped and not stripped.startswith("{"):

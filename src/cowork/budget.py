@@ -12,8 +12,10 @@ import hashlib
 import io
 import json
 import logging
+import math
 import os
 import stat
+import sys
 import threading
 import time
 import uuid
@@ -29,7 +31,9 @@ logger = logging.getLogger("cowork.budget")
 
 USAGE_DIR = STATE_DIR / "usage"
 LEDGER_FILE = USAGE_DIR / "ledger.jsonl"
+_DEFAULT_LEDGER_FILE = LEDGER_FILE.resolve()
 CHARS_PER_TOKEN = 4
+_CUMULATIVE_USAGE_MEMBERS = frozenset({"codex", "agy_worker"})
 
 _GLOBAL_CAP_KEYS = ("daily_calls", "daily_input_tokens", "daily_output_tokens")
 _MEMBER_CAP_KEYS = frozenset({
@@ -52,10 +56,86 @@ def today() -> str:
     return time.strftime("%Y-%m-%d", time.localtime())
 
 
-def estimate_tokens(chars: int) -> int:
-    if not isinstance(chars, int) or chars <= 0:
+def estimate_tokens(chars: int = 0, *, text: str | None = None) -> int:
+    if isinstance(text, str) and text:
+        non_ascii = sum(1 for ch in text if ord(ch) > 127)
+        ascii_chars = len(text) - non_ascii
+        estimated = math.ceil((non_ascii * 2) / 3 + ascii_chars / CHARS_PER_TOKEN)
+        extra = (
+            chars - len(text)
+            if isinstance(chars, int) and not isinstance(chars, bool) and chars > len(text)
+            else 0
+        )
+        return estimated + ((extra + CHARS_PER_TOKEN - 1) // CHARS_PER_TOKEN if extra > 0 else 0)
+    if not isinstance(chars, int) or isinstance(chars, bool) or chars <= 0:
         return 0
     return (chars + CHARS_PER_TOKEN - 1) // CHARS_PER_TOKEN
+
+
+def _is_test_runner_unisolated(target: Path) -> bool:
+    if target.resolve() != _DEFAULT_LEDGER_FILE:
+        return False
+    from . import quota
+
+    if quota._TEST_SUITE_ACTIVE:
+        return True
+    if os.environ.get("COWORK_IN_CHECK_WORKER") == "1":
+        return True
+    if os.environ.get("PYTEST_CURRENT_TEST") or "pytest" in sys.modules:
+        return True
+    main_mod = sys.modules.get("__main__")
+    if getattr(main_mod, "__package__", None) == "unittest":
+        return True
+    main_file = getattr(main_mod, "__file__", None)
+    if isinstance(main_file, str) and Path(main_file).name.startswith("test_"):
+        return True
+    argv0 = sys.argv[0] if sys.argv else ""
+    if argv0 and ("pytest" in argv0 or Path(argv0).name.startswith("test_")):
+        return True
+    return False
+
+
+def is_placeholder_attempt(row: Mapping[str, Any]) -> bool:
+    return (
+        isinstance(row, Mapping)
+        and row.get("source") == "pm.current_session"
+        and bool(row.get("estimated"))
+        and int(row.get("output_tokens") or 0) == 0
+        and row.get("duration_ms") is None
+    )
+
+
+def _is_cache_measured(row: Mapping[str, Any]) -> bool:
+    return (
+        not row.get("estimated")
+        and row.get("input_measured", True) is not False
+        and int(row.get("input_tokens") or 0) > 0
+        and (bool(row.get("input_complete")) or int(row.get("cached_input_tokens") or 0) > 0)
+    )
+
+
+def _is_monotonic_cum(cur: tuple[int, int, int], prev: tuple[int, int, int]) -> bool:
+    return (
+        cur[0] >= prev[0] and cur[1] >= prev[1] and cur[2] >= prev[2]
+        and cur[0] - cur[1] >= prev[0] - prev[1]
+    )
+
+
+def _usage_counts(row: Mapping[str, Any]) -> tuple[int, int, int]:
+    return (
+        int(row.get("input_tokens") or 0),
+        int(row.get("cached_input_tokens") or 0),
+        int(row.get("output_tokens") or 0),
+    )
+
+
+_TOKEN_KEYS = ("input_tokens", "cached_input_tokens", "uncached_input_tokens", "output_tokens")
+
+
+def _token_counts(counts: tuple[int, int, int]) -> dict[str, int]:
+    inputs, cached, outputs = counts
+    return dict(input_tokens=inputs, cached_input_tokens=cached,
+                uncached_input_tokens=inputs - cached, output_tokens=outputs)
 
 
 def ledger_path() -> Path:
@@ -189,6 +269,8 @@ def _invalidate_ledger_cache(path: Path) -> None:
 
 
 def _append_event(path: Path, event: dict[str, Any]) -> None:
+    if _is_test_runner_unisolated(path):
+        raise ValueError("测试不得写入中台实际用量账本")
     line = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
     with path.open("a", encoding="utf-8") as handle:
         handle.write(line + "\n")
@@ -338,6 +420,8 @@ def _merge_attempts(events: list[dict[str, Any]], day: str | None = None) -> lis
                 "output_tokens": int(event.get("output_tokens") or 0),
                 "estimated": bool(event.get("estimated", False)),
                 "cached": bool(event.get("cached", False)),
+                "usage_delta": bool(event.get("usage_delta", False)),
+                "cumulative_usage": event.get("cumulative_usage") if isinstance(event.get("cumulative_usage"), dict) else None,
                 "outcome": event.get("outcome") or "running",
                 "duration_ms": event.get("duration_ms"),
                 "error": event.get("error"),
@@ -363,6 +447,12 @@ def _merge_attempts(events: list[dict[str, Any]], day: str | None = None) -> lis
                 current["cached_input_tokens"] = int(event["cached_input_tokens"])
             if event.get("uncached_input_tokens") is not None:
                 current["uncached_input_tokens"] = int(event["uncached_input_tokens"])
+            if isinstance(event.get("session_id"), str) and event["session_id"].strip():
+                current["session_id"] = event["session_id"].strip()
+            if "usage_delta" in event:
+                current["usage_delta"] = bool(event.get("usage_delta"))
+            if isinstance(event.get("cumulative_usage"), dict):
+                current["cumulative_usage"] = dict(event["cumulative_usage"])
             if event.get("role") in ("author", "reviewer") and current.get("role") is None:
                 current["role"] = event["role"]
         else:
@@ -373,14 +463,66 @@ def _merge_attempts(events: list[dict[str, Any]], day: str | None = None) -> lis
             if event.get("role") in ("author", "reviewer") and current.get("role") is None:
                 current["role"] = event["role"]
     rows = [attempts[attempt_id] for attempt_id in order]
+    _deduplicate_cumulative_usage(rows)
     if day is not None:
         rows = [row for row in rows if row.get("day") == day]
     for row in rows:
+        if row["cached_input_tokens"] > row["input_tokens"]:
+            row["cached_input_tokens"] = row["input_tokens"]
+            row["input_complete"] = False
         net = _net_input(row)
         if row["uncached_input_tokens"] != net:
             row["input_complete"] = False
             row["uncached_input_tokens"] = net
     return rows
+
+
+def _deduplicate_cumulative_usage(rows: list[dict[str, Any]]) -> None:
+    watermarks: dict[tuple[Any, ...], tuple[int, int, int]] = {}
+    previous_sidless: dict[tuple[Any, ...], tuple[int, int, int]] = {}
+    for row in rows:
+        member = row["member"]
+        if not isinstance(member, str) or member not in _CUMULATIVE_USAGE_MEMBERS:
+            continue
+        if row["outcome"] == "running" or row["cached"]:
+            continue
+        raw_task = row["task_id"]
+        task = raw_task.strip() if isinstance(raw_task, str) else ""
+        role = infer_attempt_role(row)
+        task_key = ("task", member, task, role)
+        adjacent = previous_sidless.pop(task_key, None) if task else None
+        if row["estimated"] or row["input_measured"] is False:
+            continue
+        stored = row["cumulative_usage"]
+        if row["usage_delta"] and stored is None:
+            continue
+        cur = _usage_counts(stored if stored is not None else row)
+        if cur[0] < cur[1]:
+            continue
+        sid = row["session_id"]
+        prev = None
+        if isinstance(sid, str) and sid.strip():
+            key = ("sid", member, sid.strip())
+            prev = watermarks.get(key)
+            watermarks[key] = cur
+            if (
+                prev is None and adjacent is not None
+                and all(a > b for a, b in zip(cur, adjacent))
+                and cur[0] - cur[1] > adjacent[0] - adjacent[1]
+            ):
+                prev = adjacent
+        elif task:
+            previous_sidless[task_key] = cur
+            if role != "reviewer" and cur != adjacent:
+                prev = adjacent
+        if prev is not None and _is_monotonic_cum(cur, prev):
+            row.update(_token_counts((cur[0] - prev[0], cur[1] - prev[1], cur[2] - prev[2])))
+            row["cumulative_usage"] = _token_counts(cur)
+            row["usage_delta"] = True
+        elif stored is not None:
+            row.update(_token_counts(cur))
+            row["cumulative_usage"] = None
+            row["usage_delta"] = False
 
 
 def _net_input(row: dict[str, Any]) -> int:
@@ -394,6 +536,8 @@ def _zero_totals() -> dict[str, int]:
         "cached_input_tokens": 0,
         "uncached_input_tokens": 0,
         "output_tokens": 0,
+        "cache_measured_input_tokens": 0,
+        "cache_measured_cached_tokens": 0,
         "estimated_calls": 0,
     }
 
@@ -412,10 +556,13 @@ def _summarize_attempts(rows: list[dict[str, Any]], day: str) -> dict[str, Any]:
                 "calls": 0, "cache_hits": 0,
                 "input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0,
                 "uncached_input_tokens": 0,
+                "cache_measured_input_tokens": 0, "cache_measured_cached_tokens": 0,
             }
         return table[key]
 
     for row in rows:
+        if is_placeholder_attempt(row):
+            continue
         member_row = bucket(by_member, str(row.get("member") or "unknown"))
         if row.get("cached"):
             totals["cache_hits"] += 1
@@ -435,6 +582,13 @@ def _summarize_attempts(rows: list[dict[str, Any]], day: str) -> dict[str, Any]:
         member_row["output_tokens"] += int(row.get("output_tokens") or 0)
         member_row["cached_input_tokens"] += int(row.get("cached_input_tokens") or 0)
         member_row["uncached_input_tokens"] += _net_input(row)
+        if _is_cache_measured(row):
+            in_tok = int(row.get("input_tokens") or 0)
+            cached_tok = int(row.get("cached_input_tokens") or 0)
+            totals["cache_measured_input_tokens"] += in_tok
+            totals["cache_measured_cached_tokens"] += cached_tok
+            member_row["cache_measured_input_tokens"] += in_tok
+            member_row["cache_measured_cached_tokens"] += cached_tok
         kind = str(row.get("task_kind") or "unknown")
         by_task_kind[kind] = by_task_kind.get(kind, 0) + 1
         model = str(row.get("model") or "unknown")
@@ -452,7 +606,9 @@ def _summarize_attempts(rows: list[dict[str, Any]], day: str) -> dict[str, Any]:
 
 
 def _summarize_acceptances(events: list[dict[str, Any]], day: str | None) -> dict[str, Any]:
-    passed = failed = 0
+    from .routing_engine import is_env
+
+    passed = failed = env_failed = 0
     by_member: dict[str, dict[str, int]] = {}
     by_task_kind: dict[str, dict[str, int]] = {}
     rows = [
@@ -465,18 +621,25 @@ def _summarize_acceptances(events: list[dict[str, Any]], day: str | None) -> dic
         outcome = event.get("outcome")
         if outcome == "passed":
             passed += 1
+            bucket = "passed"
         elif outcome == "failed":
-            failed += 1
+            if is_env(event):
+                env_failed += 1
+                bucket = "env_failed"
+            else:
+                failed += 1
+                bucket = "failed"
         else:
             continue
         for table, key in ((by_member, str(event.get("member") or "unknown")),
                            (by_task_kind, str(event.get("task_kind") or "unknown"))):
-            row = table.setdefault(key, {"passed": 0, "failed": 0})
-            row["passed" if outcome == "passed" else "failed"] += 1
+            row = table.setdefault(key, {"passed": 0, "failed": 0, "env_failed": 0})
+            row[bucket] += 1
     total = passed + failed
     return {
         "passed": passed,
         "failed": failed,
+        "env_failed": env_failed,
         "pass_rate": round(passed / total, 4) if total else None,
         "by_member": by_member,
         "by_task_kind": by_task_kind,
@@ -605,6 +768,8 @@ def begin_dispatch(
     reviewed_attempt_id: str | None = None,
     reviewed_files: Sequence[str | Path] | None = None,
     reviewed_files_sha256: str | None = None,
+    prompt_text: str | None = None,
+    extra_chars: int = 0,
 ) -> str:
     from .sessions import worker_access
 
@@ -620,7 +785,12 @@ def begin_dispatch(
             raise ValueError("empty reviewed_files")
     data = _load_team_for(team)
     canonical = _canonical_member(member, data)
-    prompt_chars = int(prompt_chars or 0)
+    raw_chars = int(prompt_chars or 0)
+    if raw_chars == 0 and isinstance(prompt_text, str):
+        raw_chars = len(prompt_text)
+    extra_chars = int(extra_chars or 0)
+    prompt_chars = raw_chars + extra_chars
+    estimate_chars = len(prompt_text) + extra_chars if isinstance(prompt_text, str) else prompt_chars
     if role not in (None, "author", "reviewer"):
         raise ValueError("role 必须是 'author'、'reviewer' 或 None")
     event = {
@@ -646,7 +816,7 @@ def begin_dispatch(
         "reviewed_files_sha256": reviewed_files_sha256,
         "pid": os.getpid(),
         "prompt_chars": prompt_chars,
-        "input_tokens": estimate_tokens(prompt_chars),
+        "input_tokens": estimate_tokens(estimate_chars, text=prompt_text),
         "output_chars": 0,
         "output_tokens": 0,
         "estimated": True,
@@ -681,23 +851,29 @@ def finish_dispatch(
     *,
     outcome: str = "ok",
     output_chars: int = 0,
+    output_text: str | None = None,
     usage: dict[str, Any] | None = None,
     duration_ms: float | None = None,
     error: str | None = None,
     cached: bool = False,
+    session_id: str | None = None,
 ) -> None:
     normalized = _normalize_usage(usage)
-    output_chars = int(output_chars or 0)
+    raw_out_chars = int(output_chars or 0)
+    if raw_out_chars == 0 and isinstance(output_text, str):
+        raw_out_chars = len(output_text)
     event: dict[str, Any] = {
         "ts": _iso(),
         "day": today(),
         "attempt_id": attempt_id,
         "phase": "finish",
         "outcome": outcome,
-        "output_chars": output_chars,
+        "output_chars": raw_out_chars,
         "duration_ms": round(duration_ms, 2) if duration_ms is not None else None,
         "cached": bool(cached),
     }
+    if isinstance(session_id, str) and session_id.strip():
+        event["session_id"] = session_id.strip()
     if error:
         event["error"] = error
     if "input_tokens" in normalized:
@@ -714,11 +890,20 @@ def finish_dispatch(
         event["output_tokens"] = normalized["output_tokens"]
         event["estimated"] = False
     else:
-        event["output_tokens"] = estimate_tokens(output_chars)
+        event["output_tokens"] = estimate_tokens(raw_out_chars, text=output_text)
         event["estimated"] = True
     with _ledger_lock() as path:
-        # Parent cleanup and child completion can race. Keep the first terminal result.
-        if _is_open(_read_events(path), attempt_id):
+        events = _read_events(path)
+        if _is_open(events, attempt_id):
+            start = next(e for e in reversed(events) if e.get("attempt_id") == attempt_id and e.get("phase") == "start")
+            if start.get("member") in _CUMULATIVE_USAGE_MEMBERS:
+                if "session_id" not in event and start.get("session_id"):
+                    event["session_id"] = start["session_id"]
+                if not event["estimated"] and not cached and outcome != "running" and "input_tokens" in event:
+                    merged = _merge_attempts([*events, event])
+                    row = next(r for r in merged if r["attempt_id"] == attempt_id)
+                    if row["usage_delta"]:
+                        event.update({key: row[key] for key in (*_TOKEN_KEYS, "usage_delta", "cumulative_usage")})
             _append_event(path, event)
 
 
@@ -763,8 +948,17 @@ def record_cache_hit(
 
 
 def consumed_review_ids(events: list[dict[str, Any]]) -> set[str]:
-    return {event["reviewer_attempt_id"] for event in events
-            if event.get("outcome") == "passed" and isinstance(event.get("reviewer_attempt_id"), str)}
+    consumed: set[str] = set()
+    for event in events:
+        if event.get("outcome") != "passed":
+            continue
+        reviewer_attempt_id = event.get("reviewer_attempt_id")
+        if isinstance(reviewer_attempt_id, str) and reviewer_attempt_id:
+            consumed.add(reviewer_attempt_id)
+        extra = event.get("council_reviewer_attempt_ids")
+        if isinstance(extra, list):
+            consumed.update(item for item in extra if isinstance(item, str) and item)
+    return consumed
 
 
 REWORK_TYPES = ("local_fix", "missing_evidence", "reasoning", "env")
@@ -789,6 +983,7 @@ def record_acceptance(
     reviewer_attempt_id: str | None = None,
     delivery_sha256: str | None = None,
     require_match: bool = False,
+    council_reviewer_attempt_ids: Sequence[str] | None = None,
 ) -> None:
     if outcome not in ("passed", "failed"):
         raise ValueError("acceptance outcome must be passed or failed")
@@ -798,12 +993,30 @@ def record_acceptance(
         raise ValueError("invalid rework_type")
     if category == "env" and rework_type is None:
         rework_type = "env"
+    council_ids = council_reviewer_attempt_ids
+    if council_ids is not None:
+        if isinstance(council_ids, (str, bytes)) or not isinstance(council_ids, Sequence):
+            raise ValueError("invalid council_reviewer_attempt_ids")
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for item in council_ids:
+            if not isinstance(item, str) or not item or item in seen:
+                raise ValueError("invalid council_reviewer_attempt_ids")
+            seen.add(item)
+            normalized.append(item)
+        if reviewer_attempt_id and reviewer_attempt_id in seen:
+            raise ValueError("invalid council_reviewer_attempt_ids")
+        council_ids = normalized or None
     data = _load_team_for(team)
     canonical = _canonical_member(member, data)
     with _ledger_lock() as path:
         events = _read_events(path)
-        if outcome == "passed" and reviewer_attempt_id and reviewer_attempt_id in consumed_review_ids(events):
-            raise ValueError("reviewer_attempt_id already accepted")
+        if outcome == "passed":
+            consumed = consumed_review_ids(events)
+            if reviewer_attempt_id and reviewer_attempt_id in consumed:
+                raise ValueError("reviewer_attempt_id already accepted")
+            if council_ids and any(item in consumed for item in council_ids):
+                raise ValueError("council reviewer_attempt_id already accepted")
         rows = _merge_attempts(events)
         used = {
             event.get("source_attempt_id")
@@ -846,6 +1059,7 @@ def record_acceptance(
             "task_profile": task_profile or (match.get("task_profile") if match else None),
             "task_id": task_id or (match.get("task_id") if match else None),
             "reviewer_attempt_id": reviewer_attempt_id,
+            "council_reviewer_attempt_ids": council_ids,
             "delivery_sha256": delivery_sha256,
             "source_attempt_id": match.get("attempt_id") if match else None,
         }

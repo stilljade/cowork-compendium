@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -33,7 +33,7 @@ from .taxonomy import (
     validate_model_capability,
     validate_prompt_budget,
 )
-from . import annotation_guard, browser_policy, budget, host_dispatch, monitor, quota, sessions, terminal as terminal_io
+from . import annotation_guard, browser_policy, budget, monitor, quota, routing_engine, sessions, terminal as terminal_io
 terminal = terminal_io
 from .adapters import (
     base as adapter_base,
@@ -46,15 +46,18 @@ from .adapters import (
     get_adapter,
 )
 
+PiRpcSession = pi_adapter.PiRpcSession
+_PI_RPC_SESSION_CLASS = PiRpcSession
+
 logger = logging.getLogger("cowork.dispatch")
 
 _REAL_SUBPROCESS_RUN = subprocess.run
 
 DEFAULT_CWD = str(ROOT)
 DEFAULT_MAX_RETURN_CHARS = 1500
-DEFAULT_CONTEXT_MAX_CHARS = 12000
+DEFAULT_CONTEXT_MAX_CHARS = 28000
 WRITE_MEMBERS = frozenset({"claude", "claude_adb", "codex_rw", "deepseek_rw", "agy_rw", "grok_rw", "doubao_rw", "codebuddy_rw"})
-READ_ONLY_MEMBERS = frozenset({"codex_ro", "deepseek", "deepseek_ro", "agy_ro", "grok_ro", "doubao_ro", "codebuddy_ro"})
+READ_ONLY_MEMBERS = frozenset({"codex_ro", "deepseek", "deepseek_ro", "agy_ro", "grok_ro", "doubao_ro", "codebuddy_ro", "codebuddy"})
 READ_ONLY_KINDS = frozenset({TaskKind.DOC_REVIEW.value, TaskKind.SECOND_OPINION.value})
 DEEPSEEK_CHANNELS = frozenset({"deepseek_ro", "deepseek_rw"})
 _DEEPSEEK_CHANNEL_MODES = {"deepseek_ro": "read-only", "deepseek_rw": "workspace-write"}
@@ -71,7 +74,7 @@ _ANNOTATION_CONSTRAINT = (
     "be empirical 用一手证据检验假设。"
     "prove empirically 在授权内实跑用户路径，给出预期、实见和证据。"
     "编译不能代替验收。修复要有反例，未验证须明示。复核发现违规即打回。"
-    "获授权发布 npm 时同步 GitHub Release，标题用 v 加版本号，先中文后英文，仅最新正式版标 Latest。"
+    "发 npm 时同步 GitHub Release，标 v 版本号，中英双语，最新正式版标 Latest。"
     + browser_policy.RULE
 )
 
@@ -87,6 +90,56 @@ def _validate_context_files(context_files: Sequence[str] | None) -> list[str]:
             raise ValueError("context_files 每项必须是非空字符串")
         cleaned.append(item.strip())
     return cleaned
+
+
+_RO_SESSION_ROTATE_INPUT_TOKENS = 600_000
+_RW_SESSION_ROTATE_CONTEXT_TOKENS = 180_000
+_RW_SESSION_ROTATE_INPUT_TOKENS = 2_500_000
+_PI_SESSION_ROTATE_CONTEXT_TOKENS = 250_000
+
+
+def _append_review_diff_stat(
+    prompt: str,
+    *,
+    role: str | None,
+    context_files: Sequence[str] | None,
+    include_diff: bool,
+    skip_standard_prompt: bool,
+    cwd: str,
+    task_id: str | None = None,
+) -> str:
+    if (
+        not task_id
+        or role != "reviewer"
+        or context_files
+        or include_diff
+        or skip_standard_prompt
+        or "git diff --stat" in prompt
+    ):
+        return prompt
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
+    try:
+        res = _REAL_SUBPROCESS_RUN(
+            ["git", "-C", cwd, "diff", "--stat"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            env=env,
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return prompt
+    if res.returncode != 0:
+        return prompt
+    raw = (res.stdout or "").strip()
+    if not raw:
+        return prompt
+    lines = raw.splitlines()
+    if len(lines) > 40:
+        raw = "\n".join(lines[:40]) + "\n..."
+    if len(raw) > 2000:
+        raw = raw[:2000].rstrip() + "\n..."
+    return f"{prompt}\n\n## git diff --stat\n```\n{raw}\n```"
 
 
 def _build_packed_prompt(
@@ -162,6 +215,7 @@ def apply_standard_prompt(
     task_kind: str | None = None,
     read_only: bool | None = None,
     skip_standard_prompt: bool = False,
+    no_tools: bool | None = None,
     team: dict[str, Any] | None = None,
 ) -> str:
     """Prepend or normalize the Code-First complex-task prompt from team.json."""
@@ -192,6 +246,9 @@ def apply_standard_prompt(
             if candidate and not candidate.lstrip().startswith("-"):
                 extra_prefix = candidate
     norm_kind = task_kind.strip().lower() if isinstance(task_kind, str) else ""
+    skip_member_prefix = (norm_kind == "novel_writing") if no_tools is None else bool(no_tools)
+    if canonical == "gemini_pi" and skip_member_prefix:
+        extra_prefix = None
     desired_prefix = None
     mode = None
     rw_prefix = None
@@ -291,6 +348,7 @@ def _finalize_dispatch_prompt(
     task_kind=None,
     read_only=None,
     skip_standard_prompt=False,
+    no_tools: bool | None = None,
     team=None,
 ):
     effective = apply_standard_prompt(
@@ -299,6 +357,7 @@ def _finalize_dispatch_prompt(
         task_kind=task_kind,
         read_only=read_only,
         skip_standard_prompt=skip_standard_prompt,
+        no_tools=no_tools,
         team=team,
     )
     return _append_annotation_constraint(effective, task_kind=task_kind, team=team)
@@ -757,7 +816,7 @@ def _budget_begin(
         task_profile=task_profile,
         task_id=task_id,
         session_id=session_id,
-        prompt_chars=len(prompt) if isinstance(prompt, str) else 0,
+        prompt_text=prompt,
         source=source,
         access=meta.get("permission_mode") or sessions.worker_access(member),
         role=role, reviewed_attempt_id=reviewed_attempt_id, reviewed_files=reviewed_files,
@@ -772,6 +831,7 @@ def _budget_finish(
     duration_ms: float | None = None,
     usage: dict[str, Any] | None = None,
     error: str | None = None,
+    session_id: str | None = None,
 ) -> None:
     if not attempt_id:
         return
@@ -780,9 +840,11 @@ def _budget_finish(
             attempt_id,
             outcome=outcome,
             output_chars=len(output) if isinstance(output, str) else 0,
+            output_text=output if isinstance(output, str) else None,
             usage=usage,
             duration_ms=duration_ms,
             error=error,
+            session_id=session_id,
         )
     except Exception as exc:
         logger.warning("budget finish failed attempt=%s err=%s", attempt_id, exc)
@@ -1165,12 +1227,7 @@ def _validate_deepseek_channel(
 
 
 def _is_env_reject_event(event: dict[str, Any]) -> bool:
-    category = event.get("category")
-    if category is not None:
-        return category == "env"
-    # Only legacy events need the framework's fixed failure prefixes.
-    reason = (event.get("reason") or "").strip().lower()
-    return reason.startswith(("verification evidence must ", "spawn_error", "timeout>", "[env]"))
+    return routing_engine.is_env(event)
 
 
 class HealthCircuitOpen(ValueError):
@@ -1206,7 +1263,7 @@ def _rework_history(task_id, member_id):
         if event.get("outcome") != "failed":
             continue
         seen.add(aid)
-        kind = "env" if _is_env_reject_event(event) else event.get("rework_type") or "reasoning"
+        kind = routing_engine.rework_type(event)
         latest = latest or kind
         if kind != "env":
             rejects += 1
@@ -1286,6 +1343,16 @@ def validate_cli_dispatch(
     member_id = "deepseek" if member in DEEPSEEK_CHANNELS else specs[member]["member_id"]
     _check_health(member_id, allow_health_override)
     role = dispatch_role(member, task_kind, reviewer, "dispatch_cli", role, allowed_tools)
+    profile = task_profile if task_profile and task_profile != "local" else None
+    if role == "reviewer":
+        routing_engine.require_capability(team, member_id, task_kind, profile, reviewer=True)
+    else:
+        effective_profile = profile if profile is not None else routing_engine.default_profile_for_kind(task_kind)
+        if effective_profile is not None and (profile is None or not task_kind):
+            routing_engine.require_capability(team, member_id, task_kind, effective_profile)
+        if reviewer:
+            reviewer_id = resolve_member_id(reviewer, team)
+            routing_engine.require_capability(team, reviewer_id, task_kind, profile, reviewer=True)
     route_meta = {}
     is_pm = member_id == resolve_active_pm(team, main_cli=entry, required=False)
     if type(allow_rework_override) is not bool:
@@ -1296,12 +1363,30 @@ def validate_cli_dispatch(
     failures = max(rejects, same_hypothesis_failures)
     if failures >= 2:
         if not allow_rework_override:
-            raise ReworkCircuitOpen(f"rework_circuit_open: {task_id}/{member_id} 连续业务返修或同一假设失败 {failures} 次，请 PM 介入")
+            suggestion = "无可用异构接替成员"
+            if task_id:
+                try:
+                    states = quota.member_availability(team)
+                    for key, circuit in quota.health_circuits(states).items():
+                        states[key]["health_circuit"] = circuit
+                    plan = routing_engine.plan_rework(
+                        task_id, budget.ledger_snapshot(read_only=True), team,
+                        pm=resolve_active_pm(team, main_cli=entry, required=False), states=states, force_circuit=True,
+                        now=quota._now(None), windows=quota._read_cached_quota_windows())
+                    if plan and plan.get("suggested_author"):
+                        suggestion = f"建议 pm handoff --task-id {task_id} --author {plan['suggested_author']}"
+                except (KeyError, TypeError, ValueError, OSError) as exc:
+                    suggestion = f"接替建议不可用 {exc}"
+            raise ReworkCircuitOpen(
+                f"rework_circuit_open: {task_id}/{member_id} 连续业务返修或同一假设失败 {failures} 次，请 PM 介入，{suggestion}")
         route_meta.update(rework_override=True, rework_reject_count=rejects)
         same_hypothesis_failures = 0
     if latest and not is_pm:
         route_meta["rework_reject_count"] = rejects
-        if failures >= 2 or latest in ("env", "local_fix", "missing_evidence"):
+        if latest == "env":
+            reasoning_insufficient = False
+            route_meta["rework_strategy"] = "reroute_same_tier"
+        elif failures >= 2 or latest in ("local_fix", "missing_evidence"):
             reasoning_insufficient = False
             if not fresh_session:
                 route_meta["rework_strategy"] = "warm_same_tier"
@@ -1325,6 +1410,8 @@ def validate_cli_dispatch(
             reasoning_insufficient = True
             route_meta.update(rework_escalated=True, rework_strategy="escalate", route_reason=f"rework:{rejects}")
     if member in DEEPSEEK_CHANNELS:
+        if role == "author" and profile:
+            routing_engine.require_capability(team, member_id, task_kind, profile)
         command, meta = _validate_deepseek_channel(
             member,
             prompt,
@@ -1407,6 +1494,8 @@ def validate_cli_dispatch(
         entry=entry,
         allow_self_cli=allow_self_cli,
     )
+    if role == "author" and profile:
+        routing_engine.require_capability(team, member_id, task_kind, profile)
     if specs[member]["member_id"] == "gemini_pi" and sessions.normalize_task_id(task_id) is None:
         raise ValueError(
             "Gemini Pi派单必须传 task_id（同一任务续调用同一 task_id；新任务换新 task_id，默认新建会话）"
@@ -1459,9 +1548,10 @@ def _dispatch_bound_cli(
     reviewer: str | None = None,
     attempt_id: str | None = None,
     role: str | None = None,
+    raw_prompt: str | None = None,
     on_lock_wait: Callable[[dict[str, Any]], None] | None = None,
     on_lock_acquired: Callable[[], None] | None = None,
-) -> tuple[str, dict[str, Any] | None]:
+) -> tuple[str, dict[str, Any] | None, str | None]:
     monitor_attempt = attempt_id or f"local-{uuid.uuid4().hex[:12]}"
     started = time.perf_counter()
     try:
@@ -1543,6 +1633,7 @@ def _dispatch_bound_cli(
             allow_cache=allow_cache,
             task_profile=task_profile,
             reviewer=reviewer,
+            raw_prompt=raw_prompt,
             on_stdout_line=handler,
             on_process_start=_record_bound_pid,
             on_session=_record_bound_session,
@@ -1574,12 +1665,12 @@ def _dispatch_bound_cli(
         usage=dispatch_usage,
         error=error,
     )
-    return result, dispatch_usage
+    return result, dispatch_usage, session_id
 
 
 def _select_dispatch_task_session(
     task_id: str, *, worker: str, worker_member: str, protocol: str, mode: str,
-    cwd: str, meta: dict[str, Any], role: str = "",
+    cwd: str, meta: dict[str, Any], role: str = "", task_kind: str | None = None,
 ) -> dict[str, Any] | None:
     rebuild = meta.get("rework_strategy") == "rebuild"
     automatic_route = bool(rebuild or meta.get("rework_escalated") or meta.get("auto_economy_reason"))
@@ -1600,6 +1691,64 @@ def _select_dispatch_task_session(
             task_id, worker, reason, record.get("model"), record.get("effort"), model, effort,
         )
         return None
+    if record is not None:
+        usage = record.get("last_usage")
+        raw_ctx = record.get("context_tokens")
+        if type(raw_ctx) in (int, float):
+            measured_context = raw_ctx
+        elif isinstance(usage, dict):
+            measured_context = sessions.explicit_context_tokens(usage) or 0
+        else:
+            measured_context = 0
+        total_input = 0
+        if isinstance(usage, dict):
+            raw_input = usage.get("input_tokens")
+            if type(raw_input) not in (int, float):
+                raw_input = usage.get("inputTokens")
+            total_input = raw_input if type(raw_input) in (int, float) else 0
+            excludes_cache = usage.get("_input_excludes_cache") is True
+            sep_cache_keys = (
+                "cache_read_input_tokens",
+                "cache_read_tokens",
+                "cacheReadTokens",
+                "cacheRead",
+            )
+            if excludes_cache or any(type(usage.get(k)) in (int, float) for k in sep_cache_keys):
+                for k in sep_cache_keys:
+                    raw_cache = usage.get(k)
+                    if type(raw_cache) in (int, float):
+                        total_input += raw_cache
+            if excludes_cache:
+                raw_cached = usage.get("cached_input_tokens")
+                if type(raw_cached) in (int, float):
+                    total_input += raw_cached
+        pi_context_tokens = measured_context if measured_context else (
+            sessions.estimate_context_tokens(usage) if isinstance(usage, dict) else 0
+        )
+        if protocol == "pi" and task_kind != "novel_writing" and pi_context_tokens >= _PI_SESSION_ROTATE_CONTEXT_TOKENS:
+            meta["session_rebuilt_reason"] = "pi_session_context_high"
+            logger.info(
+                "Rotating pi task session task_id=%s worker=%s context=%s",
+                task_id, worker, pi_context_tokens,
+            )
+            return None
+        if mode == "workspace-write" and not (protocol == "pi" and task_kind == "novel_writing") and (
+            measured_context >= _RW_SESSION_ROTATE_CONTEXT_TOKENS
+            or total_input >= _RW_SESSION_ROTATE_INPUT_TOKENS
+        ):
+            meta["session_rebuilt_reason"] = "rw_session_usage_high"
+            logger.info(
+                "Rotating workspace-write task session task_id=%s worker=%s context=%s input=%s",
+                task_id, worker, measured_context, total_input,
+            )
+            return None
+        if mode == "read-only" and isinstance(usage, dict) and total_input >= _RO_SESSION_ROTATE_INPUT_TOKENS:
+            meta["session_rebuilt_reason"] = "ro_session_usage_high"
+            logger.info(
+                "Rotating read-only task session task_id=%s worker=%s input=%s",
+                task_id, worker, total_input,
+            )
+            return None
     return record
 
 
@@ -1632,6 +1781,7 @@ def _dispatch_bound_cli_impl(
     allow_cache: bool = False,
     task_profile: str | None = None,
     reviewer: str | None = None,
+    raw_prompt: str | None = None,
     on_stdout_line: Callable[[str], None] | None = None,
     on_process_start: Callable[[int], None] | None = None,
     on_session: Callable[[str], None] | None = None,
@@ -1659,7 +1809,7 @@ def _dispatch_bound_cli_impl(
             if normalized_task_id is not None and not fresh_session:
                 task_record = _select_dispatch_task_session(
                     normalized_task_id, worker=member, worker_member=worker_member, protocol=protocol,
-                    mode=mode, cwd=cwd, meta=meta, role=role,
+                    mode=mode, cwd=cwd, meta=meta, role=role, task_kind=task_kind,
                 )
             record = sessions.get_binding(key, scope) if key is not None else None
             resume_id = record.get("session_id") if record and record.get("status") != "invalid" else None
@@ -1728,7 +1878,7 @@ def _dispatch_bound_cli_impl(
                         normalized_task_id, member=member, worker_member=worker_member,
                         protocol=protocol, mode=mode, cwd=cwd, session_id=session_id, role=role,
                         model=meta.get("model"), effort=meta.get("effective_effort"), status=status,
-                        session_file=str(path) if path else None, prompt_chars=len(effective_prompt),
+                        session_file=str(path) if path else None, prompt_chars=last_prompt_chars,
                         owner_main=main_identity if status == "completed" else None,
                         context_tokens=measured_context, error=error, note=note, usage=usage,
                     )
@@ -1749,8 +1899,12 @@ def _dispatch_bound_cli_impl(
 
             def failed_resume(reason: str, parsed: dict[str, Any] | None = None):
                 persist(current_resume, status="error", parsed=parsed if recover_pi else None, error=reason)
+                parsed_sid = (parsed or {}).get("session_id")
+                if on_session is not None and protocol in ("codex", "agy") and sessions.is_valid_session_id(parsed_sid):
+                    on_session(parsed_sid)
                 return f"[ERROR] {_strict_resume_error(current_resume, reason)}", (parsed or {}).get("usage")
 
+            last_prompt_chars = len(effective_prompt)
             deadline = time.monotonic() + timeout_sec if recover_pi and timeout_sec is not None else None
             for attempt in range(2):
                 fresh_id = str(uuid.uuid4()) if adapter.needs_fresh_session_id and not current_resume else None
@@ -1765,9 +1919,15 @@ def _dispatch_bound_cli_impl(
                         "new_session_id": fresh_id,
                         "output_file": output_file,
                     }
+                    dispatch_prompt = (
+                        _pi_recovery_prompt(recovery_code)
+                        if recovery_code
+                        else (raw_prompt if current_resume and raw_prompt is not None else effective_prompt)
+                    )
+                    last_prompt_chars = len(dispatch_prompt)
                     command, _ = build_cli_command(
                         member,
-                        _pi_recovery_prompt(recovery_code) if recovery_code else effective_prompt,
+                        dispatch_prompt,
                         executable,
                         model,
                         effort,
@@ -1856,7 +2016,7 @@ def _dispatch_bound_cli_impl(
                                     message for message in reversed(_pi_session_messages(path))
                                     if message.get("role") == "user"
                                 ), {})
-                                if not _prompt_matches(_pi_message_text(last_user), _squash_text(effective_prompt)):
+                                if not _prompt_matches(_pi_message_text(last_user), _squash_text(dispatch_prompt)):
                                     raise ValueError("Pi 会话未记录当前派单提示")
                             except (ValueError, OSError) as exc:
                                 logger.warning("Pi recovery skipped task_id=%s code=%s reason=%s", normalized_task_id, code, exc)
@@ -1909,6 +2069,8 @@ def _dispatch_bound_cli_impl(
                             if not parsed_sid:
                                 return failed_resume("worker 未返回可核验的 session_id", parsed)
                         if parsed.get("error"):
+                            if on_session is not None and protocol in ("codex", "agy") and sessions.is_valid_session_id(parsed_sid):
+                                on_session(parsed_sid)
                             err_msg = _maybe_auto_cooldown(
                                 member,
                                 f"[ERROR] {member} {parsed['error']}",
@@ -2191,6 +2353,10 @@ def _maybe_auto_cooldown(
     return error_output + notice + fallback
 
 
+def _maybe_record_auto_cooldown(member, error_output, **kwargs):
+    return _maybe_auto_cooldown(member, error_output, **kwargs)
+
+
 def _pi_session_messages(path: Path) -> list[dict[str, Any]]:
     return pi_adapter.pi_session_messages(path)
 
@@ -2306,6 +2472,7 @@ def _dispatch_deepseek_headless(
     main_identity: tuple[str, str] | None = None,
     reviewer: str | None = None,
     author: str | None = None,
+    raw_prompt: str | None = None,
     on_stdout_line: Callable[[str], None] | None = None,
 ) -> str:
     try:
@@ -2320,7 +2487,7 @@ def _dispatch_deepseek_headless(
             if task_id is not None and not fresh_session:
                 record = _select_dispatch_task_session(
                     task_id, worker=member, worker_member="deepseek", protocol="deepseek",
-                    mode=mode, cwd=cwd, meta=meta, role=role,
+                    mode=mode, cwd=cwd, meta=meta, role=role, task_kind=task_kind,
                 )
                 if record is not None:
                     resume_id = record["session_id"]
@@ -2364,13 +2531,14 @@ def _dispatch_deepseek_headless(
             final_text = ""
             unknown_session = False
             annotation_blocked = False
+            run_instruction = raw_prompt if resume_id and raw_prompt is not None else instruction
             try:
                 result = _run_command(
                     command,
                     cwd=cwd,
                     env=subprocess_env(),
                     timeout_sec=timeout_sec,
-                    input_text=instruction,
+                    input_text=run_instruction,
                     on_stdout_line=stream_handler,
                     on_process_start=_record_deepseek_pid,
                 )
@@ -2434,7 +2602,7 @@ def _dispatch_deepseek_headless(
                             task_id, member=member, protocol="deepseek", worker_member="deepseek",
                             mode=mode, cwd=cwd, session_id=session_id, role=role, status=status,
                             model=meta["model"], effort=meta["effective_effort"],
-                            session_file=str(path) if path else None, prompt_chars=len(instruction),
+                            session_file=str(path) if path else None, prompt_chars=len(run_instruction),
                             usage=usage or None, context_tokens=sessions.explicit_context_tokens(usage),
                             error=error, note="takeover_stopped" if outcome == "stopped" else (
                                 "resumed" if resume_id else rebuilt_reason
@@ -2452,6 +2620,7 @@ def _dispatch_deepseek_headless(
                 attempt_id, outcome=outcome, output=final_text,
                 duration_ms=(time.perf_counter() - started) * 1000, error=error,
                 usage=usage or None,
+                session_id=monitor_session_id,
             )
             _monitor_call(
                 monitor.record_run_end,
@@ -2488,6 +2657,7 @@ def _prepare_deepseek_execution(
     skip_standard_prompt: bool,
     reviewer: str | None = None,
     author: str | None = None,
+    before_finalize: Callable[[str], str] | None = None,
 ) -> tuple[str | None, str | None, str | None]:
     try:
         quota.check_available("deepseek", team=team)
@@ -2500,6 +2670,8 @@ def _prepare_deepseek_execution(
     executable = resolve_bin(spec["executable"], default_path=spec["default_path"])
     if not executable:
         return None, None, "[ERROR] 未找到 deepseek 可执行文件"
+    if before_finalize is not None:
+        raw_prompt = before_finalize(raw_prompt)
     instruction = _deepseek_instruction(raw_prompt)
     try:
         instruction = _finalize_dispatch_prompt(
@@ -2601,9 +2773,28 @@ def _dispatch_deepseek_channel(
         return f"[ERROR] {exc}"
 
     mode = _deepseek_channel_permission_mode(member, team)
+    deepseek_raw_prompt = packed_prompt
+
+    def _append_diff_stat(candidate: str) -> str:
+        nonlocal deepseek_raw_prompt
+        if not task_id:
+            return candidate
+        updated = _append_review_diff_stat(
+            candidate,
+            role=role,
+            context_files=context_files,
+            include_diff=include_diff,
+            skip_standard_prompt=skip_standard_prompt,
+            cwd=cwd,
+            task_id=task_id,
+        )
+        deepseek_raw_prompt = updated
+        return updated
+
     executable, instruction, err = _prepare_deepseek_execution(
         team, packed_prompt, task_kind=task_kind, read_only=(mode == "read-only"),
         skip_standard_prompt=skip_standard_prompt, reviewer=reviewer,
+        before_finalize=_append_diff_stat,
     )
     if err is not None:
         return err
@@ -2631,6 +2822,7 @@ def _dispatch_deepseek_channel(
         source="dispatch_cli_deepseek", budget_attempt_id=_budget_attempt_id,
         main_identity=main_identity,
         reviewer=reviewer,
+        raw_prompt=deepseek_raw_prompt,
     )
 
 
@@ -2681,12 +2873,6 @@ def dispatch_cli(
     _budget_attempt_id: str | None = None,
 ) -> str:
     role = dispatch_role(member, task_kind, reviewer, "dispatch_cli", role, allowed_tools)
-    if member in ("codex_ro", "codex_rw") and not _background:
-        try:
-            if host_dispatch.protected_client():
-                return host_dispatch.forward("dispatch_cli", locals())
-        except Exception as exc:
-            return f"[ERROR] 中台 Codex 派单未完成，请先核对任务状态，未回退本地启动：{exc}"
     try:
         fresh_session, prompt = review_policy(role, risk, review_scope, fresh_session, prompt)
     except ValueError as exc:
@@ -2790,13 +2976,30 @@ def dispatch_cli(
     executable = resolve_bin(spec["executable"], default_path=spec["default_path"])
     if not executable:
         return f"[ERROR] 未找到可执行文件: {spec['default_path']}"
+    if task_id:
+        prompt = _append_review_diff_stat(
+            prompt,
+            role=role,
+            context_files=context_files,
+            include_diff=include_diff,
+            skip_standard_prompt=skip_standard_prompt,
+            cwd=cwd,
+            task_id=task_id,
+        )
+    raw_prompt = prompt
     try:
+        no_tools = (
+            pi_adapter._is_pi_pure_text(task_kind, allowed_tools)
+            if resolve_member_id(member, team) == "gemini_pi"
+            else None
+        )
         effective_prompt = _finalize_dispatch_prompt(
             member,
             prompt,
             task_kind=task_kind,
             read_only=True if meta.get("permission_mode") == "read-only" else None,
             skip_standard_prompt=skip_standard_prompt,
+            no_tools=no_tools,
             team=team,
         )
     except ValueError as exc:
@@ -2835,13 +3038,14 @@ def dispatch_cli(
         except (ValueError, OSError) as exc:
             return f"[ERROR] {exc}"
         started = time.perf_counter()
-        result, dispatch_usage = _dispatch_bound_cli(
+        result, dispatch_usage, bound_session_id = _dispatch_bound_cli(
             member=member,
             spec=spec,
             specs=specs,
             team=team,
             meta=meta,
             effective_prompt=effective_prompt,
+            raw_prompt=raw_prompt,
             executable=executable,
             cwd=cwd,
             timeout_sec=timeout_sec,
@@ -2871,6 +3075,7 @@ def dispatch_cli(
             output=result,
             duration_ms=(time.perf_counter() - started) * 1000,
             usage=dispatch_usage,
+            session_id=bound_session_id,
         )
         return result
     if main_identity is not None and protocol is None:
@@ -2934,6 +3139,7 @@ def dispatch_cli(
             attempt_id, outcome="timeout",
             duration_ms=(time.perf_counter() - started) * 1000,
             error=f"timeout>{timeout_sec}s",
+            session_id=discovered.get("session_id"),
         )
         finish_monitor("timeout", error=f"timeout>{timeout_sec}s")
         message = f"[ERROR] {member} 执行超时（>{timeout_sec}s）"
@@ -2948,10 +3154,16 @@ def dispatch_cli(
             attempt_id, outcome="error",
             duration_ms=(time.perf_counter() - started) * 1000,
             error=repr(exc),
+            session_id=discovered.get("session_id"),
         )
         finish_monitor("error", error=repr(exc))
         return f"[ERROR] 启动 {member} 失败: {exc!r}"
 
+    usage = None
+    if one_shot_protocol in ("codex", "agy"):
+        parsed = _adapter_for_cli_spec(spec).parse_headless_output(res.stdout, sessions=sessions)
+        discovered["session_id"] = parsed.get("session_id") or discovered.get("session_id")
+        usage = parsed.get("usage")
     if res.returncode == 0:
         out = res.stdout.strip() or "(执行完成，无标准输出)"
         guard_error = _annotation_output_error(
@@ -2961,12 +3173,13 @@ def dispatch_cli(
             _budget_finish(
                 attempt_id, outcome="error", output=guard_error,
                 duration_ms=(time.perf_counter() - started) * 1000,
-                error=guard_error,
+                error=guard_error, usage=usage, session_id=discovered.get("session_id"),
             )
             finish_monitor("error", error=guard_error)
             return guard_error
         _budget_finish(
             attempt_id, outcome="ok", output=out,
+            usage=usage, session_id=discovered.get("session_id"),
             duration_ms=(time.perf_counter() - started) * 1000,
         )
         finish_monitor("ok")
@@ -2978,7 +3191,7 @@ def dispatch_cli(
     _budget_finish(
         attempt_id, outcome="error", output=res.stdout,
         duration_ms=(time.perf_counter() - started) * 1000,
-        error=f"exit={res.returncode}",
+        error=f"exit={res.returncode}", usage=usage, session_id=discovered.get("session_id"),
     )
     finish_monitor("error", error=f"exit={res.returncode}")
     spilled = _spill_long_output(err_out, label=f"{member}-err", max_chars=effective_max_chars, log_dir=log_dir)
@@ -3000,6 +3213,251 @@ def dispatch_cli(
         task_kind=task_kind,
         reviewer=reviewer,
     )
+
+
+class _PiRpcDispatchSession:
+    def __init__(
+        self,
+        session: Any,
+        *,
+        team: dict[str, Any],
+        meta: dict[str, Any],
+        task_kind: str,
+        task_profile: str | None,
+        task_id: str | None,
+        role: str | None,
+        reviewer: str | None,
+    ) -> None:
+        self.session = session
+        self.team = team
+        self.meta = meta
+        self.task_kind = task_kind
+        self.task_profile = task_profile
+        self.task_id = task_id
+        self.role = role
+        self.reviewer = reviewer
+        self._turn = 0
+        self._session_id: str | None = None
+
+    @property
+    def turn(self) -> int:
+        return self._turn
+
+    @property
+    def session_id(self) -> str | None:
+        return self._session_id
+
+    @property
+    def pid(self) -> int | None:
+        return getattr(self.session, "pid", None)
+
+    @property
+    def stderr_text(self) -> str:
+        value = getattr(self.session, "stderr_text", "")
+        return value if isinstance(value, str) else ""
+
+    def close(self) -> None:
+        close = getattr(self.session, "close", None)
+        if callable(close):
+            close()
+
+    def send(
+        self,
+        prompt: str,
+        *,
+        tag: str | None = None,
+        log_dir: Path | None = None,
+        timeout_sec: float | None = None,
+    ) -> dict[str, Any]:
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("prompt 必须是非空字符串")
+        quota.check_available("gemini_pi", team=self.team)
+        self._turn += 1
+        turn = self._turn
+        started = time.perf_counter()
+        attempt_id = _budget_begin(
+            "gemini_pi",
+            self.team,
+            prompt=prompt,
+            meta=self.meta,
+            task_kind=self.task_kind,
+            task_profile=self.task_profile,
+            source="dispatch_pi_rpc",
+            task_id=self.task_id,
+            session_id=self._session_id,
+            role=self.role,
+        )
+        raw_result: dict[str, Any]
+        try:
+            raw_result = self.session.prompt(prompt, timeout_sec=timeout_sec)
+            if not isinstance(raw_result, dict):
+                raw_result = {
+                    "ok": False,
+                    "text": "",
+                    "usage": None,
+                    "error": "pi rpc 返回无效结果",
+                    "session_id": None,
+                }
+        except Exception as exc:
+            raw_result = {
+                "ok": False,
+                "text": "",
+                "usage": None,
+                "error": repr(exc),
+                "session_id": self._session_id,
+            }
+        duration_ms = (time.perf_counter() - started) * 1000
+        text = raw_result.get("text")
+        text = text if isinstance(text, str) else ""
+        usage = raw_result.get("usage")
+        usage = dict(usage) if isinstance(usage, dict) else None
+        error = raw_result.get("error")
+        error = error.strip() if isinstance(error, str) and error.strip() else None
+        ok = bool(raw_result.get("ok", error is None))
+        if not ok and error is None:
+            error = "pi rpc 执行失败"
+        if error is not None:
+            ok = False
+        session_id = raw_result.get("session_id")
+        if not sessions.is_valid_session_id(session_id):
+            session_id = self._session_id
+        if sessions.is_valid_session_id(session_id):
+            self._session_id = session_id
+        if not ok:
+            adjusted = _maybe_record_auto_cooldown(
+                "gemini_pi",
+                error or "pi rpc 执行失败",
+                team=self.team,
+                raw_texts=(error, self.stderr_text, text),
+                include_error_output=False,
+                task_kind=self.task_kind,
+                reviewer=self.reviewer,
+            )
+            if isinstance(adjusted, str) and adjusted.strip():
+                error = adjusted
+        if not ok:
+            outcome = "timeout" if error and "timeout" in error.lower() else "error"
+        else:
+            outcome = _outcome_from_text(text)
+        if log_dir is not None:
+            try:
+                target_dir = Path(log_dir)
+                target_dir.mkdir(parents=True, exist_ok=True)
+                label = tag if isinstance(tag, str) and tag.strip() else f"turn-{turn}"
+                safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", label).strip("_") or f"turn-{turn}"
+                (target_dir / f"dispatch-gemini_pi-rpc-{safe}-{turn}.log").write_text(
+                    text, encoding="utf-8",
+                )
+            except OSError:
+                pass
+        _budget_finish(
+            attempt_id,
+            outcome=outcome,
+            output=text,
+            duration_ms=duration_ms,
+            usage=usage,
+            error=error,
+            session_id=session_id,
+        )
+        return {
+            "ok": ok,
+            "text": text,
+            "usage": usage,
+            "error": error,
+            "session_id": session_id,
+            "turn": turn,
+            "duration_ms": duration_ms,
+        }
+
+
+@contextmanager
+def open_pi_rpc_session(
+    cwd: str = DEFAULT_CWD,
+    task_id: str | None = None,
+    task_kind: str | None = None,
+    *,
+    task_profile: str | None = None,
+    model: str | None = None,
+    effort: str | None = None,
+    reviewer: str | None = None,
+    role: str | None = None,
+    risk: str | None = None,
+    difficulty: str | None = None,
+    allowed_tools: Sequence[str] | None = None,
+    no_session: bool = True,
+    main_cli: str | None = None,
+    main_session_id: str | None = None,
+    allow_health_override: bool = False,
+    fallback_reason: str | None = None,
+    fallback_evidence: str | Path | None = None,
+):
+    resolved_role = dispatch_role(
+        "gemini_pi", task_kind, reviewer, "dispatch_cli", role, allowed_tools,
+    )
+    team, specs, _validated_command, meta = validate_cli_dispatch(
+        "gemini_pi",
+        "open_pi_rpc_session",
+        role=resolved_role,
+        allow_health_override=allow_health_override,
+        model=model,
+        effort=effort,
+        reviewer=reviewer,
+        task_kind=task_kind,
+        fallback_reason=fallback_reason,
+        fallback_evidence=fallback_evidence,
+        allowed_tools=allowed_tools,
+        main_cli=main_cli,
+        main_session_id=main_session_id,
+        task_profile=task_profile,
+        difficulty=difficulty,
+        risk=risk,
+        task_id=task_id,
+        terminal=False,
+    )
+    spec = specs["gemini_pi"]
+    quota.check_available("gemini_pi", team=team)
+    executable = resolve_bin(
+        spec.get("executable", "gemini_pi"),
+        default_path=spec.get("default_path"),
+    )
+    if not executable:
+        raise ValueError(f"未找到可执行文件: {spec.get('default_path', spec.get('executable'))}")
+    adapter = get_adapter("pi")
+    rpc_command, rpc_meta = adapter.build_rpc_command(
+        "gemini_pi",
+        executable,
+        model,
+        effort,
+        spec=spec,
+        task_kind=task_kind,
+        allowed_tools=allowed_tools,
+        task_profile=task_profile,
+        difficulty=difficulty,
+        risk=risk,
+        no_session=no_session,
+        sessions=sessions,
+        expand_path_fn=expand_path,
+    )
+    session_meta = dict(meta)
+    session_meta.update(rpc_meta)
+    env = subprocess_env()
+    session_cls = PiRpcSession
+    if (
+        session_cls is _PI_RPC_SESSION_CLASS
+        and pi_adapter.PiRpcSession is not _PI_RPC_SESSION_CLASS
+    ):
+        session_cls = pi_adapter.PiRpcSession
+    with session_cls(rpc_command, cwd=cwd, env=env) as rpc_session:
+        yield _PiRpcDispatchSession(
+            rpc_session,
+            team=team,
+            meta=session_meta,
+            task_kind=task_kind,
+            task_profile=task_profile,
+            task_id=task_id,
+            role=resolved_role,
+            reviewer=reviewer,
+        )
 
 
 def _deepseek_instruction(task: str) -> str:
@@ -3051,6 +3509,8 @@ def validate_deepseek_dispatch(
         raise ValueError("DeepSeek 任务不能为空")
     if not isinstance(task_kind, str) or not task_kind.strip():
         raise ValueError("DeepSeek 派单必须显式指定 task_kind")
+    effective_profile = task_profile or routing_engine.default_profile_for_kind(task_kind)
+    routing_engine.require_capability(data, "deepseek", task_kind, effective_profile, reviewer=role != "author")
     _, meta = build_deepseek_command(
         "", effort, task_kind=task_kind, patch_dir=patch_dir, team=data,
         task_profile=task_profile, difficulty=difficulty, risk=risk,
@@ -3063,6 +3523,8 @@ def validate_deepseek_dispatch(
         check_role(
             author=resolve_member_id(author, data),
             reviewer="deepseek",
+            task_kind=task_kind,
+            task_profile=task_profile,
             fallback_reason=fallback_reason,
             fallback_evidence=fallback_evidence,
             team=data,
@@ -3141,7 +3603,7 @@ def dispatch_deepseek(
             include_diff=include_diff,
         )
         effective_max_chars = _resolve_max_return_chars(max_return_chars, data)
-        instruction = _build_packed_prompt(
+        packed_prompt = _build_packed_prompt(
             instruction,
             context_files=context_files,
             include_diff=include_diff,
@@ -3153,7 +3615,7 @@ def dispatch_deepseek(
         return f"[ERROR] {exc}"
 
     executable, instruction, err = _prepare_deepseek_execution(
-        data, instruction, task_kind=task_kind, read_only=True,
+        data, packed_prompt, task_kind=task_kind, read_only=True,
         skip_standard_prompt=skip_standard_prompt, author=author,
     )
     if err is not None:
@@ -3185,6 +3647,7 @@ def dispatch_deepseek(
         source="dispatch_deepseek", budget_attempt_id=_budget_attempt_id,
         main_identity=sessions.get_active_main(),
         author=author,
+        raw_prompt=packed_prompt,
     )
 
 
@@ -3207,7 +3670,7 @@ def run_ego_browser(
     logger.info("run_ego_browser args=%s cwd=%s", list(args), cwd)
     try:
         result = subprocess.run(
-            browser_policy.seatbelt(cmd),
+            cmd,
             cwd=cwd,
             env=subprocess_env(),
             input=stdin_text,

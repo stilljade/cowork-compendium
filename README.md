@@ -4,11 +4,11 @@
 
 Coordinate multiple AI CLI subscriptions, track each run in a native Swift 6 macOS HUD or a zero-build live Web SSE console, and enforce cross-family blind review with code-level delivery gates.
 
-[![Version](https://img.shields.io/badge/Version-3.2.0-2563eb)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-3.3.0-2563eb)](CHANGELOG.md)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab)](pyproject.toml)
 [![macOS HUD](https://img.shields.io/badge/macOS_HUD-Swift_6_Native-f05138)](#visual-gallery)
 [![MCP](https://img.shields.io/badge/MCP-Streamable_HTTP_%2F_stdio-475569)](#mcp)
-[![Tests](https://img.shields.io/badge/Tests-847_passed-16803c)](tests/)
+[![Tests](https://img.shields.io/badge/Tests-931_passed-16803c)](tests/)
 [![License](https://img.shields.io/badge/License-MIT-475569)](LICENSE)
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [Changelog](CHANGELOG.md) · [Interactive Compendium](docs/index.html) · [FAQ](FAQ.md)
@@ -25,9 +25,9 @@ Follow a task from dispatch to completion · [1080p demo](docs/assets/showcase/d
 | --- | --- | --- |
 | Same-family reviewers can miss the author's mistakes | `gate check-role` checks families. `gate check-delivery` verifies the HMAC receipt from `check --bind`. | Same-family pairs fail. Changing a verified file invalidates the receipt. |
 | Sessions repeat the same 429 | Official quota probes, shared `state/quota_cooldowns.json` and `avoid_windows` | Other sessions see the cooldown and avoid dispatch during configured peak hours. |
-| Headless context grows and routine jobs use premium tiers | Default `cost_effective`, timed `high_quality` and lean startup on four CLIs | Baseline input tokens fell 16.5% to 63.0%. Interactive sessions are unchanged. |
-| Background agents are hard to inspect | Swift 6 macOS HUD, live Web SSE console, `monitor` and `watch` | Inspect a live run read-only or take over a supported session with `manage.py resume --stop-running` (Running Takeover). |
-| Prompt rules drift and redundant comments accumulate | A standard-library-only Python core routes via `pm decide` and blocks redundant annotations via `annotation_guard`. | 847 tests passed, 0 skipped. |
+| Headless context grows and routine jobs use premium tiers | Dynamic ROI routing (`routing_engine.py`), execution mode toggle, timed Codex speed tiers and all-member headless slimming | Baseline input tokens fell across CLIs while `AGENTS.md` and `config/guide.json` load details on demand. Interactive sessions are unchanged. |
+| Background agents are hard to inspect | Upgraded Swift 6 macOS HUD, live Web SSE console with calibrated metrics, `monitor` and `watch` | Track cache-hit, net-input and first-pass metrics, switch execution modes, handle wake reconnects or take over via `manage.py resume --stop-running`. |
+| Prompt rules drift and redundant comments accumulate | A standard-library-only Python core enforces `pm decide`, `frozen_guard.py`, `council_seats` and `annotation_guard`. | 931 tests passed, 0 skipped. |
 
 **Headless input delta** · Codex -16.5% · DeepSeek ≈-39% · Claude -50.7% · Gemini Pi -63.0%. Savings depend on local MCP servers and installed skills. Timed `high_quality` reserves top tiers for `architecture`, `core_review`, `decision` and `breakthrough`.
 
@@ -73,13 +73,14 @@ python3 -B manage.py pill start
 
 | Component | What it does |
 | --- | --- |
-| Native Swift 6 macOS HUD | See active tasks, model, effort and quota in the floating capsule. |
-| Zero-build Web SSE console | Stream dispatch events and logs, then drill into usage history. |
+| Native Swift 6 macOS HUD | Floating capsule with execution mode toggle, disconnect indicator, wake reconnect, model, effort and quota. |
+| Zero-build Web SSE console | Stream dispatch events and logs with calibrated cache-hit, net-input and first-pass metrics. |
 | Adapters | Nine CLI adapters (`agy`, `claude`, `codex`, `deepseek`, `doubao`, `codebuddy`, `quick`, `grok`, `pi`), a PM-only desktop entry (`antigravity`) and two optional Web media channels (`google_flow`, `chatgpt_web`). |
-| Context and quality | Switch between two quality modes and trim headless context on four clients. |
+| Routing and context | Dynamic ROI routing (`routing_engine.py`), timed Codex speed tiers, all-member headless slimming and 5MB MCP log rotation. |
+| Browser guardrail | Zero-conflict read-only browser policy (`browser_policy.py` and `browser_runtime/browsers.json`). |
 | Quotas | Probe official sources where available, apply automatic cooldowns and avoid peak windows. |
-| Session control | Observe with read-only `watch`, take over mid-run or bring Terminal to the foreground in one click. |
-| Code-First gates | Route automatically with `pm decide`, bind checks with HMAC via `check --bind` and reject redundant annotations. |
+| Session control | Observe with read-only `watch`, rotate sessions, take over mid-run or bring Terminal to the foreground in one click. |
+| Code-First gates | Route with `pm decide`, enforce `council_seats`, protect frozen paths (`frozen_guard.py`), bind checks with HMAC and reject redundant annotations. |
 
 ## Who It's For
 
@@ -197,15 +198,23 @@ For rework, use `pm reject --rework-type` with `local_fix`, `missing_evidence`, 
 manage.py
 config/
   team.json
+  guide.json
   deepseek_patches/headless_slim.yml
 src/cowork/
   adapters/
     agy.py       claude.py   codex.py
     deepseek.py  doubao.py   codebuddy.py
     quick.py     grok.py     pi.py
+  browser_runtime/browsers.json
   annotation_guard.py
   auto_route.py
+  browser_policy.py
+  check_engine.py
   contract.py
+  frozen_guard.py
+  queue_scheduler.py
+  routing_engine.py
+  swift_cache.py
   update_check.py
   verification.py
   dashboard.py
@@ -215,7 +224,7 @@ tools/
   workflow_entry.py
   audit_public_repo.py
   render_compendium_html.py
-tests/                         847 tests
+tests/                         931 tests
 ```
 
 ## Documentation & Templates

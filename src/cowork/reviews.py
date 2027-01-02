@@ -25,7 +25,7 @@ from cowork.dispatch import (
     validate_cli_dispatch,
     validate_deepseek_dispatch,
 )
-from cowork import budget, host_dispatch, quota, sessions
+from cowork import budget, quota, sessions
 
 _JOB_KINDS = ("cli", "deepseek")
 _CLI_JOB_FIELDS = frozenset({
@@ -184,6 +184,21 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
+def _read_job_meta(path: Path) -> dict:
+    if path.is_symlink() or not path.is_file():
+        return {}
+    try:
+        meta = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return meta if isinstance(meta, dict) else {}
+
+
+def read_job_metadata(key: str) -> dict:
+    paths = _job_artifact_paths(key)
+    return _read_job_meta(paths[1]) if paths else {}
+
+
 def _write_job_artifacts(
     key: str,
     *,
@@ -194,25 +209,20 @@ def _write_job_artifacts(
     created_at: float | None = None,
     finished_at: float | None = None,
     metadata: dict | None = None,
+    attempt_id: str | None = None,
 ) -> tuple[str, str] | None:
     paths = _job_artifact_paths(key)
     if paths is None:
         return None
     output_path, meta_path = paths
-    existing_meta: dict = {}
-    if meta_path.is_file() and not meta_path.is_symlink():
-        try:
-            loaded = json.loads(meta_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                existing_meta = loaded
-        except (OSError, json.JSONDecodeError):
-            existing_meta = {}
+    existing_meta = _read_job_meta(meta_path)
     if result is not None:
         _atomic_write_text(output_path, result)
     meta = {
         **existing_meta,
         **(metadata or {}),
         "job_id": key,
+        "attempt_id": attempt_id if attempt_id is not None else existing_meta.get("attempt_id"),
         "kind": kind if kind is not None else existing_meta.get("kind"),
         "status": status,
         "pid": pid if pid is not None else existing_meta.get("pid"),
@@ -226,14 +236,19 @@ def _write_job_artifacts(
     return str(output_path), str(meta_path)
 
 
-def _attach_artifacts(payload: dict, key: str) -> dict:
-    paths = _job_artifact_paths(key)
+def _attach_artifacts(payload: dict, key: str, *, paths: tuple[Path, Path] | None = None,
+                      meta: dict | None = None) -> dict:
+    paths = paths or _job_artifact_paths(key)
     if paths is None:
         return payload
     output_path, meta_path = paths
     if meta_path.is_file() or output_path.is_file():
         payload["output_file"] = str(output_path)
         payload["meta_file"] = str(meta_path)
+        if meta is None:
+            meta = _read_job_meta(meta_path)
+        if isinstance(meta.get("attempt_id"), str) and meta["attempt_id"]:
+            payload["attempt_id"] = meta["attempt_id"]
     return payload
 
 
@@ -242,22 +257,11 @@ def _read_disk_job(key: str, *, include_result: bool = True) -> dict | None:
     if paths is None:
         return None
     output_path, meta_path = paths
-    if not meta_path.is_file() or meta_path.is_symlink():
-        return None
-    try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(meta, dict):
-        return None
+    meta = _read_job_meta(meta_path)
     status = meta.get("status")
     if status not in ("completed", "failed", "stopped"):
         return None
-    payload: dict = {
-        "status": status,
-        "output_file": str(output_path),
-        "meta_file": str(meta_path),
-    }
+    payload = {"status": status}
     if include_result:
         if output_path.is_file() and not output_path.is_symlink():
             try:
@@ -266,7 +270,7 @@ def _read_disk_job(key: str, *, include_result: bool = True) -> dict | None:
                 payload["result"] = ""
         else:
             payload["result"] = ""
-    return payload
+    return _attach_artifacts(payload, key, paths=paths, meta=meta)
 
 
 SLOTS_FULL = "后台任务已满，请稍后重试"
@@ -286,9 +290,8 @@ def _admission_error(db, metadata, full_error):
 
 def _spawn_job(payload_data: dict, limit: int | None, full_error: str = SLOTS_FULL,
                *, reservation=None) -> tuple[str | None, str | None]:
-    key = secrets.token_urlsafe(20)
+    key = f"j{secrets.token_urlsafe(20)}"
     now = time.time()
-    proc_pid: int | None = None
     evicted = []
     try:
         with (database(reserve=True) if reservation is None else nullcontext(reservation)) as db:
@@ -322,20 +325,28 @@ def _spawn_job(payload_data: dict, limit: int | None, full_error: str = SLOTS_FU
                     env.pop("COWORK_QUOTA_FILE", None)
                 else:
                     env["COWORK_QUOTA_FILE"] = str(target)
-                attempt_id = payload_data.get("attempt_id") if isinstance(payload_data, dict) else None
+                attempt_id = payload_data.get("attempt_id")
                 if attempt_id:
                     env["COWORK_JOB_ATTEMPT_ID"] = attempt_id
+                else:
+                    env.pop("COWORK_JOB_ATTEMPT_ID", None)
                 proc = subprocess.Popen(
                     [sys.executable, "-m", "cowork.reviews", key],
                     stdin=payload, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     cwd=src, env=env, start_new_session=True,
                 )
-                proc_pid = proc.pid
                 try:
                     start = _ps(proc.pid, "lstart=") or None
                 except (PermissionError, FileNotFoundError):
                     start = None
                 db.execute("UPDATE reviews SET pid=?, proc_start=? WHERE id=?", (proc.pid, start, key))
+            try:
+                _write_job_artifacts(
+                    key, status="running", kind=payload_data.get("kind") or "codex_ro", pid=proc.pid,
+                    created_at=now, metadata=metadata, attempt_id=attempt_id,
+                )
+            except OSError:
+                pass
     except OSError as exc:
         return None, f"启动后台任务进程失败: {exc}"
     for (old_key,) in evicted:
@@ -344,11 +355,6 @@ def _spawn_job(payload_data: dict, limit: int | None, full_error: str = SLOTS_FU
                 path.unlink(missing_ok=True)
         except OSError:
             pass
-    try:
-        kind = payload_data.get("kind") if isinstance(payload_data, dict) else None
-        _write_job_artifacts(key, status="running", kind=kind or "codex_ro", pid=proc_pid, created_at=now, metadata=metadata)
-    except OSError:
-        pass
     return key, None
 
 
@@ -358,7 +364,7 @@ def _launch_budgeted_job(
     team: dict,
     meta: dict,
     request: dict,
-    prompt_text: object,
+    prompt_text: str | None,
     source: str,
     role: str,
     payload: dict,
@@ -389,7 +395,7 @@ def _launch_budgeted_job(
                 task_kind=request.get("task_kind"),
                 task_profile=request.get("task_profile"),
                 task_id=request.get("task_id"),
-                prompt_chars=len(prompt_text) if isinstance(prompt_text, str) else 0,
+                prompt_text=prompt_text,
                 source=source,
                 role=role,
                 access=meta.get("permission_mode") or sessions.worker_access(member),
@@ -413,7 +419,7 @@ def _launch_budgeted_job(
             except (ValueError, OSError):
                 pass
         return {"error": error}
-    return _attach_artifacts({id_field: key, "status": "running"}, key)
+    return _attach_artifacts({id_field: key, "status": "running", "attempt_id": attempt_id}, key)
 
 
 def start_job(kind: str, **request) -> dict:
@@ -425,12 +431,6 @@ def start_job(kind: str, **request) -> dict:
         request.get("reviewer"), "dispatch_deepseek" if kind == "deepseek" else "cli_job", request.get("role"),
         request.get("allowed_tools"),
     )
-    if kind == "cli" and request.get("member") in ("codex_ro", "codex_rw"):
-        try:
-            if host_dispatch.protected_client():
-                return host_dispatch.forward("start_cli_job", request)
-        except Exception as exc:
-            return {"error": f"中台 Codex 后台派单未完成，请先核对任务状态，未回退本地启动：{exc}"}
     if request.get("review_scope") is not None or (role == "reviewer" and request.get("risk") == "high"):
         key = "prompt" if kind == "cli" else "task"
         try:
@@ -682,15 +682,18 @@ def run(key):
             )
         except Exception as exc:
             print(f"budget finish failed: {exc}", file=sys.stderr)
-    try:
-        _write_job_artifacts(key, status=status, kind=kind, pid=os.getpid(), result=result, finished_at=time.time())
-    except OSError:
-        pass
     for attempt in range(3):
         try:
             with database(cleanup=False) as db:
                 db.execute("UPDATE reviews SET status=?, result=?, deadline=? "
                            "WHERE id=? AND status='running'", (status, result, time.time() + 600, key))
+                try:
+                    _write_job_artifacts(
+                        key, status=status, kind=kind, pid=os.getpid(), result=result,
+                        finished_at=time.time(), attempt_id=attempt_env,
+                    )
+                except OSError:
+                    pass
             return
         except sqlite3.Error:
             if attempt == 2:

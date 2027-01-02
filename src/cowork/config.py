@@ -269,7 +269,94 @@ def _validate_quota_sources(members: dict[str, Any]) -> None:
         checked.update(pending)
 
 
+def _routing_views(data, kinds):
+    import math
+
+    def number(value):
+        return type(value) in (int, float) and math.isfinite(value)
+
+    policy = data.get("routing_policy")
+    members = data["members"]
+    families = sorted({v["family"] for v in members.values()})
+    for v in members.values():
+        v.setdefault("reviewer_families", [f for f in families if f != v["family"]])
+    if policy is None and not any("capabilities" in v for v in members.values()):
+        return
+    if not isinstance(policy, dict):
+        raise ValueError("invalid routing_policy")
+    for key in ("bayesian_prior_k", "window_days", "rework_cost_multiplier"):
+        if not number(policy.get(key)) or policy[key] < 1:
+            raise ValueError(f"invalid routing_policy.{key}")
+    floors = policy.get("profile_min_tier")
+    if (not isinstance(floors, dict) or set(floors) != set(data["task_profile_labels"]) - {"local"}
+            or any(t not in ("S", "A", "B", "C") for t in floors.values())):
+        raise ValueError("invalid routing_policy.profile_min_tier")
+    costs = policy.get("base_cost")
+    if (not isinstance(costs, dict) or set(costs) != {"free", "sub_ample", "sub_scarce", "payg"}
+            or any(not number(v) or v <= 0 for v in costs.values())):
+        raise ValueError("invalid routing_policy.base_cost")
+    for mode in ("quality", "economy"):
+        weights = policy.get("weights")
+        row = weights.get(mode) if isinstance(weights, dict) else None
+        if (not isinstance(row, dict) or set(row) != {"quality", "roi", "quota", "tools"}
+                or any(not number(v) or v < 0 for v in row.values()) or not math.isclose(sum(row.values()), 1)):
+            raise ValueError(f"invalid routing_policy.weights.{mode}")
+    routes = {"deterministic": ["local_script"]}
+    reviewers = []
+    prior_keys = {"default", "review", *kinds, *data["task_profile_labels"]}
+    for name, entry in members.items():
+        cap = entry.get("capabilities")
+        error = f"invalid members.{name}.capabilities"
+        if (not isinstance(cap, dict) or cap.get("cost_class") not in tuple(costs)
+                or cap.get("max_tier") not in ("S", "A", "B", "C")
+                or any(type(cap.get(k)) is not bool for k in ("can_write_workspace", "can_review"))
+                or not _strings(cap.get("task_kinds")) or set(cap["task_kinds"]) - kinds
+                or not isinstance(cap.get("prior_scores"), dict) or "default" not in cap["prior_scores"]
+                or any(not number(v) or not 0 <= v <= 100 for v in cap["prior_scores"].values())):
+            raise ValueError(error)
+        if cap["can_review"] and cap["max_tier"] not in ("A", "S"):
+            raise ValueError(f"{error}.can_review requires max_tier A or S")
+        if cap["can_write_workspace"] and not cap["task_kinds"]:
+            raise ValueError(f"{error}.task_kinds cannot be empty for a writer")
+        if unknown := cap["prior_scores"].keys() - prior_keys:
+            raise ValueError(f"{error}.prior_scores unknown keys: {sorted(unknown)}")
+        cli = entry.get("cli", {})
+        channels = set(cli.get("variants", {}))
+        if "base_args" in cli or entry.get("web"):
+            channels.add(name)
+        for key in ("ro_channel", "write_channel", "review_channel"):
+            if key not in cap or cap[key] is not None and cap[key] not in tuple(channels):
+                raise ValueError(f"{error}.{key}")
+        if (len(cap["task_kinds"]) != len(set(cap["task_kinds"]))
+                or cap["can_review"] and not cli
+                or bool(cap["write_channel"]) != cap["can_write_workspace"]
+                or bool(cap["review_channel"]) != cap["can_review"]
+                or cap["can_review"] and cap["review_channel"] != cap["ro_channel"]
+                or (cap["ro_channel"] or "").endswith("_rw")
+                or (cap["write_channel"] or "").endswith("_ro")):
+            raise ValueError(error)
+        if cap["can_review"]:
+            reviewers.append(name)
+        for kind in cap["task_kinds"]:
+            channel = cap["write_channel" if kind in ("code", "script") else "ro_channel"]
+            if not channel or kind == "deterministic":
+                raise ValueError(error)
+            routes.setdefault(kind, []).append(channel)
+
+    def ordered(values, previous):
+        return sorted(values, key=lambda item: previous.index(item) if item in previous else len(previous))
+
+    previous = data.get("channel_routing", {})
+    data["channel_routing"] = {k: ordered(routes[k], previous.get(k, []))
+                               for k in dict.fromkeys([*previous, *routes]) if k in routes}
+    if not _strings(data.get("review_candidates", [])):
+        raise ValueError("invalid review_candidates")
+    data["review_candidates"] = ordered(reviewers, data.get("review_candidates", []))
+
+
 def load_team(path: Path | str | None = None) -> dict[str, Any]:
+    from . import adapters
+
     target = (Path(path) if path is not None else TEAM_FILE).resolve()
     stat = target.stat()
     resolved_path = str(target)
@@ -412,7 +499,7 @@ def load_team(path: Path | str | None = None) -> dict[str, Any]:
                 raise ValueError("agy_worker requires gemini-2.5-ultra-xhigh and separate worker_effort_levels")
         if isinstance(cli, dict) and "worker_effort_levels" in cli:
             worker = cli["worker_effort_levels"]
-            if (not _strings(worker) or worker != [e for e in levels if e not in ("max", "xhigh")]
+            if (not _strings(worker) or worker != [e for e in levels if e != "max" and (e != "xhigh" or ident == "grok")]
                     or cli.get("default_effort") not in worker
                     or any(e not in worker for e in cli.get("effort_by_task_kind", {}).values())):
                 raise ValueError(f"invalid {ident}.cli.worker_effort_levels")
@@ -460,18 +547,27 @@ def load_team(path: Path | str | None = None) -> dict[str, Any]:
                         or (key != "local" and (item.get("model") not in list(roles)
                                                 or item.get("effort") not in cli.get("effort_levels", [])))):
                     raise ValueError(f"invalid claude.cli.task_profiles.{key}")
+        if isinstance(cli, dict) and "risk_escalates_effort" in cli:
+            risk_escalates = cli.get("risk_escalates_effort")
+            if risk_escalates is not None and type(risk_escalates) is not bool:
+                raise ValueError(f"members.{ident}.cli.risk_escalates_effort must be a boolean")
+        if isinstance(cli, dict) and cli.get("max_turns_by_mode") is not None:
+            max_turns = cli["max_turns_by_mode"]
+            field = f"members.{ident}.cli.max_turns_by_mode"
+            if not isinstance(max_turns, dict) or set(max_turns) != {"read-only", "workspace-write"}:
+                raise ValueError(f"{field} must be an object with keys exactly ['read-only', 'workspace-write']")
+            for mode_key, turn_limit in max_turns.items():
+                if type(turn_limit) is not int or turn_limit <= 0:
+                    raise ValueError(f"{field}.{mode_key} must be a positive integer")
         if isinstance(cli, dict) and "session_binding" in cli:
             binding = cli["session_binding"]
             if (
                 not isinstance(binding, dict)
-                or binding.get("protocol") not in (
-                    "codex", "claude", "pi", "agy", "quick", "grok",
-                    "doubao", "codebuddy",
-                )
+                or binding.get("protocol") not in adapters.supported_protocols()
                 or set(binding) - {"protocol"}
             ):
                 raise ValueError(
-                    f"members.{ident}.cli.session_binding must contain protocol codex, claude, pi, agy, quick, grok, doubao or codebuddy"
+                    f"members.{ident}.cli.session_binding must contain protocol {adapters.supported_protocols()}"
                 )
         if isinstance(cli, dict):
             _validate_model_capabilities(ident, cli)
@@ -504,6 +600,13 @@ def load_team(path: Path | str | None = None) -> dict[str, Any]:
             or any(state not in ("paused", "cooldown") for state in allowed_skip)
         ):
             raise ValueError("policies.skip_member_only_when must be a nonempty subset of ['paused', 'cooldown']")
+    if "frozen_paths" in policies:
+        frozen = policies["frozen_paths"]
+        if (
+            not isinstance(frozen, list)
+            or not all(isinstance(item, str) and item.strip() for item in frozen)
+        ):
+            raise ValueError("policies.frozen_paths must be a list of non-empty strings")
     routing = data.get("pm_by_main_cli", {})
     if not isinstance(routing, dict) or any(
         not key.strip() or not isinstance(pm, str) or pm not in members for key, pm in routing.items()
@@ -577,6 +680,7 @@ def load_team(path: Path | str | None = None) -> dict[str, Any]:
                 marker = prefix_cfg["dedup_marker"]
                 if marker not in prefix_cfg["read_write_prefix"] or marker not in prefix_cfg["read_only_prefix"]:
                     raise ValueError("complex_task_prefix.dedup_marker must appear in both prefixes")
+    _routing_views(data, known_kinds)
     with _TEAM_CACHE_LOCK:
         bucket = _TEAM_CACHE.setdefault(resolved_path, {})
         bucket[cache_key] = copy.deepcopy(data)
@@ -604,9 +708,8 @@ def load_guide(path: Path | str | None = None) -> dict[str, Any]:
     if notes is not None:
         if not isinstance(notes, dict):
             raise ValueError("guide team_notes must be an object")
-        for key in ("dispatch", "orca_bots"):
-            if key in notes and not _strings(notes[key]):
-                raise ValueError(f"guide team_notes.{key} must be a string list")
+        if "dispatch" in notes and not _strings(notes["dispatch"]):
+            raise ValueError("guide team_notes.dispatch must be a string list")
         if "effort_routing" in notes and not isinstance(notes["effort_routing"], str):
             raise ValueError("guide team_notes.effort_routing must be a string")
     for key in ("commands",):

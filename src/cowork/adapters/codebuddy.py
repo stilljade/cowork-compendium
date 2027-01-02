@@ -28,6 +28,27 @@ def _strip_output_format(values: list[str]) -> list[str]:
     return cleaned
 
 
+def _has_flag(values: list[str], *names: str) -> bool:
+    for item in values:
+        if not isinstance(item, str):
+            continue
+        for name in names:
+            if item == name or item.startswith(name + "="):
+                return True
+    return False
+
+
+def headless_slim_flags(member: str, base_args: list[str], flags: list[str]) -> list[str]:
+    combined = list(base_args) + list(flags)
+    slim: list[str] = []
+    if not _has_flag(combined, "--mcp-config", "--strict-mcp-config"):
+        slim.append("--strict-mcp-config")
+    if not _has_flag(combined, "--tools"):
+        tools = "Read,Grep,Glob,Bash,Edit,Write" if member == "codebuddy_rw" else "Read,Grep,Glob"
+        slim.extend(["--tools", tools])
+    return slim
+
+
 class CodeBuddyAdapter(ProviderAdapter):
     protocol = "codebuddy"
     session_glob_pattern = ".codebuddy/projects/*/{session_id}.jsonl"
@@ -37,6 +58,7 @@ class CodeBuddyAdapter(ProviderAdapter):
     persists_failed_session_id = False
     supports_auto_recovery = False
     requires_resume_file = False
+    uses_parsed_context_tokens = True
 
     def build_headless_command(
         self,
@@ -64,7 +86,7 @@ class CodeBuddyAdapter(ProviderAdapter):
         kwargs: dict[str, Any] = {}
         if expand_path_fn is not None:
             kwargs["expand_path_fn"] = expand_path_fn
-        return build_cli_command_pipeline(
+        command, meta = build_cli_command_pipeline(
             self, member, prompt, executable, model, effort,
             spec=spec, task_kind=task_kind, session=session,
             add_dirs=add_dirs, allowed_tools=allowed_tools,
@@ -74,6 +96,11 @@ class CodeBuddyAdapter(ProviderAdapter):
             same_hypothesis_failures=same_hypothesis_failures,
             sessions=sessions, **kwargs,
         )
+        slim = headless_slim_flags(member, command[:-2], [])
+        if slim:
+            p_idx = len(command) - 2
+            command[p_idx:p_idx] = slim
+        return command, meta
 
     def session_parts(self, *, session, spec, base_args, sessions=None):
         sessions_mod = sessions or base.sessions_module

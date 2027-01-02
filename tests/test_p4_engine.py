@@ -677,7 +677,8 @@ if [ -n "$WARN" ]; then echo warning >&2; fi
         delegated.mkdir()
         with patch.object(self, "tmp", delegated), patch.object(pm, "ROOT", delegated), \
                 patch.object(auto_route.sessions, "get_active_main", return_value=("antigravity", "delegated")):
-            card = self.routed_card()
+            with patch.object(quota, "health_circuits", return_value={}):
+                card = self.routed_card()
             for args in (["run"], ["pm", "run"], ["pm", "dispatch"]):
                 preview = invoke(*args, "--task-id", card.name, "--prompt", "probe", "--dry-run",
                                  "--allow-health-override")

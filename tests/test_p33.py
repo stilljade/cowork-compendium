@@ -66,6 +66,35 @@ class TriageTests(unittest.TestCase):
         self.assertEqual(self.invoke(args)["reviewer_attempt_id"], rid)
         self.assertFalse(self.invoke(args, 1)["ok"])
 
+    def test_accept_reads_legacy_dash_prefixed_job_ids(self):
+        self.invoke(self.run_args + self.create)
+        author, reviewer = "-3LXauthor", "-4LXreview"
+        by_job = {
+            author: {"attempt_id": "author-attempt", "output_file": str(self.folder / "author.log")},
+            reviewer: {"attempt_id": "review-attempt", "output_file": str(self.folder / "review.md")},
+        }
+        args = ["accept", "--task-id", "story", "--author-job-id", author, "--review-job-id", reviewer,
+                "--delivery-file", str(self.story), "--dry-run", "--json"]
+        with patch.object(reviews, "read_job_metadata", side_effect=by_job.__getitem__) as read, \
+             patch.object(gate, "check_delivery", return_value={"ok": True}) as check:
+            self.assertTrue(self.invoke(args)["ok"])
+        self.assertEqual([call.args[0] for call in read.call_args_list], [author, reviewer])
+        self.assertEqual(check.call_args.kwargs["attempt_id"], "author-attempt")
+        self.assertEqual(check.call_args.kwargs["reviewer_attempt_id"], "review-attempt")
+
+    def test_spawned_job_id_starts_with_alphanumeric(self):
+        with patch.object(reviews, "STATE_DIR", self.root / "reviews"), \
+             patch.object(reviews.secrets, "token_urlsafe", return_value="-legacy-token"), \
+             patch.object(reviews.subprocess, "Popen") as launch, \
+             patch.object(reviews, "_ps", return_value=""):
+            launch.return_value.pid = os.getpid()
+            key, error = reviews._spawn_job({"kind": "cli"}, None)
+            meta = reviews.read_job_metadata(key)
+        self.assertIsNone(error)
+        self.assertRegex(key, r"^[A-Za-z0-9]")
+        self.assertEqual(launch.call_args.args[0][-1], key)
+        self.assertEqual(meta["job_id"], key)
+
     def test_accept_issues_bound_receipt(self):
         files = [self.root / "one.py", self.root / "two.py"]
         for f in files:
@@ -238,11 +267,11 @@ class TriageTests(unittest.TestCase):
                 self.assertIn("new-session", run.call_args.args[0])
 
     def test_deepseek_headless_respects_fresh_session_on_local_fix(self):
-        args = self.local_fix("deepseek-reasoner", "low", "architecture", "deepseek_rw")
+        args = self.local_fix("deepseek-reasoner", "high", "development", "deepseek_rw")
         with patch.object(dispatch, "resolve_bin", return_value="/fake/deepseek"), \
                 patch.object(dispatch, "_dispatch_deepseek_headless", return_value="OK") as run:
             self.assertEqual(dispatch.dispatch_cli(**args, fresh_session=True), "OK")
-            self.assertEqual(run.call_args.kwargs["meta"]["effective_effort"], "high")
+            self.assertEqual(run.call_args.kwargs["meta"]["effective_effort"], "low")
             self.assertTrue(run.call_args.kwargs["fresh_session"])
 
     def test_warm_tiers_and_circuit(self):
@@ -268,6 +297,11 @@ class TriageTests(unittest.TestCase):
                 meta = dispatch.validate_cli_dispatch(**args)[-1]
                 self.assertEqual(meta["rework_strategy"], "escalate")
                 self.assertEqual(meta["model"], "gpt-5-pro")
+                continue
+            if kind == "env":
+                meta = dispatch.validate_cli_dispatch(**args)[-1]
+                self.assertEqual(meta["rework_strategy"], "reroute_same_tier")
+                self.assertEqual(meta["rework_reject_count"], 0)
                 continue
             args.update(task_profile="architecture", risk="high")
             meta = dispatch.validate_cli_dispatch(**args)[-1]

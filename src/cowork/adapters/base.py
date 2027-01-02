@@ -14,7 +14,7 @@ from typing import Any, Callable, Sequence
 
 from .. import sessions as sessions_module
 from ..config import expand_path
-from ..quota import TOP_PROFILES
+from ..quota import TOP_PROFILES, XHIGH_PROFILES
 from ..taxonomy import (
     EFFORT_ORDER,
     TaskKind,
@@ -230,10 +230,32 @@ def _is_high_quality_preset_top_effort(
     model_explicit: bool,
     effort_explicit: bool,
 ) -> bool:
-    if member_mode != "high_quality" or model_explicit or effort_explicit or task_profile not in TOP_PROFILES:
+    if member_id == "grok" and not model_explicit and not effort_explicit:
+        preset = (cli_cfg.get("task_profiles") or {}).get(task_profile, {})
+        expected = preset.get("effort") if task_profile else cli_cfg.get("effort_by_task_kind", {}).get(task_kind)
+        return model_id == "grok-3" and expected == effort == "xhigh"
+    if (
+        (member_mode != "high_quality" and not (member_mode == "gpt_5_pro" and member_id == "codex"))
+        or model_explicit
+        or effort_explicit
+    ):
+        return False
+    norm_effort = effort.strip().lower() if isinstance(effort, str) else None
+    if member_mode in ("high_quality", "gpt_5_pro") and member_id == "codex" and norm_effort == "xhigh":
+        preset = (cli_cfg.get("task_profiles") or {}).get(task_profile) if task_profile is not None else None
+        if task_profile not in XHIGH_PROFILES or not isinstance(preset, dict):
+            return False
+        preset_model, preset_effort = preset.get("model"), preset.get("effort")
+        if (preset_model, preset_effort) != ("gpt-5-pro", "xhigh"):
+            return False
+        return model_id == preset_model or (
+            model_id == preset_model + "[1M]"
+            and (cli_cfg.get("long_context_models") or {}).get(preset_model) == model_id
+        )
+    if task_profile not in TOP_PROFILES:
         return False
     route = _TOP_ROUTES.get(member_id)
-    if route is None or effort != route[1]:
+    if route is None or norm_effort != route[1]:
         return False
     preset = (cli_cfg.get("task_profiles") or {}).get(task_profile)
     if not isinstance(preset, dict):
@@ -399,6 +421,8 @@ def worker_route(
     )
     if ladder and not allow_preset_top_effort:
         ladder = [step for step in ladder if step["effort"] not in _TOP_EFFORTS]
+    elif ladder and base_effort == "xhigh":
+        ladder = [step for step in ladder if effort_rank(step["effort"]) <= effort_rank("xhigh")]
     if not cap.reasoning or not cap.supported_effort_levels:
         if options["difficulty"] is not None or options["risk"] is not None:
             raise ValueError(f"模型 {selected_model} 为非推理模型，不支持思考深度参数")
@@ -411,12 +435,15 @@ def worker_route(
         task_effort = cfg.get("default_effort")
     if adaptive_effort is not None and profile is None:
         task_effort = adaptive_effort
+    risk_candidate = options["risk"] if cfg.get("risk_escalates_effort", True) else None
     candidates = [
-        value for value in (options["difficulty"], profile_effort, task_effort, options["risk"])
+        value for value in (options["difficulty"], profile_effort, task_effort, risk_candidate)
         if value is not None
     ]
     requested = max(candidates, key=effort_rank) if candidates else None
     allowed = effort_levels(cfg, cap, allow_preset_top_effort)
+    if allow_preset_top_effort and base_effort == "xhigh":
+        allowed = [level for level in allowed if effort_rank(level) <= effort_rank("xhigh")]
     effective, clamped_from = resolve_effort_with_clamp(cap, requested, allowed)
     if ladder:
         selected_model, effective = _next_ladder_step(ladder, selected_model, effective, task_kind)

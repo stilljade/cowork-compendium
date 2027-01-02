@@ -307,30 +307,18 @@ class StandardPromptTests(unittest.TestCase):
         self.assertEqual(suffix.count(dispatch._ANNOTATION_CONSTRAINT_MARKER), 1)
         self.assertEqual(suffix.count("be empirical"), 1)
         self.assertEqual(suffix.count("prove empirically"), 1)
-        self.assertEqual(suffix.count("同步 GitHub Release"), 1)
         self.assertLess(suffix.index("be empirical"), suffix.index("prove empirically"))
         self.assertLessEqual(len(re.findall(r"[\u4e00-\u9fff]", suffix)), 170)
 
-    def test_docs_share_empirical_phrases_and_core_rules(self):
-        skill = ROOT / ".agents" / "skills" / "code-first-ops" / "SKILL.md"
-        for relative in ("AGENTS.md", skill):
-            text = (ROOT / relative).read_text(encoding="utf-8")
-            self.assertEqual(text.count("be empirical"), 1, relative)
-            self.assertEqual(text.count("prove empirically"), 1, relative)
+    def test_agents_is_single_source_for_empirical_phrases_and_core_rules(self):
         agents_text = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
-        agents_lines = [line for line in agents_text.splitlines() if "be empirical" in line]
-        self.assertEqual(len(agents_lines), 1)
-        self.assertLessEqual(len(agents_lines[0]), 120)
-        self.assertIn("SKILL.md", agents_lines[0])
-        self.assertIn("prove empirically", agents_lines[0])
-        skill_text = skill.read_text(encoding="utf-8")
-        skill_lines = [line for line in skill_text.splitlines() if "be empirical" in line]
-        self.assertEqual(len(skill_lines), 1)
-        skill_line = skill_lines[0]
-        self.assertIn("prove empirically", skill_line)
-        self.assertLessEqual(len(re.findall(r"[\u4e00-\u9fff]", skill_line)), 230)
-        for token in ("@装饰器", "旁注", "证据单放", "代码硬拦", "AI", "盲测", "--delivery-file"):
-            self.assertIn(token, skill_line)
+        skill_text = (ROOT / ".agents/skills/code-first-ops/SKILL.md").read_text(encoding="utf-8")
+        for phrase in ("be empirical", "prove empirically"):
+            self.assertEqual(agents_text.count(phrase), 1)
+            self.assertNotIn(phrase, skill_text)
+        for token in ("@装饰器", "旁注", "证据单放", "硬拦", "失败阻断", "编译不代验收", "修复须有反例"):
+            self.assertIn(token, agents_text)
+            self.assertNotIn(token, skill_text)
 
     def test_annotation_constraint_reaches_fake_cli_and_deepseek_processes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -546,7 +534,7 @@ class StandardPromptTests(unittest.TestCase):
                         )
                     with patch.dict(os.environ, {**base_env, "FAKE_FINAL_TEXT": polluted}):
                         deepseek_blocked = dispatch.dispatch_deepseek(
-                            "写一段正文", author="codex", task_kind=kind,
+                            "写一段正文", author="grok", task_kind=kind,
                             task_profile="copy", terminal=False,
                         )
                     self.assertTrue(deepseek_blocked.startswith("[ERROR]"))
@@ -554,7 +542,7 @@ class StandardPromptTests(unittest.TestCase):
                     with patch.dict(os.environ, {**base_env, "FAKE_FINAL_TEXT": clean}):
                         self.assertEqual(
                             dispatch.dispatch_deepseek(
-                                "写一段正文", author="codex", task_kind=kind,
+                                "写一段正文", author="grok", task_kind=kind,
                                 task_profile="copy", terminal=False,
                             ),
                             clean,

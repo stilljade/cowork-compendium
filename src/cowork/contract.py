@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -7,13 +8,17 @@ import re
 import stat
 import subprocess
 import tempfile
+from datetime import datetime
 from pathlib import Path
 
-from . import browser_policy, config
+from . import config
 from .taxonomy import TASK_SPECS, TaskGroup, TaskKind, known_kinds
 
 _REVIEW = dict(required=True, cross_family=True, strict_version_binding=True)
 _ROLES = ("pm", "author", "reviewer")
+_COUNCIL_REASONS = frozenset({
+    "crisis", "high_risk_decision", "high_risk_or_critical_profile", "second_opinion", "explicit",
+})
 
 
 def _checks(kind, description):
@@ -35,6 +40,13 @@ def _validate(data, task_id, team):
     for key in ("task_kind", "goal", "scope", "outputs", "stop_conditions", "cwd"):
         if not isinstance(data.get(key), str) or not data[key].strip():
             raise ValueError(f"invalid contract.json {key}")
+    if "task_profile" in data:
+        task_profile = data.get("task_profile")
+        if not isinstance(task_profile, str) or not task_profile.strip():
+            raise ValueError("invalid contract.json task_profile")
+        profile_tiers = (team.get("routing_policy") or {}).get("profile_min_tier")
+        if isinstance(profile_tiers, dict) and profile_tiers and task_profile not in profile_tiers:
+            raise ValueError(f"invalid contract.json task_profile: {task_profile}")
     roles = data.get("roles")
     if not isinstance(roles, dict) or set(roles) != set(_ROLES) or any(
             not isinstance(m, str) or m not in team["members"] for m in roles.values()):
@@ -49,9 +61,50 @@ def _validate(data, task_id, team):
             or data.get("review") != _REVIEW or any(v is not True for v in data["review"].values())
             or not Path(data["cwd"]).is_absolute() or "route" not in data):
         raise ValueError("invalid contract.json requirements")
+    if "council" in data:
+        council = data["council"]
+        if (not isinstance(council, dict) or set(council) != {"required", "min_seats", "reason"}
+                or council["required"] is not True
+                or type(council["min_seats"]) is not int or council["min_seats"] < 2
+                or council["reason"] not in _COUNCIL_REASONS
+                or (council["reason"] in ("crisis", "high_risk_decision") and council["min_seats"] < 3)):
+            raise ValueError("invalid contract.json council")
     if "counterexamples" in data:
         _examples(data["counterexamples"])
     route = data["route"]
+    history = data.get("handoff_history", [])
+    if not isinstance(history, list):
+        raise ValueError("invalid handoff_history")
+    previous = None
+    used = set()
+    for event in history:
+        if (not isinstance(event, dict) or not isinstance(event.get("source_attempt_id"), str)
+                or not event["source_attempt_id"] or not isinstance(event.get("reason"), str)
+                or not re.fullmatch("[0-9a-f]{64}", event.get("previous_sha256", ""))
+                or event.get("rework_type") not in ("env", "reasoning", "local_fix", "missing_evidence")
+                or event["source_attempt_id"] in used or not event.get("reason")
+                or event.get("strategy") not in ("handoff_cross_family", "reroute_same_tier", "manual_handoff")
+                or event.get("pm") != roles["pm"]
+                or (not route and event.get("strategy") != "manual_handoff")
+                or previous and event.get("from_roles") != previous):
+            raise ValueError("invalid handoff_history entry")
+        before, after = event["from_roles"], event["to_roles"]
+        for pair in (before, after):
+            if (not isinstance(pair, dict) or set(pair) != set(_ROLES) or pair["pm"] != roles["pm"]
+                    or members[pair["author"]]["family"] == members[pair["reviewer"]]["family"]):
+                raise ValueError("invalid handoff roles")
+        if event.get("strategy") == "manual_handoff":
+            if before["author"] == after["author"]:
+                raise ValueError("manual handoff must change author")
+        elif (
+            members[before["author"]]["family"] == members[after["author"]]["family"]
+            or before["author"] == after["reviewer"]
+        ):
+            raise ValueError("same-family handoff")
+        previous = after
+        used.add(event["source_attempt_id"])
+    if previous and previous != roles:
+        raise ValueError("handoff_history roles mismatch")
     if route is not None and (not isinstance(route, dict) or route.get("member") != roles["author"]
             or any(route.get(k) != v for k, v in dict(roles, task_kind=data["task_kind"], cwd=data["cwd"]).items())):
         raise ValueError("contract.json route mismatch")
@@ -96,16 +149,28 @@ def render_brief(data, render_route):
              "## 停止与升级条件\n" + data["stop_conditions"]]
     if route is not None:
         brief.append(render_route(data["route"]))
+    if (council := data.get("council")) is not None:
+        brief.append(f"## 合议要求\n至少 {council['min_seats']} 席跨家族独立复核。原因：{council['reason']}。")
+    if data.get("handoff_history"):
+        brief.append("## 交接记录\n" + "\n".join(
+            "- " + json.dumps(event, ensure_ascii=False) for event in data["handoff_history"]))
     spec = TASK_SPECS[TaskKind(data["task_kind"])].contract
     brief.append("## 类型要求\n" + "、".join(data["checks"]["expected_deliverables"]) + "。 " + spec.verification)
     return "\n\n".join(brief) + "\n"
 
 
-def create(root, args, roles, cwd, render_route, route=None):
+def create(root, args, roles, cwd, render_route, route=None, *, council: dict | None = None):
     data = dict(version=1, task_id=args.task_id, task_kind=args.task_kind,
                 roles={key: roles[key] for key in _ROLES}, goal=args.goal, scope=args.scope,
                 outputs=args.deliverable, checks=_checks(args.task_kind, args.verify),
                 review=_REVIEW, stop_conditions=args.stop, cwd=cwd, route=route)
+    task_profile = getattr(args, "task_profile", None) or (
+        route.get("task_profile") if isinstance(route, dict) else None
+    )
+    if task_profile:
+        data["task_profile"] = task_profile
+    if council is not None:
+        data["council"] = council
     items = getattr(args, "counterexamples", None) or []
     if items:
         data["counterexamples"] = _examples([
@@ -125,6 +190,42 @@ def create(root, args, roles, cwd, render_route, route=None):
         (staged / "brief.md").write_text(render_brief(data, render_route), encoding="utf-8")
         staged.rename(folder)
     return folder
+
+
+def handoff(folder, card, route, plan, reason, render_route, *, roles_override=None):
+    roles = {k: roles_override[k] for k in _ROLES} if roles_override is not None else {k: route[k] for k in _ROLES}
+    event = dict(ts=datetime.now().astimezone().isoformat(), pm=roles["pm"], from_roles=card["roles"],
+                 to_roles=roles, reason=reason, source_attempt_id=plan["source_attempt_id"],
+                 rework_type=plan["rework_type"], strategy=plan["strategy"], previous_sha256=_digest(card))
+    updated = dict(card, roles=roles, route=route, handoff_history=[*card.get("handoff_history", []), event])
+    _validate(updated, folder.name, config.load_team())
+    updated["sha256"] = _digest(updated)
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    staged = []
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        brief = folder / "brief.md"
+        if (read(folder) != card or brief.is_symlink() or not brief.is_file() or brief.stat().st_nlink != 1
+                or brief.read_text(encoding="utf-8") != render_brief(card, render_route)):
+            raise ValueError("交接前任务卡已变化或 brief.md 不一致")
+        for text in (render_brief(card, render_route), render_brief(updated, render_route),
+                     json.dumps(updated, ensure_ascii=False, indent=2) + "\n"):
+            with tempfile.NamedTemporaryFile(dir=folder.parent, mode="w", encoding="utf-8", delete=False) as tmp:
+                staged.append(Path(tmp.name))
+                tmp.write(text)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+        os.replace(staged[1], brief)
+        try:
+            os.replace(staged[2], folder / "contract.json")
+        except BaseException:
+            os.replace(staged[0], brief)
+            raise
+    finally:
+        os.close(fd)
+        for path in staged:
+            path.unlink(missing_ok=True)
+    return updated
 
 
 def _examples(items):
@@ -160,7 +261,7 @@ def run_counterexamples(folder, phase):
             continue
         row = dict(name=item["name"], ok=False, returncode=None)
         try:
-            proc = subprocess.run(browser_policy.seatbelt(item["argv"]), cwd=card["cwd"], timeout=item["timeout_sec"],
+            proc = subprocess.run(item["argv"], cwd=card["cwd"], timeout=item["timeout_sec"],
                                   stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
             row.update(returncode=proc.returncode, ok=proc.returncode > 0 if before else proc.returncode == 0,
                        stdout=proc.stdout, stderr=proc.stderr)

@@ -85,9 +85,20 @@ def recommend_route(member: str, task_kind: str, explicit_effort: str | None = N
     return _control(_router.recommend_route, member=member, task_kind=task_kind, explicit_effort=explicit_effort)
 
 
+def _require_cli_member(member: str) -> None:
+    team = _dispatch.load_team()
+    if member in _dispatch.DEEPSEEK_CHANNELS:
+        entry = team["members"].get("deepseek", {})
+        if not entry.get("retired") and member in entry.get("cli", {}).get("variants", {}):
+            return
+    elif member in _dispatch._cli_specs(team):
+        return
+    raise ValueError(f"不支持的成员: {member}")
+
+
 @mcp.tool(annotations=_NON_DESTRUCTIVE)
 async def dispatch_cli(
-    member: Literal["claude", "claude_adb", "codex_ro", "codex_rw", "deepseek_ro", "deepseek_rw", "agy_ro", "agy_rw", "gemini_pi", "aws_quick", "grok_ro", "grok_rw", "doubao_ro", "doubao_rw", "codebuddy_ro", "codebuddy_rw"],
+    member: str,
     prompt: str,
     cwd: str = _dispatch.DEFAULT_CWD,
     timeout_sec: int | None = None,
@@ -128,6 +139,7 @@ async def dispatch_cli(
     allow_health_override: bool = False,
 ) -> str:
     """[仅限短任务 <45s] 默认走原生非交互流（terminal=False，真只读沙箱 + 真实 usage 与 monitor 事件；需可见终端时显式 terminal=True）同步派单给本机白名单 CLI（含 claude/codex_ro/codex_rw/deepseek_ro/deepseek_rw/antigravity/gemini_pi/aws_quick/grok_ro/grok_rw；支持 context_files/include_diff 自动 0-token 切片打包）。deepseek_ro 恒只读；deepseek_rw 仅 code/script 明确实施任务且通过真实 deepseek 身份、跨家族 reviewer、PM 与配额门禁后才用 workspace-write，且不追加目录。AWS Quick（quick）仅支持原生非交互流（terminal=False），通过远端 conversation_id 续接；attach_paths 仅 aws_quick 支持，单文件直传、目录自动过滤敏感文件并安全打包 .zip 静默上传。Grok（grok）固定 grok-3 / medium，grok_ro 恒只读沙箱，grok_rw 工作区可写沙箱，通过 --resume <session_id> 续接；严禁传 --reasoning-effort/--effort。长耗时或 medium/high 深度思考请改用 start_cli_job + read_job，避免触发客户端 60s 超时。传 main_cli + main_session_id 时按项目绑定并续接 worker 会话（codex/claude/pi/agy/quick/grok 原生 resume）；请省略 timeout_sec，默认策略禁止设置派单超时；fresh_session=true 显式新建会话，同一 task_id 严格续接，续接失败时保留原任务会话；新 task_id 默认新建。上下文 token 用于观测，压缩由支持该功能的 CLI 管理。Gemini Pi派单必须传 task_id。非 PM 成员须按 task_profile 选任务，difficulty 设深度、risk 设下限（low/medium/high/xhigh/max）；仅 Claude 可开启 long_context，自动最高 high，xhigh/max 请用户在主会话手选；same_hypothesis_failures=1 且 reasoning_insufficient=true 升一级，same_hypothesis_failures 达 2 阻断，不自动重试。"""
+    await asyncio.to_thread(_require_cli_member, member)
     return await asyncio.to_thread(
         _dispatch.dispatch_cli,
         member,
@@ -169,7 +181,7 @@ async def dispatch_cli(
 
 @mcp.tool(annotations=_NON_DESTRUCTIVE)
 async def start_cli_job(
-    member: Literal["claude", "claude_adb", "codex_ro", "codex_rw", "deepseek_ro", "deepseek_rw", "agy_ro", "agy_rw", "gemini_pi", "aws_quick", "grok_ro", "grok_rw", "doubao_ro", "doubao_rw", "codebuddy_ro", "codebuddy_rw"],
+    member: str,
     prompt: str,
     cwd: str = _dispatch.DEFAULT_CWD,
     timeout_sec: int | None = None,
@@ -207,13 +219,16 @@ async def start_cli_job(
     review_scope: Literal["local_fix", "expanded"] | None = None,
     allow_rework_override: bool = False,
     allow_health_override: bool = False,
+    write_scopes: list[str] | None = None,
 ) -> dict:
-    """请省略 timeout_sec。异步派单给本机白名单 CLI（含 claude/codex_rw/codex_ro/deepseek_ro/deepseek_rw/antigravity/gemini_pi/aws_quick/grok_ro/grok_rw），默认走原生非交互流（terminal=False，真只读沙箱 + 真实 usage 与 monitor 事件；需可见终端时显式 terminal=True），支持 context_files/include_diff 自动 0-token 切片打包，返回可跨连接查询的 job_id。deepseek_ro 恒只读；deepseek_rw 仅 code/script 明确实施任务且通过真实 deepseek 身份、跨家族 reviewer、PM 与配额门禁后才用 workspace-write，且不追加目录。AWS Quick（quick）仅支持原生非交互流（terminal=False），通过远端 conversation_id 续接；attach_paths 仅 aws_quick 支持，单文件直传、目录自动过滤敏感文件并安全打包 .zip 静默上传。Grok（grok）固定 grok-3 / medium，grok_ro 恒只读沙箱，grok_rw 工作区可写沙箱，通过 --resume <session_id> 续接；严禁传 --reasoning-effort/--effort。传 main_cli + main_session_id 时按项目绑定并续接 worker 会话；fresh_session=true 显式新建会话，同一 task_id 严格续接，续接失败时保留原任务会话；新 task_id 默认新建。上下文 token 用于观测，压缩由支持该功能的 CLI 管理。Gemini Pi派单必须传 task_id。非 PM 成员须按 task_profile 选任务，difficulty 设深度、risk 设下限（low/medium/high/xhigh/max）；仅 Claude 可开启 long_context，自动最高 high，xhigh/max 请用户在主会话手选；same_hypothesis_failures=1 且 reasoning_insufficient=true 升一级，same_hypothesis_failures 达 2 阻断，不自动重试。"""
+    """请省略 timeout_sec。异步派单给本机白名单 CLI（含 claude/codex_rw/codex_ro/deepseek_ro/deepseek_rw/antigravity/gemini_pi/aws_quick/grok_ro/grok_rw/doubao_ro/doubao_rw/codebuddy_ro/codebuddy_rw），默认走原生非交互流（terminal=False）。"""
+    await asyncio.to_thread(_require_cli_member, member)
     return await asyncio.to_thread(
         _reviews.start_job,
         "cli",
         member=member,
         prompt=prompt,
+        write_scopes=write_scopes,
         cwd=cwd,
         timeout_sec=timeout_sec,
         model=model,
@@ -570,9 +585,10 @@ def check_delivery(task_dir: str, author: str, reviewer: str, author_log: str, r
                    chatgpt_web_evidence: str | None = None, main_cli: str | None = None,
                    main_session_id: str | None = None, task_id: str | None = None,
                    attempt_id: str | None = None, delivery_files=None,
-                   reviewer_attempt_id: str | None = None, dry_run: bool = False) -> dict:
+                   reviewer_attempt_id: str | None = None, dry_run: bool = False,
+                   council_reviews: list[str] | None = None) -> dict:
     return _control(_gate.check_delivery, delivery_files=delivery_files,
-                    reviewer_attempt_id=reviewer_attempt_id, dry_run=dry_run,
+                    reviewer_attempt_id=reviewer_attempt_id, dry_run=dry_run, council_reviews=council_reviews,
                     task_id=task_id, attempt_id=attempt_id, main_cli=main_cli, main_session_id=main_session_id,
                     task_dir=task_dir, author=author, reviewer=reviewer,
                     author_log=author_log, review_file=review_file, task_kind=task_kind, web_receipt=web_receipt,

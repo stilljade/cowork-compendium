@@ -12,6 +12,7 @@ import sys
 import tempfile
 from collections.abc import Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Sequence
@@ -21,6 +22,7 @@ from .config import STATE_DIR, load_team, resolve_active_pm, resolve_member_id, 
 
 _DEFAULT_COOLDOWN_FILE = STATE_DIR / "quota_cooldowns.json"
 COOLDOWN_FILE = _DEFAULT_COOLDOWN_FILE
+EXECUTION_MODE_LABELS = {"economy": "经济巡航", "quality": "火力全开"}
 _TEST_SUITE_ACTIVE = False
 _KEEP = object()
 
@@ -70,6 +72,7 @@ def _cli_preset_profiles(
 
 
 TOP_PROFILES = ("architecture", "core_review", "decision", "breakthrough")
+XHIGH_PROFILES = ("technical_plan", "code_review", "debug", "cross_module")
 
 
 def _ladder(*steps: tuple[str, str]) -> list[dict[str, str]]:
@@ -129,6 +132,66 @@ _GPT_HIGH_QUALITY_PRESET: dict[str, Any] = {
 }
 
 
+_GPT_5_PRO_PRESET: dict[str, Any] = {
+    "worker_effort_levels": ["low", "medium", "high", "xhigh", "max"],
+    "escalation_ladder": _ladder(
+        ("gpt-5-pro", "low"),
+        ("gpt-5-pro", "medium"),
+        ("gpt-5-pro", "high"),
+        ("gpt-5-pro", "xhigh"),
+        ("gpt-5-pro", "max"),
+    ),
+    "default_model": "gpt-5-pro",
+    "default_effort": "high",
+    "model_by_task_kind": {
+        "script": "gpt-5-pro",
+        "code": "gpt-5-pro",
+        "research": "gpt-5-pro",
+        "planning": "gpt-5-pro",
+        "writing": "gpt-5-pro",
+        "novel_writing": "gpt-5-pro",
+        "doc_review": "gpt-5-pro",
+        "second_opinion": "gpt-5-pro",
+    },
+    "effort_by_task_kind": {
+        "script": "medium",
+        "code": "medium",
+        "research": "high",
+        "planning": "high",
+        "writing": "high",
+        "novel_writing": "high",
+        "doc_review": "high",
+        "second_opinion": "high",
+    },
+    "task_profiles": _cli_preset_profiles(
+        "gpt-5-pro",
+        "high",
+        {
+            "copy": ("gpt-5-pro", "low"),
+            "extract": ("gpt-5-pro", "low"),
+            "classify": ("gpt-5-pro", "low"),
+            "organize": ("gpt-5-pro", "low"),
+            "screenshot": ("gpt-5-pro", "low"),
+            "script": ("gpt-5-pro", "medium"),
+            "development": ("gpt-5-pro", "medium"),
+            "reconstruction": ("gpt-5-pro", "medium"),
+            "design": ("gpt-5-pro", "medium"),
+            **dict.fromkeys(XHIGH_PROFILES, ("gpt-5-pro", "xhigh")),
+            **dict.fromkeys(TOP_PROFILES, ("gpt-5-pro", "max")),
+        },
+    ),
+}
+
+
+def _codex_high_quality_preset() -> dict[str, Any]:
+    preset = copy.deepcopy(_GPT_HIGH_QUALITY_PRESET)
+    preset["worker_effort_levels"] = ["low", "medium", "high", "xhigh", "max"]
+    preset["escalation_ladder"].insert(-1, {"model": "gpt-5-pro", "effort": "xhigh"})
+    for profile in XHIGH_PROFILES:
+        preset["task_profiles"][profile] = {"model": "gpt-5-pro", "effort": "xhigh"}
+    return preset
+
+
 def _claude_high_quality_preset() -> dict[str, Any]:
     preset = copy.deepcopy(_GPT_HIGH_QUALITY_PRESET)
     preset["worker_effort_levels"][-1] = "xhigh"
@@ -141,7 +204,7 @@ def _claude_high_quality_preset() -> dict[str, Any]:
 REVIEW_AND_CRITICAL_PROFILES = frozenset({
     "code_review", "doc_review", *TOP_PROFILES,
 })
-LOW_QUOTA_AUTO_ECONOMY_THRESHOLD = 0.25
+LOW_QUOTA_AUTO_ECONOMY_THRESHOLD = 0.20
 AUTO_ECONOMY_LONG_WINDOW_GRACE_HOURS = 18.0
 AUTO_ECONOMY_SHORT_WINDOW_GRACE_HOURS = 1.0
 AUTO_ECONOMY_CRITICAL_FLOOR = 0.05
@@ -154,6 +217,13 @@ def _writer_profiles(names: str, model: str, effort: str) -> dict[str, Any]:
 
 _GPT_ECONOMY = _writer_profiles("cross_module technical_plan debug", "gpt-5", "low")
 _ECONOMY_PROFILES = {
+    "grok": {
+        name: {"model": "grok-3", "effort": level}
+        for level, names in (
+            ("low", "copy extract classify organize"),
+            ("medium", "document script simple_fix research screenshot reconstruction design visual_acceptance requirements technical_plan development cross_module debug doc_review"),
+        ) for name in names.split() if name not in REVIEW_AND_CRITICAL_PROFILES
+    },
     "codex": _GPT_ECONOMY,
     "claude": _GPT_ECONOMY,
     "agy_worker": _writer_profiles("cross_module technical_plan visual_acceptance", "gemini-2.5-flash-medium", "medium"),
@@ -165,7 +235,7 @@ _ECONOMY_PROFILES = {
         **_writer_profiles("development research", "deepseek-v3", "medium"),
     },
     "chatgpt_web": {
-        **_writer_profiles("image_default video_fallback", "gpt-5", "low"),
+        **_writer_profiles("image_default video_fallback", "gpt-5", "medium"),
         **_writer_profiles("image_complex", "gpt-5", "medium"),
     },
 }
@@ -228,7 +298,8 @@ MEMBER_MODE_PRESETS: dict[str, dict[str, dict[str, Any]]] = {
     },
     "codex": {
         "cost_effective": {},
-        "high_quality": copy.deepcopy(_GPT_HIGH_QUALITY_PRESET),
+        "high_quality": _codex_high_quality_preset(),
+        "gpt_5_pro": copy.deepcopy(_GPT_5_PRO_PRESET),
     },
     "deepseek": {
         "cost_effective": {},
@@ -415,7 +486,7 @@ MEMBER_MODE_PRESETS: dict[str, dict[str, dict[str, Any]]] = {
             "task_profiles": {
                 "image_default": {"label": "日常生图与系列锚图", "model": "gpt-5-pro", "effort": "medium"},
                 "image_complex": {"label": "复杂多图一致性与精修", "model": "gpt-5-pro", "effort": "high"},
-                "image_draft": {"label": "快速草图与风格试探", "model": "gpt-5", "effort": "low"},
+                "image_draft": {"label": "快速草图与风格试探", "model": "gpt-5", "effort": "medium"},
                 "video_fallback": {"label": "视频备选", "model": "gpt-5-pro", "effort": "medium"},
             },
         },
@@ -462,7 +533,7 @@ MEMBER_MODE_PRESETS: dict[str, dict[str, dict[str, Any]]] = {
 
 AGY_MODE_PRESETS: dict[str, dict[str, Any]] = MEMBER_MODE_PRESETS["agy_worker"]
 
-QUALITY_MODES: tuple[str, ...] = ("cost_effective", "high_quality")
+QUALITY_MODES: tuple[str, ...] = ("cost_effective", "high_quality", "gpt_5_pro")
 ACTIVE_QUALITY_MODES = QUALITY_MODES[1:]
 PM_DIRECT_AUTHOR_MODES: tuple[str, ...] = ("pm_only", "direct_author")
 SPEED_TIERS: tuple[str, ...] = ("default", "priority")
@@ -614,6 +685,10 @@ def _write_full_state(
         payload["paused_members"] = paused_members
     if speed_tiers:
         payload["speed_tiers"] = speed_tiers
+    _write_json(target, payload)
+
+
+def _write_json(target: Path, payload: dict[str, Any]) -> None:
     dirfd = os.open(target.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
     try:
         try:
@@ -651,6 +726,73 @@ def _write_full_state(
                 pass
     finally:
         os.close(dirfd)
+
+
+def _execution_mode_path(quota_path: Path | None = None) -> Path:
+    override = os.environ.get("COWORK_EXECUTION_MODE_FILE")
+    return _path(Path(override) if override else _path(quota_path).with_name("execution_mode.json"))
+
+
+def _read_execution_modes(target: Path) -> tuple[str, dict[str, str]]:
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return "quality", {}
+    if not isinstance(data, dict):
+        return "quality", {}
+    mode = data.get("mode")
+    overrides = data.get("member_overrides")
+    return (
+        mode if isinstance(mode, str) and mode in EXECUTION_MODE_LABELS else "quality",
+        {k: v for k, v in overrides.items() if isinstance(v, str) and v in EXECUTION_MODE_LABELS}
+        if isinstance(overrides, dict) else {},
+    )
+
+
+def get_execution_mode(*, quota_path: Path | None = None) -> str:
+    return _read_execution_modes(_execution_mode_path(quota_path))[0]
+
+
+def get_member_execution_mode_overrides(quota_path: Path | None = None) -> dict[str, str]:
+    return _read_execution_modes(_execution_mode_path(quota_path))[1]
+
+
+def _validate_execution_member(member: str, team: dict[str, Any]) -> None:
+    entry = team["members"].get(member) if isinstance(member, str) else None
+    if not isinstance(entry, dict) or entry.get("hidden") is True:
+        raise ValueError("member 必须是可见成员 ID")
+
+
+def _update_execution_mode(mode: str, member: str | None = None) -> None:
+    target = _execution_mode_path()
+    if target == _DEFAULT_COOLDOWN_FILE.with_name("execution_mode.json") and _is_test_runner_unisolated(_DEFAULT_COOLDOWN_FILE):
+        raise ValueError("测试不得写入中台实际执行模式文件")
+    with _locked(target):
+        current, overrides = _read_execution_modes(target)
+        if member is None:
+            current = mode
+        elif mode == "follow":
+            overrides.pop(member, None)
+        else:
+            overrides[member] = mode
+        _write_json(target, {"mode": current, "member_overrides": overrides})
+
+
+def set_execution_mode(mode: str) -> str:
+    if not isinstance(mode, str) or mode not in EXECUTION_MODE_LABELS:
+        raise ValueError("mode 必须是 economy 或 quality")
+    _update_execution_mode(mode)
+    return mode
+
+
+def set_member_execution_mode(member: str, mode: str | None) -> str | None:
+    _validate_execution_member(member, load_team())
+    if mode is None:
+        mode = "follow"
+    if not isinstance(mode, str) or mode not in ("follow", *EXECUTION_MODE_LABELS):
+        raise ValueError("mode 必须是 follow、economy 或 quality")
+    _update_execution_mode(mode, member)
+    return None if mode == "follow" else mode
 
 
 def _write_state(
@@ -1548,6 +1690,66 @@ def _within_reset_grace(window: dict[str, Any], current: datetime) -> bool:
     return 0 < (reset - current).total_seconds() <= hours * 3600
 
 
+@dataclass(frozen=True)
+class ExecutionModes:
+    mode: str
+    overrides: dict[str, str]
+    low_reasons: dict[str, str]
+
+    def resolve(self, member: str) -> tuple[str, str, str | None, str]:
+        override = self.overrides.get(member)
+        mode = override or self.mode
+        source = "override" if override else "global"
+        if mode == "quality" and member in self.low_reasons:
+            mode, source = "economy", "low_quota"
+        return mode, EXECUTION_MODE_LABELS[mode], override, source
+
+
+def execution_modes(
+    team: dict[str, Any], *, path: Path | None = None, now: datetime | None = None,
+    quota_cache_path: Path | None = None, low_quota: dict[str, Any] | None = None,
+    auto_economy_threshold: float = LOW_QUOTA_AUTO_ECONOMY_THRESHOLD,
+) -> ExecutionModes:
+    mode, overrides = _read_execution_modes(_execution_mode_path(path))
+    current = _now(now)
+    if current.tzinfo is None:
+        current = current.astimezone()
+    low = effective_low_quota(team, path=path, now=current, dynamic_low=low_quota)
+    isolated = path is not None or os.environ.get("COWORK_QUOTA_FILE") or COOLDOWN_FILE != _DEFAULT_COOLDOWN_FILE
+    windows = {}
+    if not isolated or quota_cache_path is not None or os.environ.get("COWORK_PROVIDER_QUOTA_CACHE"):
+        windows = _read_cached_quota_windows(quota_cache_path, now=current)
+    reasons = {}
+    for member in _ECONOMY_PROFILES:
+        if member not in team["members"]:
+            continue
+        sources = (member, resolve_quota_source(member, team))
+        if member == "agy_worker":
+            sources += ("antigravity",)
+        if any(key in low for key in sources):
+            reasons[member] = "low_quota"
+            continue
+        ratio = min((
+            float(window["remaining_ratio"])
+            for key in sources if key is not None
+            for window in windows.get(key, ())
+            if window["remaining_ratio"] < auto_economy_threshold
+            and not _within_reset_grace(window, current)
+        ), default=None)
+        if ratio is not None:
+            reasons[member] = f"remaining_ratio={ratio}<{auto_economy_threshold}"
+    return ExecutionModes(mode, overrides, reasons)
+
+
+def resolve_member_execution_mode(
+    member: str, *, team: dict[str, Any] | None = None, path: Path | None = None,
+    now: datetime | None = None, quota_cache_path: Path | None = None,
+) -> tuple[str, str, str | None, str]:
+    team = load_team() if team is None else team
+    _validate_execution_member(member, team)
+    return execution_modes(team, path=path, now=now, quota_cache_path=quota_cache_path).resolve(member)
+
+
 def apply_member_modes(
     team: dict[str, Any],
     *,
@@ -1559,46 +1761,24 @@ def apply_member_modes(
     if not isinstance(team, dict):
         return team
     members = team.get("members")
-    if not isinstance(members, dict):
+    if not isinstance(members, dict) or _is_test_runner_unisolated(path):
         return team
-    if _is_test_runner_unisolated(path):
-        return team
-    active_modes = list_member_modes(path=path, now=now, prune=False)["active"]
-    active_low_quota = list_low_quota(path=path, now=now, prune=False)["active"]
-    isolated = path is not None or os.environ.get("COWORK_QUOTA_FILE") or COOLDOWN_FILE != _DEFAULT_COOLDOWN_FILE
-    current = _now(now)
-    if current.tzinfo is None:
-        current = current.astimezone()
-    windows_by_source = {}
-    if not isolated or quota_cache_path is not None or os.environ.get("COWORK_PROVIDER_QUOTA_CACHE"):
-        windows_by_source = _read_cached_quota_windows(quota_cache_path, now=current)
+    snapshot = list_cooldowns(path=path, now=now, prune=False)
+    modes = execution_modes(team, path=path, now=now, quota_cache_path=quota_cache_path,
+                            low_quota=snapshot["low_quota"], auto_economy_threshold=auto_economy_threshold)
     pending: dict[str, tuple[str, str | None]] = {}
-    for member_id in MEMBER_MODE_PRESETS:
+    for member_id in (*MEMBER_MODE_PRESETS, "grok"):
         entry = members.get(member_id)
         if not isinstance(entry, dict):
             continue
-        quality_slot, _ = _extract_member_mode_slots(member_id, active_modes.get(member_id))
-        if quality_slot is not None:
-            active_q_mode = quality_slot["mode"]
-            if entry.get("_active_member_mode") != active_q_mode:
-                pending[member_id] = (active_q_mode, None)
-        elif member_id in _ECONOMY_PROFILES:
-            sources = (member_id, resolve_quota_source(member_id, team))
-            if member_id == "agy_worker":
-                sources += ("antigravity",)
-            if any(key in active_low_quota for key in sources):
-                pending[member_id] = ("auto_economy", "low_quota")
-                continue
-            low_ratios = (
-                float(window["remaining_ratio"])
-                for key in sources if key is not None
-                for window in windows_by_source.get(key, ())
-                if window["remaining_ratio"] < auto_economy_threshold
-                and not _within_reset_grace(window, current)
-            )
-            ratio = min(low_ratios, default=None)
-            if ratio is not None:
-                pending[member_id] = ("auto_economy", f"remaining_ratio={ratio}<{auto_economy_threshold}")
+        effective, _, _, source = modes.resolve(member_id)
+        if effective == "economy" and member_id in _ECONOMY_PROFILES:
+            reason = modes.low_reasons[member_id] if source == "low_quota" else "execution_mode"
+            pending[member_id] = ("auto_economy", reason)
+            continue
+        quality_slot, _ = _extract_member_mode_slots(member_id, snapshot["member_modes"].get(member_id))
+        if quality_slot is not None and entry.get("_active_member_mode") != quality_slot["mode"]:
+            pending[member_id] = (quality_slot["mode"], None)
     if not pending:
         return team
 
@@ -1625,6 +1805,11 @@ def apply_member_modes(
         cli_cfg = member_entry.get("cli")
         if isinstance(cli_cfg, dict):
             allowed = set(cli_cfg.get("allowed_models") or ())
+            if member_id == "grok" and reason:
+                cli_cfg["default_effort"] = "medium"
+                cli_cfg["effort_by_task_kind"] = {
+                    k: "high" if k == "code" else "medium" for k in cli_cfg["effort_by_task_kind"]
+                }
             if cli_cfg.get("dynamic_model") is not False and "default_model" in preset:
                 if not allowed or preset["default_model"] in allowed:
                     cli_cfg["default_model"] = preset["default_model"]
@@ -2024,8 +2209,77 @@ def _read_lock(target: Path) -> Iterator[None]:
         os.close(fd)
 
 
+def _official_quota_states(
+    resolved_team: dict[str, Any],
+    *,
+    path: Path | None = None,
+    now: datetime | None = None,
+    quota_cache_path: Path | None = None,
+    official_quotas: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    from . import provider_quota
+
+    current = _now(now)
+    if official_quotas is None:
+        if quota_cache_path is None and _is_test_runner_unisolated(path):
+            return {}, {}
+        entries = provider_quota.get_cached_quotas(path=quota_cache_path, now_ts=current.timestamp())
+    else:
+        entries = official_quotas
+    if not isinstance(entries, Mapping) or not entries:
+        return {}, {}
+
+    exhausted_map: dict[str, dict[str, Any]] = {}
+    soft_limit_map: dict[str, dict[str, Any]] = {}
+    members = resolved_team.get("members") or {}
+    for ident, cfg in members.items():
+        if not isinstance(cfg, dict):
+            continue
+        parent = resolve_quota_source(ident, resolved_team)
+        entry = entries.get(ident)
+        inherited_from: str | None = None
+        if not isinstance(entry, Mapping) and parent is not None:
+            parent_entry = entries.get(parent)
+            if isinstance(parent_entry, Mapping):
+                entry = parent_entry
+                inherited_from = parent
+        if not isinstance(entry, Mapping) and ident == "agy_worker":
+            agy_entry = entries.get("antigravity")
+            if isinstance(agy_entry, Mapping):
+                entry = agy_entry
+                inherited_from = "antigravity"
+        if not isinstance(entry, Mapping):
+            continue
+        label = str(entry.get("window_label") or "限额")
+        reset_at = entry.get("reset_at") if isinstance(entry.get("reset_at"), str) else None
+        if provider_quota.is_entry_exhausted(entry, now=current):
+            if inherited_from is not None:
+                source = "shared_official_quota"
+                reason = _shared_quota_reason(
+                    resolved_team, inherited_from, f"官方{label}已用尽", None,
+                )
+            else:
+                source = "official_quota"
+                reason = f"官方{label}已用尽"
+            exhausted_map[ident] = {
+                "reset_at": reset_at,
+                "window_label": label,
+                "source": source,
+                "reason": reason,
+            }
+        elif provider_quota.is_entry_soft_limit(entry, now=current):
+            soft_limit_map[ident] = {
+                "reset_at": reset_at,
+                "window_label": label,
+                "source": "official_quota_soft_limit",
+                "reason": f"官方{label}已达 100%（仍允许普通使用，路由优先避让）",
+            }
+    return exhausted_map, soft_limit_map
+
+
 def check_available(member: str, *, path: Path | None = None, now: datetime | None = None,
-                    team: dict[str, Any] | None = None) -> None:
+                    team: dict[str, Any] | None = None,
+                    quota_cache_path: Path | None = None) -> None:
     resolved_team = load_team() if team is None else team
     canonical = _canonical(member, resolved_team)
     paused, reason = is_member_paused(canonical, resolved_team, path=path)
@@ -2041,6 +2295,13 @@ def check_available(member: str, *, path: Path | None = None, now: datetime | No
     if parent is not None and (record := cooldowns.get(parent)):
         reason = _shared_quota_reason(resolved_team, parent, "额度冷却中", record.get("reason"))
         raise ValueError(f"成员 {canonical}：{reason}，预计 {record['reset_at']} 重置")
+    exhausted_map, _ = _official_quota_states(
+        resolved_team, path=path, now=current, quota_cache_path=quota_cache_path,
+    )
+    if canonical in exhausted_map:
+        info = exhausted_map[canonical]
+        reset_suffix = f"，预计 {info['reset_at']} 重置" if info.get("reset_at") else ""
+        raise ValueError(f"成员 {canonical}：{info['reason']}{reset_suffix}")
 
 
 def _shared_quota_reason(team: dict[str, Any], parent: str, state: str, reason: Any) -> str:
@@ -2153,7 +2414,9 @@ def member_availability(team: dict[str, Any] | None = None, *, path: Path | None
                         active_pm=_KEEP,
                         cooldowns: dict[str, Any] | None = None,
                         dynamic_low: dict[str, Any] | None = None,
-                        dynamic_paused: dict[str, Any] | None = None) -> dict[str, dict[str, Any]]:
+                        dynamic_paused: dict[str, Any] | None = None,
+                        quota_cache_path: Path | None = None,
+                        official_quotas: Mapping[str, Any] | None = None) -> dict[str, dict[str, Any]]:
     """Unified read-only availability snapshot for every configured member."""
     resolved_team = load_team() if team is None else team
     current = _now(now)
@@ -2173,6 +2436,13 @@ def member_availability(team: dict[str, Any] | None = None, *, path: Path | None
         resolved_team, path=path, dynamic_paused=dynamic_paused, active_pm=active_pm,
     )
     low_map = effective_low_quota(resolved_team, dynamic_low=dynamic_low)
+    exhausted_map, soft_limit_map = _official_quota_states(
+        resolved_team,
+        path=path,
+        now=current,
+        quota_cache_path=quota_cache_path,
+        official_quotas=official_quotas,
+    )
     result: dict[str, dict[str, Any]] = {}
     for ident, cfg in resolved_team["members"].items():
         if not isinstance(cfg, dict):
@@ -2220,8 +2490,18 @@ def member_availability(team: dict[str, Any] | None = None, *, path: Path | None
                 "reason": _shared_quota_reason(resolved_team, parent, "额度冷却中", parent_cd.get("reason")),
                 "source": "shared_cooldown",
             }
-        elif ident in low_map:
-            low = low_map[ident]
+        elif ident in exhausted_map:
+            ex = exhausted_map[ident]
+            result[ident] = {
+                **base_entry,
+                "state": "exhausted",
+                "available": False,
+                "available_at": ex.get("reset_at"),
+                "reason": ex.get("reason"),
+                "source": ex.get("source"),
+            }
+        elif ident in low_map or ident in soft_limit_map:
+            low = low_map[ident] if ident in low_map else soft_limit_map[ident]
             reason = low.get("reason") or None
             if avoid_now:
                 note = avoid_now["note"]
@@ -2329,6 +2609,9 @@ def live_review_candidates(
         except ValueError:
             continue
         if canonical in seen:
+            continue
+        cap = resolved_team["members"][canonical].get("capabilities")
+        if cap is not None and (not cap.get("can_review") or cap.get("max_tier") not in ("S", "A")):
             continue
         seen.add(canonical)
         entry = avail.get(canonical)

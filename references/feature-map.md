@@ -9,7 +9,7 @@
 | 状态与体检 | `python3 -B manage.py status --json`；`python3 -B manage.py doctor --json`。 | `doctor.ok` 仅校验已启用 CLI 的健康状态，逐项核对 `binaries` 与 `mcp_http.stale`。 |
 | 语法与全量单测 | `python3 -B manage.py check --json > check.json`；核对退出码 `0`、`syntax.ok` 与 `tests.returncode`。 | `ast.parse` 只查语法；`unittest` 摘要内嵌在 JSON 的 `tests.stderr`。 |
 | 公开仓自动化脱敏审计 | `python3 -B tools/audit_public_repo.py`（发版或提交前执行）。 | 自动扫描私域路径、旧用户名、敏感凭据、拼音残留 ID 与死链接，作为公开仓库强门禁拦截脱敏回退。 |
-| 按需规范与模板 | 高覆盖审计：[`templates/high-coverage-audit-prompt.md`](../templates/high-coverage-audit-prompt.md)；视觉基线：[`tasks/visual_spec.template.md`](../tasks/visual_spec.template.md)。 | 仅在对应任务按需加载，不常驻通用上下文。 |
+| 按需规范与模板 | 仅在特定任务按需加载，不常驻通用上下文；历史旧模板已清理。 | 协作规则以 `manage.py guide --json` 为准。 |
 | 项目 Skills | [`.agents/skills/code-first-ops/`](../.agents/skills/code-first-ops/SKILL.md)：Code-First 协作路由与门禁规则。 | 机检不替代发布授权、人工视觉核验或恢复授权。 |
 
 ## 派单与 MCP 控制面

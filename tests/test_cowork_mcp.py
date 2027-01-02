@@ -139,7 +139,10 @@ class DispatchTests(unittest.TestCase):
                         continue
                     _, upgraded = build(task_profile=profile, difficulty='max', risk='xhigh',
                                         reasoning_insufficient=True, same_hypothesis_failures=1)
-                    self.assertNotIn(upgraded['effort'].split()[0], ('xhigh', 'max'))
+                    if member in ('grok_ro', 'grok_rw') and row['effort'] == 'xhigh':
+                        self.assertEqual(upgraded['effective_effort'], 'xhigh')
+                    else:
+                        self.assertNotIn(upgraded['effort'].split()[0], ('xhigh', 'max'))
             for effort in ('XHIGH', ' max '):
                 with self.assertRaisesRegex(ValueError, 'xhigh/max'):
                     build(task_profile='development', effort=effort)
@@ -219,9 +222,23 @@ class DispatchTests(unittest.TestCase):
     def test_static_patches(self):
         slim = config.DEEPSEEK_PATCH_DIR / 'headless_slim.yml'
         self.assertFalse(slim.is_symlink())
+        disabled = (
+            'session-title-llm', 'upstream-skills', 'skill-filesystem',
+            'subagent', 'subagent-spawn-in-process', 'subagent-fork-in-process',
+            'tool-subagent', 'tool-subagent-fork', 'tool-subagent-control',
+            'agent-team', 'tool-agent-team',
+            'goal', 'goal-round-driver', 'command-goal', 'tool-goal',
+            'ptc-runtime', 'workflow-ptc', 'tool-workflow',
+            'skill', 'tool-skill',
+            'web', 'web-search-deepseek', 'web-deepseek-api', 'web-fetch-http', 'tool-web',
+            'pwsh-sandbox', 'tool-pwsh',
+            'plan-mode', 'tool-todo', 'user-questions', 'tool-jobs',
+            'mcp-resources', 'remote-access', 'config-editor',
+            'otel', 'session-telemetry-otel',
+        )
+        self.assertEqual(len(disabled), 36)
         self.assertEqual(slim.read_text(encoding='utf-8'), ''.join(
-            f'- id: {name}\n  disabled: true\n'
-            for name in ('session-title-llm', 'orca-agent-hooks', 'upstream-skills', 'skill-filesystem')
+            f'- id: {name}\n  disabled: true\n' for name in disabled
         ))
         for level in ('off', 'low', 'high', 'max'):
             patch_path = config.DEEPSEEK_PATCH_DIR / f'{level}.yml'
@@ -235,7 +252,7 @@ class DispatchTests(unittest.TestCase):
         standard = dict(script='low', research='medium', writing='medium', doc_review='medium',
                         code='medium', planning='medium', second_opinion='medium')
         expected_matrix = dict(claude=standard, codex_ro=standard, codex_rw=standard,
-                               deepseek={k: 'high' if k == 'planning' else 'low' for k in standard})
+                               deepseek={k: 'low' for k in standard})
         for member, routes in expected_matrix.items():
             for kind, level in routes.items():
                 with self.subTest(member=member, kind=kind):
@@ -353,11 +370,11 @@ class DispatchTests(unittest.TestCase):
                     continue
                 self.assertEqual(result, 'answer')
                 cmd = run.call_args.args[0]
-                self.assertEqual(cmd, dispatch.browser_policy.seatbelt([path,
+                self.assertEqual(cmd, [path,
                     '--profile', 'headless', '--patch', str(config.DEEPSEEK_PATCH_DIR / 'low.yml'),
                     '--patch', str(config.DEEPSEEK_PATCH_DIR / 'headless_slim.yml'),
                     '--permission-mode', 'read-only', '--json', '-',
-                ]))
+                ])
                 self.assertIn('task', run.call_args.kwargs['input'])
 
 

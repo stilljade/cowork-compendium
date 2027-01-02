@@ -119,7 +119,7 @@ class TaxonomyTests(unittest.TestCase):
                     self.assertIn("novel_writing", cli_cfg["model_by_task_kind"])
         self.assertEqual(
             team["channel_routing"]["novel_writing"],
-            ["gemini_pi", "agy_ro", "doubao_ro", "aws_quick", "grok_ro", "claude"],
+            ["gemini_pi", "agy_ro", "doubao_ro", "aws_quick", "grok_ro"],
         )
 
     def test_taxonomy_cli(self):
@@ -278,6 +278,22 @@ class CapabilityTests(unittest.TestCase):
                 "gemini_pi", "x" * (cap.context_window + 1), "/fake/gemini_pi",
                 task_kind="writing", task_profile="document",
             )
+
+
+    def test_non_deepseek_members_keep_risk_escalation(self):
+        team = config.load_team()
+        for member, kind, profile, expected_effort, expected_req in (
+            ("codex_ro", "doc_review", "doc_review", "high", "high"),
+            ("agy_ro", "doc_review", "code_review", "medium", "high"),
+            ("grok_ro", "research", "development", "high", "high"),
+        ):
+            with self.subTest(member=member):
+                _, meta = dispatch.build_cli_command(
+                    member, "check", f"/fake/{member}",
+                    task_kind=kind, task_profile=profile, risk="high", team=team,
+                )
+                self.assertEqual(meta["effective_effort"], expected_effort)
+                self.assertEqual(meta.get("effort_requested", meta["effective_effort"]), expected_req)
 
 
 if __name__ == "__main__":

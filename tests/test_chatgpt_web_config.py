@@ -46,9 +46,9 @@ class ChatGPTWebConfigTests(unittest.TestCase):
         )
         self.assertEqual(draft_route["model"], "gpt-5")
         self.assertEqual(draft_route["ui_model_label"], "GPT-5")
-        self.assertEqual(draft_route["effort"], "low")
-        self.assertEqual(draft_route["ui_effort_tick"], 0)
-        self.assertEqual(draft_route["ui_effort_label"], "Light")
+        self.assertEqual(draft_route["effort"], "medium")
+        self.assertEqual(draft_route["ui_effort_tick"], 1)
+        self.assertEqual(draft_route["ui_effort_label"], "Medium")
 
         with self.assertRaisesRegex(ValueError, "exceeds automatic cap"):
             config.resolve_web_config("chatgpt_web", effort="xhigh", team=team)
@@ -85,7 +85,8 @@ class ChatGPTWebConfigTests(unittest.TestCase):
         skill_text = DEFAULT_SKILL_PATH.read_text(encoding="utf-8")
         ok, diff = check_skill_sync(skill_text, mutated)
         self.assertFalse(ok)
-        self.assertIn("high", diff)
+        self.assertIn("members.chatgpt_web", diff)
+        self.assertIn("team.json 指纹", diff)
 
 
 if __name__ == "__main__":

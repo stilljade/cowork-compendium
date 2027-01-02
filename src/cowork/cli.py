@@ -1072,7 +1072,7 @@ def pack_context(
     goal: str = "",
     files: list[str] | tuple[str, ...] = (),
     include_diff: bool = False,
-    max_chars: int = 12000,
+    max_chars: int = 28000,
     out: str | Path | None = None,
     root: Path = ROOT,
 ) -> dict[str, Any]:
@@ -1111,21 +1111,22 @@ def pack_context(
         file_sections.append((header, f"## 文件：{header}\n```\n{body}\n```"))
 
     git_sections: list[str] = []
-    try:
-        st = subprocess.check_output(
-            ["git", "-C", str(root_resolved), "status", "--short"],
-            env=env, stderr=subprocess.DEVNULL, text=True,
-        ).strip()
-        diff_stat = subprocess.check_output(
-            ["git", "-C", str(root_resolved), "diff", "--stat"],
-            env=env, stderr=subprocess.DEVNULL, text=True,
-        ).strip()
-    except (OSError, subprocess.SubprocessError):
-        st, diff_stat = "", ""
-    if st:
-        git_sections.append(f"## Git Status\n```\n{st}\n```")
-    if diff_stat:
-        git_sections.append(f"## Git Diff Stat\n```\n{diff_stat}\n```")
+    if include_diff or not files:
+        try:
+            st = subprocess.check_output(
+                ["git", "-C", str(root_resolved), "status", "--short"],
+                env=env, stderr=subprocess.DEVNULL, text=True,
+            ).strip()
+            diff_stat = subprocess.check_output(
+                ["git", "-C", str(root_resolved), "diff", "--stat"],
+                env=env, stderr=subprocess.DEVNULL, text=True,
+            ).strip()
+        except (OSError, subprocess.SubprocessError):
+            st, diff_stat = "", ""
+        if st:
+            git_sections.append(f"## Git Status\n```\n{st}\n```")
+        if diff_stat:
+            git_sections.append(f"## Git Diff Stat\n```\n{diff_stat}\n```")
     if include_diff:
         try:
             raw_diff = subprocess.check_output(
@@ -1230,9 +1231,13 @@ def _build_gate_parser() -> Parser:
         p.add_argument("--main-session-id")
         p.add_argument("--fallback-reason")
         p.add_argument("--fallback-evidence")
+        if name == "check-role":
+            p.add_argument("--task-kind", choices=gate.KINDS)
+            p.add_argument("--task-profile")
         if name == "check-delivery":
             for option in ("task-dir", "author-log", "review-file"):
                 p.add_argument("--" + option, required=True)
+            p.add_argument("--council-review", dest="council_reviews", action="append", metavar="MEMBER:PATH")
             p.add_argument("--platform", choices=gate.PLATFORMS, default="generic")
             p.add_argument("--task-kind", required=True, choices=gate.KINDS)
             p.add_argument("--web-receipt")
@@ -1265,6 +1270,12 @@ def _build_gate_parser() -> Parser:
     s = sub.add_parser("check-skip")
     s.add_argument("--member", required=True)
 
+    f = sub.add_parser("check-frozen")
+    f.add_argument("--allow", nargs="*", default=[])
+    f.add_argument("--record-baseline", action="store_true")
+    f.add_argument("--baseline-file", type=Path)
+    f.add_argument("--json", action="store_true")
+
     return parser
 
 
@@ -1287,20 +1298,20 @@ def _build_quota_parser() -> Parser:
     clear_low_parser.add_argument("--member", required=True)
     mode_parser = sub.add_parser("mode", help="Set quality or PM permissions")
     mode_parser.add_argument("--member", required=True, help="Member ID, or all to reset quality to cost_effective for everyone")
-    mode_parser.add_argument("--mode", required=True, help="Quality (cost_effective or high_quality) or PM permissions (pm_only or direct_author)")
+    mode_parser.add_argument("--mode", required=True, help="Quality (cost_effective, high_quality, or gpt_5_pro for codex) or PM permissions (pm_only or direct_author)")
     mode_parser.add_argument("--reset-at", default=None)
     mode_parser.add_argument("--duration", default=None)
     mode_parser.add_argument("--reason", default="")
     clear_mode_parser = sub.add_parser("clear-mode", help="Clear a mode override")
     clear_mode_parser.add_argument("--member", required=True, help="Member ID, or all to clear all quality overrides")
-    speed_parser = sub.add_parser("speed", help="Set Codex service tier (default or priority)")
+    speed_parser = sub.add_parser("speed", help="Set a service speed tier")
     speed_parser.add_argument("--member", required=True)
     speed_parser.add_argument("--tier", required=True, choices=quota.SPEED_TIERS)
     speed_parser.add_argument("--duration", default=None)
     speed_parser.add_argument("--reset-at", default=None)
     speed_parser.add_argument("--reason", default="")
     speed_parser.add_argument("--json", action="store_true")
-    clear_speed_parser = sub.add_parser("clear-speed", help="Clear a Codex speed tier override")
+    clear_speed_parser = sub.add_parser("clear-speed", help="Clear a service speed tier override")
     clear_speed_parser.add_argument("--member", required=True)
     clear_speed_parser.add_argument("--json", action="store_true")
     pause_parser = sub.add_parser("pause", help="Pause a member")
@@ -1473,6 +1484,18 @@ def gate_main(argv: list[str] | None = None) -> int:
             result = gate.check_dispatch(**args)
         elif cmd == "check-skip":
             result = gate.check_skip_member(**args)
+        elif cmd == "check-frozen":
+            from . import frozen_guard
+            args.pop("json", None)
+            baseline_file = args.pop("baseline_file", None)
+            if args.pop("record_baseline", False):
+                result = frozen_guard.record_ignored_baseline(ROOT, baseline_path=baseline_file)
+            else:
+                result = frozen_guard.check_frozen_paths(
+                    ROOT, allow=args.get("allow") or (), baseline_path=baseline_file,
+                )
+                if not result["ok"]:
+                    result["hint"] = "请先获得当次授权，再传入 --allow <路径> 或设置 COWORK_ALLOW_FROZEN"
         else:
             args["web_receipt_path"] = args.pop("web_receipt")
             result = gate.check_review(**args)
@@ -1821,10 +1844,6 @@ def _resume_preview(
         resume=True,
         resume_file=resume_file,
     )
-    worker = protocol
-    if protocol == "codex":
-        writable = meta["member"] == "codex_rw" or (not meta["member"] and meta["mode"] == "workspace-write")
-        worker = "codex_rw" if writable else "codex_ro"
     return {
         "ok": True,
         "task_id": normalized,
@@ -1832,7 +1851,7 @@ def _resume_preview(
         "protocol": protocol,
         "session_id": session_id,
         "cwd": cwd,
-        "command": browser_policy.resume(command, worker, cwd),
+        "command": browser_policy.resume(command, protocol, cwd),
         "resume_file": str(resume_file) if resume_file is not None else record.get("session_file"),
         "dry_run": bool(dry_run),
     }
@@ -2308,18 +2327,129 @@ def stream_run_output(
         return 0
 
 
-def cleanup_state(*, stale_hours: float = 2.0, dry_run: bool = True) -> dict[str, Any]:
+_STRAY_ZERO_SQLITE_NAMES = frozenset({
+    "budget.sqlite",
+    "cowork.db",
+    "cowork.sqlite3",
+    "reviews.sqlite3",
+    "task_board.sqlite3",
+})
+_TERMINAL_JOB_STATUSES = frozenset({"completed", "failed", "error", "stopped"})
+
+
+def _cleanup_state_dir() -> Path:
+    env_state = os.environ.get("COWORK_STATE_DIR")
+    if env_state and env_state.strip():
+        return Path(env_state).expanduser().resolve()
+    mon_dir = monitor._monitor_dir()
+    if mon_dir != (STATE_DIR / "monitor"):
+        return mon_dir.parent
+    ledger = budget.ledger_path()
+    if ledger != (STATE_DIR / "usage" / "ledger.jsonl"):
+        return ledger.parent.parent
+    return STATE_DIR
+
+
+def _cleanup_old_logs(state_dir: Path, cutoff: float, *, dry_run: bool) -> int:
+    logs_dir = state_dir / "logs"
+    if not logs_dir.is_dir() or logs_dir.is_symlink():
+        return 0
+    removed = 0
+    for entry in sorted(logs_dir.iterdir()):
+        if entry.is_symlink() or not entry.is_file():
+            continue
+        name = entry.name
+        if name == "cowork_http_mcp.log":
+            continue
+        if not ((name.startswith("dispatch-") and name.endswith(".log")) or name.endswith(".log.1")):
+            continue
+        try:
+            if entry.stat().st_mtime >= cutoff:
+                continue
+            if not dry_run:
+                entry.unlink()
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def _cleanup_old_jobs(state_dir: Path, cutoff: float, *, dry_run: bool) -> int:
+    jobs_dir = state_dir / "jobs"
+    if not jobs_dir.is_dir() or jobs_dir.is_symlink():
+        return 0
+    removed = 0
+    for entry in sorted(jobs_dir.iterdir()):
+        if entry.is_symlink() or not entry.is_file() or entry.suffix != ".json":
+            continue
+        try:
+            if entry.stat().st_mtime >= cutoff:
+                continue
+            data = json.loads(entry.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict) or data.get("status") not in _TERMINAL_JOB_STATUSES:
+            continue
+        md_path = entry.with_suffix(".md")
+        try:
+            if not dry_run:
+                entry.unlink()
+            removed += 1
+        except OSError:
+            continue
+        if not md_path.is_symlink() and md_path.is_file():
+            try:
+                if not dry_run:
+                    md_path.unlink()
+                removed += 1
+            except OSError:
+                continue
+    return removed
+
+
+def _cleanup_stray_entries(state_dir: Path, *, dry_run: bool) -> int:
+    if not state_dir.is_dir() or state_dir.is_symlink():
+        return 0
+    removed = 0
+    for entry in sorted(state_dir.iterdir()):
+        if entry.is_symlink():
+            continue
+        name = entry.name
+        try:
+            if entry.is_dir() and (name.startswith("tmp") or name == "roi-v2-tests"):
+                if not any(entry.iterdir()):
+                    if not dry_run:
+                        entry.rmdir()
+                    removed += 1
+            elif entry.is_file() and name in _STRAY_ZERO_SQLITE_NAMES and entry.stat().st_size == 0:
+                if not dry_run:
+                    entry.unlink()
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def cleanup_state(*, stale_hours: float = 2.0, dry_run: bool = True, artifact_days: float = 7.0) -> dict[str, Any]:
     if (type(stale_hours) not in (float, int) or not 0 < stale_hours <= sys.float_info.max / 3600):
         raise ValueError("--stale-hours 必须是正数")
+    if (type(artifact_days) not in (float, int) or not 0 < artifact_days <= sys.float_info.max / 86400):
+        raise ValueError("--artifact-days 必须是正数")
     max_age_sec = stale_hours * 3600
+    cutoff = time.time() - artifact_days * 86400
+    state_dir = _cleanup_state_dir()
     return {
         "ok": True,
         "dry_run": dry_run,
         "stale_hours": stale_hours,
+        "artifact_days": artifact_days,
         "stale_attempts": budget.reconcile_stale_attempts(max_age_sec=max_age_sec, dry_run=dry_run),
         "stale_runs": monitor.reconcile_dead_runs(max_age_sec=max_age_sec, dry_run=dry_run),
         "terminals_released": terminal_io.reap_stale_locks(dry_run=dry_run),
         "lock_files_removed": sessions.cleanup_stale_lock_files(dry_run=dry_run),
+        "old_logs_removed": _cleanup_old_logs(state_dir, cutoff, dry_run=dry_run),
+        "old_jobs_removed": _cleanup_old_jobs(state_dir, cutoff, dry_run=dry_run),
+        "stray_entries_removed": _cleanup_stray_entries(state_dir, dry_run=dry_run),
     }
 
 
@@ -2396,9 +2526,12 @@ def guide_payload() -> dict[str, Any]:
         }
         for ident, cfg in team["members"].items()
     }
+    from . import frozen_guard
+
     return {
         "ok": True,
         "guide": guide,
+        "frozen_paths": frozen_guard.frozen_paths(team),
         "team": {"pm": resolve_active_pm(team, required=False), "members": members},
         "project_registry": {
             "path": registry_path,
@@ -2448,8 +2581,6 @@ def render_guide(payload: dict[str, Any]) -> str:
         lines.extend(["## 派单备忘", *[f"- {item}" for item in notes["dispatch"]], ""])
     if notes.get("effort_routing"):
         lines.extend(["## 思考档路由", notes["effort_routing"], ""])
-    if notes.get("orca_bots"):
-        lines.extend(["## Orca Bot 通道备注（独立作用域，不并入 team.json）", *[f"- {item}" for item in notes["orca_bots"]], ""])
     commands = guide.get("commands") or []
     if commands:
         lines.extend(["## 命令速查", *[f"- {item}" for item in commands], ""])
@@ -2677,6 +2808,25 @@ def pill_main(argv: list[str] | None = None) -> int:
     return 0 if result.get("ok") else 1
 
 
+def _accept_job_fields(job_id: str | None, job_flag: str, attempt: str | None, attempt_flag: str,
+                       output: str | None, output_flag: str) -> tuple[str, str]:
+    from .reviews import read_job_metadata
+
+    meta = {}
+    if job_id is not None and (attempt is None or output is None):
+        meta = read_job_metadata(job_id)
+        if not meta:
+            raise ValueError(f"{job_flag} {job_id!r} 没有可读的后台任务元数据")
+    fields = []
+    for value, key, flag in ((attempt, "attempt_id", attempt_flag), (output, "output_file", output_flag)):
+        if value is None:
+            value = meta.get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"缺少 {flag}，请直接提供或通过 {job_flag} 指定含 {key} 的任务")
+        fields.append(value)
+    return fields[0], fields[1]
+
+
 def _accept(args):
     from . import contract, verification
 
@@ -2686,9 +2836,16 @@ def _accept(args):
     card = contract.read(folder)
     if not card:
         raise ValueError("accept 需要 contract.json")
+    attempt_id, author_log = _accept_job_fields(
+        args.author_job_id, "--author-job-id", args.attempt_id, "--attempt-id", args.author_log, "--author-log",
+    )
+    reviewer_attempt_id, review_file = _accept_job_fields(
+        args.review_job_id, "--review-job-id", args.reviewer_attempt_id, "--reviewer-attempt-id",
+        args.review_file, "--review-file",
+    )
     proof = args.verify_evidence
     if args.run_check and not proof:
-        result = verification.run([((args.task_id, args.attempt_id), args.delivery_files)])
+        result = verification.run([((args.task_id, attempt_id), args.delivery_files)])
         if not result["ok"]:
             return result
         proof = result["verify_evidence"]
@@ -2697,9 +2854,9 @@ def _accept(args):
     return gate.check_delivery(
         task_dir=folder, task_id=args.task_id, author=card["roles"]["author"],
         reviewer=card["roles"]["reviewer"], task_kind=card["task_kind"],
-        author_log=args.author_log, review_file=args.review_file, delivery_files=args.delivery_files,
-        attempt_id=args.attempt_id, reviewer_attempt_id=args.reviewer_attempt_id,
-        verify_evidence=proof, dry_run=args.dry_run,
+        author_log=author_log, review_file=review_file, delivery_files=args.delivery_files,
+        attempt_id=attempt_id, reviewer_attempt_id=reviewer_attempt_id,
+        verify_evidence=proof, dry_run=args.dry_run, council_reviews=getattr(args, "council_reviews", None),
     )
 
 
@@ -2730,7 +2887,10 @@ def main(argv: list[str] | None = None) -> int:
         run.add_argument("--" + option)
     run.set_defaults(mode="auto", risk="unknown", verifiability="unknown")
     for option in ("attempt-id", "reviewer-attempt-id", "author-log", "review-file"):
-        accept.add_argument("--" + option, required=True)
+        accept.add_argument("--" + option)
+    accept.add_argument("--council-review", dest="council_reviews", action="append", metavar="MEMBER:PATH")
+    accept.add_argument("--author-job-id", help="Read default author attempt_id and log path from background job")
+    accept.add_argument("--review-job-id", help="Read default reviewer attempt_id and log path from background job")
     accept.add_argument("--delivery-file", action="append", dest="delivery_files", required=True)
     accept.add_argument("--verify-evidence")
     accept.add_argument("--run-check", action="store_true")
@@ -2771,6 +2931,13 @@ def main(argv: list[str] | None = None) -> int:
         if name == "budget":
             p.add_argument("--day", help="Ledger date (YYYY-MM-DD, defaults to today)")
         if name == "route":
+            from . import auto_route
+            p.add_argument("--explain", action="store_true")
+            p.add_argument("--task-profile")
+            p.add_argument("--mode", choices=auto_route.MODES, default="auto")
+            p.add_argument("--risk", choices=auto_route.RISKS, default="unknown")
+            p.add_argument("--verifiability", choices=auto_route.VERIFIABILITIES, default="unknown")
+            p.add_argument("--reviewer")
             p.add_argument("--report", action="store_true", help="Summarize costs and acceptance results by task")
             p.add_argument("--member")
             p.add_argument("--task-kind", choices=gate.KINDS)
@@ -2780,9 +2947,11 @@ def main(argv: list[str] | None = None) -> int:
         if name == "cleanup":
             p.add_argument("--stale-hours", type=float, default=2.0,
                            help="Treat attempts running longer than this many hours as stale (default: 2)")
+            p.add_argument("--artifact-days", type=float, default=7.0,
+                           help="Retention days for stale logs and terminal jobs (default: 7)")
             p.add_argument("--dry-run", action="store_true", help="Count items without removing them")
     sub.add_parser("gate", add_help=False, help="Validate roles, dispatches, reviews, and deliveries")
-    sub.add_parser("quota", add_help=False, help="Manage cooldowns, low quotas, modes, speed tiers, and availability")
+    sub.add_parser("quota", add_help=False, help="Manage cooldowns, low quotas, modes, and availability")
     sub.add_parser("member", add_help=False, help="Enable or pause team members")
     sub.add_parser("sessions", add_help=False, help="Manage main and worker sessions")
     sub.add_parser("pill", add_help=False, help="Manage the native macOS status pill")
@@ -2813,11 +2982,26 @@ def main(argv: list[str] | None = None) -> int:
     pack_p.add_argument("--goal", default="", help="Briefly describe the task")
     pack_p.add_argument("--files", nargs="*", default=[], help="Files or line ranges (path or path:start-end)")
     pack_p.add_argument("--include-diff", action="store_true", help="Include a truncated Git diff")
-    pack_p.add_argument("--max-chars", type=int, default=12000, help="Maximum output length in characters (default: 12000)")
+    pack_p.add_argument("--max-chars", type=int, default=28000, help="Maximum output length in characters (default: 28000)")
     pack_p.add_argument("--out", help="Write the brief to a file instead of stdout")
     pack_p.add_argument("--json", action="store_true", help="Print metadata as JSON")
 
-    args, rest = parser.parse_known_args(argv)
+    args_list = list(sys.argv[1:] if argv is None else argv)
+    if args_list[:1] == ["accept"]:
+        options = iter(args_list[1:])
+        normalized = ["accept"]
+        for arg in options:
+            if arg == "--":
+                normalized.extend((arg, *options))
+                break
+            previous = normalized[-1]
+            if (previous in ("--author-job-id", "--review-job-id")
+                    and re.fullmatch(r"-(?:[A-Za-z0-9_][A-Za-z0-9_-]*|-[A-Za-z0-9_-]{25})", arg)):
+                normalized[-1] = f"{previous}={arg}"
+            else:
+                normalized.append(arg)
+        args_list = normalized
+    args, rest = parser.parse_known_args(args_list)
     if args.command == "gate":
         return gate_main(rest)
     if args.command == "quota":
@@ -2915,6 +3099,13 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 print(f"remaining: {json.dumps(result['remaining'], ensure_ascii=False)}")
                 return 0
+        elif args.command == "route" and args.explain:
+            if args.report or args.member or args.effort or not args.task_kind or not args.task_profile:
+                parser.error("--explain 需要 --task-kind 与 --task-profile，不能与 --member、--effort 或 --report 合用")
+            from . import auto_route
+            result = dict(ok=True)
+            result.update(auto_route.select_route(args.task_kind, args.task_profile, args.mode, args.risk,
+                                                  args.verifiability, args.reviewer, delegate=True, explain=True))
         elif args.command == "route" and args.report:
             if any((args.member, args.task_kind, args.effort)):
                 parser.error("--report 不能与单项路由参数一起使用")
@@ -2949,11 +3140,17 @@ def main(argv: list[str] | None = None) -> int:
             if not args.json:
                 return 0 if result["ok"] else 1
         elif args.command == "cleanup":
-            result = cleanup_state(stale_hours=args.stale_hours, dry_run=args.dry_run)
+            result = cleanup_state(
+                stale_hours=args.stale_hours,
+                dry_run=args.dry_run,
+                artifact_days=args.artifact_days,
+            )
             if not args.json:
                 prefix = "[dry-run] " if args.dry_run else ""
                 print(prefix + " ".join(f"{key}={result[key]}" for key in (
-                    "stale_attempts", "stale_runs", "terminals_released", "lock_files_removed",
+                    "stale_attempts", "stale_runs", "terminals_released",
+                    "lock_files_removed", "old_logs_removed", "old_jobs_removed",
+                    "stray_entries_removed",
                 )))
                 return 0
         elif args.command == "monitor":

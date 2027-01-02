@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from . import budget, cli as cowork_cli, config, contract, dispatch, gate, quota, reviews, sessions
+from . import budget, cli as cowork_cli, config, contract, dispatch, gate, quota, reviews, routing_engine, sessions
 from .adapters import base
 from .config import resolve_member_id
 
@@ -15,6 +16,10 @@ VERIFIABILITIES = ("strong", "weak", "unknown")
 AUTO_EXCLUDED_KINDS = frozenset({
     "deterministic", "image", "video", "doc_review", "second_opinion",
 })
+COUNCIL_REASONS = frozenset({
+    "crisis", "high_risk_decision", "high_risk_or_critical_profile", "second_opinion", "explicit",
+})
+COUNCIL_PROFILES = ("decision", "architecture", "core_review", "breakthrough")
 ROUTE_HEADING = "## 自动路由"
 ROUTE_VERSION = 1
 ROUTE_FIELDS = (
@@ -37,8 +42,6 @@ def resolve_mode(mode: str, risk: str, verifiability: str, task_kind: str, task_
         raise ValueError(f"无效 risk: {risk!r}")
     if verifiability not in VERIFIABILITIES:
         raise ValueError(f"无效 verifiability: {verifiability!r}")
-    if mode != "auto":
-        return mode
     critical = (
         task_profile in quota.REVIEW_AND_CRITICAL_PROFILES
         or task_kind in ("planning", "doc_review", "second_opinion")
@@ -46,12 +49,33 @@ def resolve_mode(mode: str, risk: str, verifiability: str, task_kind: str, task_
             "technical_plan", "architecture", "cross_module", "requirements",
         )
     )
-    if risk == "low" and verifiability == "strong" and not critical:
-        return "economy"
-    return "quality"
+    if critical or risk == "high":
+        return "quality"
+    return quota.get_execution_mode() if mode == "auto" else mode
 
 
-def decide(task_kind, task_profile, risk, verifiability, *, isolated=False, delegate=False):
+def council_spec(task_kind, task_profile, risk, *, crisis=False, min_seats=None):
+    if min_seats is not None and (type(min_seats) is not int or min_seats < 2):
+        raise ValueError("--min-council-seats 必须为至少 2 的整数")
+    if crisis:
+        reason = "crisis"
+    elif risk == "high" and task_profile == "decision":
+        reason = "high_risk_decision"
+    elif risk == "high" or task_profile in COUNCIL_PROFILES:
+        reason = "high_risk_or_critical_profile"
+    elif task_kind == "second_opinion":
+        reason = "second_opinion"
+    elif min_seats is not None:
+        return dict(required=True, min_seats=min_seats, reason="explicit")
+    else:
+        return None
+    seats = 3 if reason in ("crisis", "high_risk_decision") else 2
+    if min_seats is not None:
+        seats = max(seats, min_seats)
+    return dict(required=True, min_seats=seats, reason=reason)
+
+
+def decide(task_kind, task_profile, risk, verifiability, *, isolated=False, delegate=False, crisis=False):
     team = config.load_team()
     identity = sessions.get_active_main()
     entry = identity[0] if identity else ""
@@ -59,14 +83,16 @@ def decide(task_kind, task_profile, risk, verifiability, *, isolated=False, dele
     if task_kind not in gate.get_kinds() or task_profile not in team["task_profile_labels"]:
         raise ValueError("未知任务类型或档位")
     mode = resolve_mode("auto", risk, verifiability, task_kind, task_profile)
+    if crisis:
+        mode = "quality"
     direct = team["policies"].get("pm_direct_author_by_main_cli", {}).get(entry) == pm
-    local = (isolated and mode == "economy"
+    local = (not crisis and isolated and risk == "low" and verifiability == "strong"
              and task_kind in ("code", "script", "writing", "research")
              and task_profile in ("simple_fix", "script", "extract", "copy", "classify", "organize", "document", "development"))
-    if task_kind == "deterministic" or task_profile == "local":
-        if task_kind != "deterministic" or task_profile != "local":
-            raise ValueError("local 仅限 deterministic")
-        execution = "local_script"
+    if (task_kind == "deterministic") != (task_profile == "local"):
+        raise ValueError("local 仅限 deterministic")
+    if task_kind == "deterministic":
+        execution = "team" if crisis else "local_script"
     elif delegate or task_kind in AUTO_EXCLUDED_KINDS:
         execution = "team"
     elif direct:
@@ -77,9 +103,28 @@ def decide(task_kind, task_profile, risk, verifiability, *, isolated=False, dele
         execution = "solo"
     else:
         execution = "team"
+    council = council_spec(task_kind, task_profile, risk, crisis=crisis)
+    council_reason = None if council is None else council["reason"]
+    min_council_seats = 0 if council is None else council["min_seats"]
+    recommended = []
+    if council_reason:
+        availability = quota.member_availability(team)
+        families = set()
+        for member in team.get("review_candidates", []):
+            if member == pm or not availability.get(member, {}).get("available"):
+                continue
+            family = team["members"][member]["family"]
+            if family in families:
+                continue
+            families.add(family)
+            recommended.append(member)
+            if len(recommended) == min_council_seats:
+                break
     return dict(entry=entry, pm=pm, execution=execution, mode=mode,
                 author=pm if execution in ("solo", "pm_author") else None,
-                requires_review=execution == "team" or (execution == "pm_author" and not local))
+                requires_review=execution == "team" or (execution == "pm_author" and not local),
+                requires_council=council_reason is not None, min_council_seats=min_council_seats,
+                council_reason=council_reason, recommended_council_members=recommended)
 
 
 def _normalize_cwd(cwd: str | Path | None, root: Path) -> str:
@@ -102,6 +147,7 @@ def _eligible_candidates(status, team_raw, team_applied, task_kind, task_profile
         return []
     available_raw = ((status.get("live_routing") or {}).get(task_kind) or {}).get("available")
     available = set(available_raw) if isinstance(available_raw, list) else set()
+    available.update(((status.get("live_routing") or {}).get(task_kind) or {}).get("low_quota", []))
     members = team_applied.get("members") if isinstance(team_applied.get("members"), dict) else {}
     result = []
     seen = set()
@@ -133,10 +179,11 @@ def _eligible_candidates(status, team_raw, team_applied, task_kind, task_profile
         recipe = profiles.get(task_profile) if isinstance(profiles, dict) else None
         if not isinstance(recipe, dict):
             continue
-        try:
-            gate.check_role(member, reviewer, team=team_applied)
-        except (ValueError, KeyError, TypeError):
-            continue
+        if reviewer:
+            try:
+                gate.check_role(member, reviewer, team=team_applied)
+            except (ValueError, KeyError, TypeError):
+                continue
         seen.add(member)
         model, effort, _, _ = base.preset_route(
             cli_cfg, task_kind, member, members[member].get("_active_member_mode"), profile=task_profile,
@@ -155,26 +202,22 @@ def select_route(
     root: str | Path | None = None,
     cwd: str | Path | None = None,
     delegate: bool = False,
+    *,
+    author=None,
+    excluded=None,
+    failed_member=None,
+    explain=False,
 ) -> dict[str, Any]:
     if not isinstance(task_kind, str) or task_kind not in gate.get_kinds():
         raise ValueError(f"未知 task_kind: {task_kind!r}")
-    if task_kind in AUTO_EXCLUDED_KINDS:
+    if task_kind in AUTO_EXCLUDED_KINDS and not (explain and task_kind in ("doc_review", "second_opinion")):
         raise ValueError(f"自动路由不支持任务类型: {task_kind!r}")
     if not isinstance(task_profile, str) or not task_profile.strip():
         raise ValueError("自动路由需要 --task-profile")
     profile = task_profile.strip()
     if profile == "local":
         raise ValueError("固定工作请使用本地脚本 local_script，不派模型")
-    if reviewer is None:
-        errors = []
-        for candidate in (cowork_cli.status() or {}).get("live_review_candidates", ()):
-            try:
-                return select_route(task_kind, profile, mode, risk, verifiability, candidate["id"],
-                                    root=root, cwd=cwd, delegate=delegate)
-            except ValueError as exc:
-                errors.append(str(exc))
-        raise ValueError("没有可用的跨家族复核人 " + " / ".join(errors))
-    if not isinstance(reviewer, str) or not reviewer.strip():
+    if reviewer is not None and (not isinstance(reviewer, str) or not reviewer.strip()):
         raise ValueError("自动路由需要指定复核人")
     resolved_mode = resolve_mode(mode, risk, verifiability, task_kind, profile)
     root_path = Path(root).expanduser().resolve() if root is not None else Path(config.ROOT)
@@ -188,40 +231,56 @@ def select_route(
     pm = status.get("pm")
     if not isinstance(pm, str) or not pm:
         raise ValueError("实时 PM 缺失或无法解析，无可用候选")
-    try:
-        reviewer_id = resolve_member_id(reviewer, team_raw)
-    except (ValueError, KeyError, TypeError):
-        raise ValueError(f"复核人未知或无法解析: {reviewer!r}") from None
-    if reviewer_id == pm:
-        raise ValueError("复核人不能是实时 PM 自身")
-    rev_state = (status.get("members") or {}).get(reviewer_id)
-    if (
-        not isinstance(rev_state, dict)
-        or not rev_state.get("available")
-        or rev_state.get("state") not in ("available", "low_quota")
-    ):
-        state = rev_state.get("state") if isinstance(rev_state, dict) else "unknown"
-        reason = rev_state.get("reason") if isinstance(rev_state, dict) else None
-        raise ValueError(f"复核人 {reviewer_id} 当前不可用（{state}）" + (f"：{reason}" if reason else ""))
+    reviewer_id = None
+    if reviewer not in (None, "auto"):
+        try:
+            reviewer_id = resolve_member_id(reviewer, team_raw)
+        except ValueError:
+            raise ValueError(f"复核人未知或无法解析: {reviewer!r}") from None
+        if reviewer_id == pm:
+            raise ValueError("复核人不能是实时 PM 自身")
+        state = status["members"].get(reviewer_id, {})
+        if not state.get("available") and not explain:
+            raise ValueError(f"复核人 {reviewer_id} 当前不可用（{state.get('state')}）")
     entry = config.resolve_main_cli(None, None)
-    if not delegate and team_raw["policies"].get("pm_direct_author_by_main_cli", {}).get(entry) == pm:
-        if not status["members"][pm]["available"]:
-            raise ValueError("当前 PM 不可用，无法登记本会话主写")
-        gate.check_role(pm, reviewer_id, team=team_applied)
-        return dict(version=ROUTE_VERSION, channel="current_session", author=pm, member=pm,
+    direct = not delegate and author in (None, pm) and team_raw["policies"].get("pm_direct_author_by_main_cli", {}).get(entry) == pm
+    if direct:
+        author = pm
+        if reviewer_id:
+            gate.check_role(pm, reviewer_id, team=team_applied)
+    elif author == pm:
+        raise ValueError("PM 不得自调")
+    candidates = {m: (ch, recipe) for ch, m, recipe in _eligible_candidates(
+        status, team_raw, team_applied, task_kind, profile, None, pm)}
+    if direct:
+        candidates[pm] = ("current_session", dict(model="current_session", effort=None))
+    now = datetime.now().astimezone()
+    scores = routing_engine.rank_pairs(
+        team_applied, budget.ledger_snapshot(read_only=True), task_kind, profile, resolved_mode,
+        now=now, windows=quota._read_cached_quota_windows(now=now), states=status["members"],
+        pm=pm, reviewer=reviewer_id, author=author, channels=candidates, excluded=excluded, failed_member=failed_member,
+        protected=risk == "high" or excluded is not None or task_kind in ("doc_review", "second_opinion"))
+    for name, item in scores["reviewers"].items():
+        item["channel"] = team_applied["members"][name]["capabilities"]["review_channel"]
+    for name, item in scores["authors"].items():
+        ch, recipe = candidates[name]
+        item.update(channel=ch, model=recipe["model"], effort=recipe["effort"])
+    best = scores["recommended"]
+    if not best:
+        message = "无可用候选：实时可用、能力底线、跨家族或配方过滤后为空"
+        if explain:
+            return dict(ok=False, reason=message, score_breakdown=scores)
+        raise ValueError(message)
+    member, reviewer_id = best["author"], best["reviewer"]
+    gate.check_role(member, reviewer_id, team=team_applied)
+    channel, recipe = candidates[member]
+    if direct:
+        return dict(version=ROUTE_VERSION, channel=channel, author=pm, member=pm,
                     reviewer=reviewer_id, pm=pm, task_kind=task_kind, task_profile=profile,
                     mode=resolved_mode, requested_mode=mode, risk=risk, verifiability=verifiability,
                     model="current_session", effort=None, member_mode=None, fallback_to_preset=False,
-                    reason_code="pm_author", reason="当前主会话兼任主写，不启动第二个 CLI", cwd=cwd_path)
-    candidates = _eligible_candidates(
-        status, team_raw, team_applied, task_kind, profile, reviewer_id, pm,
-    )
-    if not candidates:
-        raise ValueError("无可用候选：实时可用、渠道权限、跨家族或配方过滤后为空")
-    channel, member, recipe = candidates[0]
-    if member == pm:
-        raise ValueError("PM 不得自调")
-    gate.check_role(member, reviewer_id, team=team_applied)
+                    reason_code="pm_author", reason="当前主会话兼任主写，不启动第二个 CLI", cwd=cwd_path,
+                    score_breakdown=scores)
     member_cfg = (team_applied.get("members") or {}).get(member) or {}
     return {
         "version": ROUTE_VERSION,
@@ -240,8 +299,9 @@ def select_route(
         "effort": recipe.get("effort"),
         "member_mode": member_cfg.get("_active_member_mode") or None,
         "fallback_to_preset": False,
-        "reason_code": "preset",
-        "reason": f"按实时可用性与预设顺位选择 {channel}",
+        "reason_code": "roi_dynamic",
+        "score_breakdown": scores,
+        "reason": f"联合得分 {best['score']:.2f}，选择 {channel} 与 {reviewer_id}",
         "cwd": cwd_path,
     }
 
@@ -249,7 +309,7 @@ def select_route(
 def render_route(route: dict[str, Any]) -> str:
     lines = [ROUTE_HEADING]
     for key in sorted(route):
-        if key not in ROUTE_FIELDS and key not in ("scope_task_count",):
+        if key not in ROUTE_FIELDS and key not in ("scope_task_count", "score_breakdown"):
             continue
         lines.append(f"- {key}: {json.dumps(route.get(key), ensure_ascii=False)}")
     return "\n".join(lines)
@@ -315,6 +375,54 @@ def _validate_route_record(route: dict[str, Any]) -> None:
         raise ValueError("自动路由记录回退标记无效")
 
 
+def rework_plan(task_id, snapshot, route, *, force_circuit=False):
+    status = cowork_cli.status()
+    now = datetime.now().astimezone()
+    return routing_engine.plan_rework(
+        task_id, snapshot, quota.apply_member_modes(config.load_team()), now=now, route=route,
+        pm=status["pm"], states=status["members"], windows=quota._read_cached_quota_windows(now=now),
+        force_circuit=force_circuit)
+
+
+def _check_author_history(task_id, card, route, snapshot):
+    rows = [row for row in snapshot.get("attempts", ()) if row.get("task_id") == task_id and not row.get("cached")]
+    work = [row for row in rows if budget.infer_attempt_role(row) == "author"]
+    history = (card or {}).get("handoff_history", [])
+    pending = iter(history)
+    transition = next(pending, None)
+    expected = transition["from_roles"]["author"] if transition else route["author"]
+    since = []
+    for row in work:
+        member = row.get("member")
+        if member != expected:
+            raise ValueError(f"任务已有主写 {member}，返修不得换人，请先 pm handoff")
+        since.append(row)
+        if not transition or row["attempt_id"] != transition["source_attempt_id"]:
+            continue
+        decisions = [e for e in snapshot.get("acceptances", ()) if e.get("task_id") == task_id
+                     and e.get("source_attempt_id") == transition["source_attempt_id"]]
+        if (len(decisions) != 1 or decisions[0].get("member") != member or decisions[0].get("outcome") != "failed"
+                or routing_engine.rework_type(decisions[0]) != transition["rework_type"]):
+            raise ValueError("交接记录与账本失败记录不符")
+        scope = dict(attempts=since, acceptances=snapshot.get("acceptances", []))
+        team = config.load_team()
+        plan = routing_engine.plan_rework(task_id, scope, team, route=route,
+                                          force_circuit=transition["rework_type"] == "reasoning")
+        target = transition["to_roles"]
+        if (not plan or plan["strategy"] != transition["strategy"]
+                or plan["rework_type"] != transition["rework_type"]
+                or target["author"] in plan["excluded"] or target["reviewer"] == member):
+            raise ValueError("交接记录与账本失败记录不符")
+        routing_engine.require_capability(team, target["reviewer"], route.get("task_kind"),
+                                           route.get("task_profile"), reviewer=True)
+        expected = target["author"]
+        since = []
+        transition = next(pending, None)
+    if transition or expected != route["author"]:
+        raise ValueError("交接记录缺少对应作者尝试")
+    return since
+
+
 def prepare_launch(
     task_id: str,
     prompt: str,
@@ -371,7 +479,7 @@ def prepare_launch(
         raise ValueError(f"复核人未知或无法解析: {route['reviewer']!r}") from None
     if reviewer_id != route["reviewer"]:
         raise ValueError("自动路由记录复核人无效")
-    if reviewer is not None:
+    if reviewer is not None and reviewer != "auto":
         if not isinstance(reviewer, str) or not reviewer.strip():
             raise ValueError("reviewer 必须是非空成员")
         try:
@@ -390,6 +498,23 @@ def prepare_launch(
         raise ValueError("当前未声明活动 PM，拒绝派单")
     if current_pm != route["pm"]:
         raise ValueError(f"PM 身份已变化（建卡 {route['pm']} -> 当前 {current_pm}），任务卡已过时")
+    profile = route["task_profile"]
+    if profile not in team_raw["routing_policy"]["profile_min_tier"]:
+        raise ValueError("任务卡档位无效")
+    if (status["members"][reviewer_id].get("health_circuit") or {}).get("state") == "open":
+        raise ValueError("复核人健康熔断")
+    routing_engine.require_capability(team_applied, reviewer_id, kind, profile, reviewer=True)
+    if route["channel"] != "current_session":
+        routing_engine.require_capability(team_applied, route["author"], kind, profile)
+    snapshot = budget.ledger_snapshot(task_id=task_id, read_only=True)
+    work_rows = _check_author_history(task_id, card, route, snapshot)
+    if work_rows:
+        plan = routing_engine.plan_rework(task_id, snapshot, team_applied, route=route, pm=current_pm,
+                                          states=status["members"])
+        if plan and plan["strategy"] in ("reroute_same_tier", "handoff_cross_family"):
+            advice = plan.get("suggested_author") or "暂无可用成员"
+            raise dispatch.ReworkCircuitOpen(
+                f"rework_circuit_open: {task_id}/{route['author']} 请 PM 执行 pm handoff，建议接替 {advice}")
     if route["channel"] == "current_session":
         identity = sessions.get_active_main()
         if (not identity or route["author"] != current_pm
@@ -460,14 +585,14 @@ def prepare_launch(
     live = (status.get("live_routing") or {}).get(kind) or {}
     available_channels = live.get("available") if isinstance(live, dict) else []
     author_state = (status.get("members") or {}).get(author) or {}
-    if channel not in (available_channels or []):
+    if channel not in (available_channels or []) and channel not in live.get("low_quota", []):
         state = author_state.get("state") if isinstance(author_state, dict) else "unknown"
         reason = author_state.get("reason") if isinstance(author_state, dict) else None
         raise ValueError(f"渠道 {channel} 当前不可用（{state}）" + (f"：{reason}" if reason else ""))
     if (
         not isinstance(author_state, dict)
         or not author_state.get("available")
-        or author_state.get("state") != "available"
+        or author_state.get("state") not in ("available", "low_quota")
     ):
         raise ValueError(f"主写成员 {author} 当前不可用或已禁用")
     reviewer_state = (status.get("members") or {}).get(reviewer_id) or {}
@@ -478,18 +603,8 @@ def prepare_launch(
     ):
         raise ValueError(f"复核人 {reviewer_id} 当前不可用或已禁用")
     gate.check_role(author, reviewer_id, team=team_applied)
-    snapshot = budget.ledger_snapshot()
-    rows = [
-        row for row in snapshot.get("attempts", ())
-        if row.get("task_id") == task_id and not row.get("cached")
-    ]
-    if any(row.get("outcome") == "running" for row in rows):
+    if any(row.get("outcome") == "running" and not row.get("cached") for row in snapshot["attempts"]):
         raise ValueError("任务存在运行中尝试，禁止重复派单或换人")
-    work_rows = [row for row in rows if budget.infer_attempt_role(row) == "author"]
-    if work_rows:
-        last_member = work_rows[-1].get("member")
-        if last_member != author:
-            raise ValueError(f"任务已有主写 {last_member}，返修不得换人")
     allowed_tools = list(_CLAUDE_ALLOWED_TOOLS) if author == "claude" else None
     _team, _specs, _command, meta = dispatch.validate_cli_dispatch(
         channel, prompt, task_kind=kind, task_profile=route["task_profile"],

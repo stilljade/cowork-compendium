@@ -151,7 +151,7 @@ class DashboardOfficialQuotaIntegrationTests(unittest.TestCase):
 
         q_green = dashboard._member_quota(
             "antigravity", entry, None, {}, empty_today,
-            official_quota={"remaining_ratio": 0.79, "source": "official_cli", "window_label": "周限额", "reset_at": "2026-12-29T02:32:17Z"},
+            official_quota={"remaining_ratio": 0.79, "source": "official_cli", "window_label": "周限额", "reset_at": "2099-12-29T02:32:17Z"},
         )
         self.assertEqual(q_green["state"], "available")
         self.assertAlmostEqual(q_green["remaining_ratio"], 0.79)

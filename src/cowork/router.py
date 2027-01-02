@@ -47,10 +47,16 @@ def quality_matrix(
             target_member = resolve_member_id(member, data)
         except ValueError:
             target_member = member
-    return _quality_rows(budget.ledger_snapshot(day), target_member, task_kind)
+    snapshot = budget.ledger_snapshot()
+    scoped = _scope_snapshot(snapshot, day)
+    return _quality_rows(
+        scoped, target_member, task_kind,
+        decisions=_decisions(scoped, _attempt_index(snapshot)),
+    )
 
 
-def _quality_rows(snapshot, target_member=None, task_kind=None, *, by_effort=True):
+def _quality_rows(snapshot, target_member=None, task_kind=None, *, by_effort=True, decisions=None):
+    from .routing_engine import is_env
     def group(row):
         effort = (row.get("effective_effort") or "") if by_effort else ""
         return row.get("member"), row.get("task_kind"), effort
@@ -73,7 +79,7 @@ def _quality_rows(snapshot, target_member=None, task_kind=None, *, by_effort=Tru
         return rows[key]
 
     for attempt in snapshot["attempts"]:
-        if attempt.get("cached"):
+        if attempt.get("cached") or budget.is_placeholder_attempt(attempt):
             continue
         row = ensure(group(attempt))
         row["attempts"] += 1
@@ -85,7 +91,11 @@ def _quality_rows(snapshot, target_member=None, task_kind=None, *, by_effort=Tru
         elif outcome in ("error", "failed", "spawn_error"):
             row["error"] += 1
 
-    for source, acceptance in _decisions(snapshot):
+    if decisions is None:
+        decisions = _decisions(snapshot)
+    for source, acceptance in decisions:
+        if acceptance["outcome"] == "failed" and is_env(acceptance):
+            continue
         row = ensure(group(source))
         if acceptance.get("outcome") == "passed":
             row["acceptance_passed"] += 1
@@ -151,10 +161,29 @@ def recommend_route(
     }
 
 
-def _decisions(snapshot):
-    """Only count a decision once, against its matching execution."""
-    attempt_meta = {a["attempt_id"]: a for a in snapshot["attempts"]
-                    if a.get("attempt_id") and not a.get("cached")}
+def _attempt_index(snapshot):
+    if not isinstance(snapshot, Mapping):
+        return {}
+    attempts = snapshot.get("attempts")
+    return {a["attempt_id"]: a for a in (attempts if isinstance(attempts, list) else ())
+            if isinstance(a, Mapping) and a.get("attempt_id") and not a.get("cached")}
+
+
+def _scope_snapshot(snapshot, day):
+    if not isinstance(snapshot, Mapping):
+        return {"attempts": [], "acceptances": []}
+    scoped = {}
+    for key in ("attempts", "acceptances"):
+        rows = snapshot.get(key)
+        scoped[key] = [
+            row for row in (rows if isinstance(rows, list) else ())
+            if isinstance(row, Mapping) and (day is None or row.get("day") == day)
+        ]
+    return scoped
+
+
+def _decisions(snapshot, attempt_index=None):
+    attempt_meta = _attempt_index(snapshot) if attempt_index is None else attempt_index
     seen = set()
     for acceptance in snapshot["acceptances"]:
         aid = acceptance.get("source_attempt_id")
@@ -179,18 +208,24 @@ def _decisions(snapshot):
 
 
 def _activity_matrices(calls, decisions):
+    from .routing_engine import is_env
+
     profiles, reviewers, review_calls, by_attempt = {}, {}, {}, {}
 
     def profile_key(a):
         return tuple(a.get(field) for field in ("member", "task_profile", "model", "effective_effort"))
 
-    for a in calls:
+    def profile(a):
         key = profile_key(a)
-        row = profiles.setdefault(key, dict(
+        return profiles.setdefault(key, dict(
             member=key[0], task_profile=key[1], model=key[2], effective_effort=key[3],
             attempts=0, author_attempts=0, acceptance_passed=0, acceptance_failed=0,
             net=0, duration=0,
         ))
+
+    for a in calls:
+        key = profile_key(a)
+        row = profile(a)
         row["attempts"] += 1
         row["net"] += a.get("uncached_input_tokens") or 0
         row["duration"] += a.get("duration_ms") or 0
@@ -216,9 +251,9 @@ def _activity_matrices(calls, decisions):
             review["error"] += 1
 
     for a, decision in decisions:
-        if budget.infer_attempt_role(a) == "reviewer":
+        if budget.infer_attempt_role(a) == "reviewer" or (decision["outcome"] == "failed" and is_env(decision)):
             continue
-        profiles[profile_key(a)]["acceptance_" + decision["outcome"]] += 1
+        profile(a)["acceptance_" + decision["outcome"]] += 1
         field = "passes_triggered" if decision["outcome"] == "passed" else "rejects_triggered"
         if decision.get("reviewer_attempt_id"):
             review = by_attempt.get((a["task_id"], decision["reviewer_attempt_id"]))
@@ -234,8 +269,9 @@ def _activity_matrices(calls, decisions):
     for row in profiles.values():
         n = row["acceptance_passed"] + row["acceptance_failed"]
         row["acceptance_rate"] = round(row["acceptance_passed"] / n, 4) if n else None
-        row["avg_uncached_input_tokens"] = round(row.pop("net") / row["attempts"], 2)
-        row["avg_duration_ms"] = round(row.pop("duration") / row["attempts"], 2)
+        net, duration = row.pop("net"), row.pop("duration")
+        row["avg_uncached_input_tokens"] = round(net / row["attempts"], 2) if row["attempts"] else None
+        row["avg_duration_ms"] = round(duration / row["attempts"], 2) if row["attempts"] else None
     for row in reviewers.values():
         n = row["rejects_triggered"] + row["passes_triggered"]
         # Share of attributed decisions that rejected work, not a missed-defect rate.
@@ -246,20 +282,21 @@ def _activity_matrices(calls, decisions):
 
 
 def _version_metrics(calls, decisions):
-    accepted, first, incomplete = set(), {}, set()
+    from .routing_engine import is_env
+
+    accepted, incomplete = set(), set()
     rework = {name: set() for name in ("business", "env", "unclassified")}
     passed = bound = 0
     for row, event in decisions:
         if budget.infer_attempt_role(row) != "author":
             continue
         task = row["task_id"]
-        first.setdefault(task, event["outcome"])
         if event["outcome"] == "passed":
             accepted.add(task)
             passed += 1
             bound += bool(event.get("reviewer_attempt_id"))
         else:
-            category = event.get("category")
+            category = "env" if is_env(event) else event.get("category")
             rework[category if category in ("business", "env") else "unclassified"].add(task)
     net = {}
     for row in calls:
@@ -272,9 +309,10 @@ def _version_metrics(calls, decisions):
             incomplete.add(task)
         else:
             net[task] = net.get(task, 0) + values[2]
-    complete = accepted - incomplete
+    complete = set(net) - incomplete
+    incomplete = accepted - complete
     count = len(accepted)
-    first_pass = sum(first[t] == "passed" for t in accepted - rework["business"])
+    first_pass = len(accepted - rework["business"] - rework["unclassified"])
     business = len(accepted & rework["business"])
     return dict(
         accepted_tasks=count, first_pass_tasks=first_pass,
@@ -293,38 +331,30 @@ def _version_metrics(calls, decisions):
 def cost_efficiency_report(
     day: str | None = None,
     snapshot: Mapping[str, Any] | None = None,
+    *,
+    attempt_index: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Count all scoped calls, including review and rework, per delivered goal."""
+    from .routing_engine import is_env
+
     if snapshot is None:
-        scoped_snapshot = budget.ledger_snapshot(day)
-    elif day is None:
-        scoped_snapshot = snapshot
-    else:
-        raw_attempts = snapshot.get("attempts") if isinstance(snapshot, Mapping) else None
-        raw_acceptances = snapshot.get("acceptances") if isinstance(snapshot, Mapping) else None
-        scoped_snapshot = {
-            "attempts": [
-                row for row in (raw_attempts if isinstance(raw_attempts, list) else [])
-                if isinstance(row, Mapping) and row.get("day") == day
-            ],
-            "acceptances": [
-                event for event in (raw_acceptances if isinstance(raw_acceptances, list) else [])
-                if isinstance(event, Mapping) and event.get("day") == day
-            ],
-        }
-    attempts = scoped_snapshot.get("attempts") if isinstance(scoped_snapshot, Mapping) else []
-    acceptances = scoped_snapshot.get("acceptances") if isinstance(scoped_snapshot, Mapping) else []
-    calls = [a for a in (attempts if isinstance(attempts, list) else [])
-             if a.get("task_id") and not a.get("cached")]
-    scoped = {"attempts": calls, "acceptances": acceptances if isinstance(acceptances, list) else []}
-    tasks = {a["task_id"] for a in calls}
+        snapshot = budget.ledger_snapshot()
+    scoped = _scope_snapshot(snapshot, day)
+    attempts = [a for a in scoped["attempts"] if a.get("task_id") and not a.get("cached")]
+    calls = [a for a in attempts if not budget.is_placeholder_attempt(a)]
+    tasks = {a["task_id"] for a in attempts}
     passed, failed = set(), set()
     rework = 0
-    decisions = list(_decisions(scoped))
+    env_failed_count = 0
+    if attempt_index is None:
+        attempt_index = _attempt_index(snapshot)
+    decisions = [(a, d) for a, d in _decisions(scoped, attempt_index) if a.get("task_id")]
+    tasks.update(a["task_id"] for a, _ in decisions)
     profiles, reviewers = _activity_matrices(calls, decisions)
     for attempt, decision in decisions:
         if decision["outcome"] == "passed":
             passed.add(attempt["task_id"])
+        elif is_env(decision):
+            env_failed_count += 1
         else:
             failed.add(attempt["task_id"])
             rework += 1
@@ -332,11 +362,17 @@ def cost_efficiency_report(
     def total(field):
         return sum(a.get(field) or 0 for a in calls)
 
-    passed_rework = sum(a["task_id"] in passed and d["outcome"] == "failed" for a, d in decisions)
+    passed_rework = sum(
+        a["task_id"] in passed and d["outcome"] == "failed" and not is_env(d)
+        for a, d in decisions
+    )
     first = len(passed - failed)
     inputs = total("input_tokens")
     cached = total("cached_input_tokens")
     net = total("uncached_input_tokens")
+    cache_measured_rows = [a for a in calls if budget._is_cache_measured(a)]
+    cache_measured_input = sum(int(a.get("input_tokens") or 0) for a in cache_measured_rows)
+    cache_measured_cached = sum(int(a.get("cached_input_tokens") or 0) for a in cache_measured_rows)
     return {
         "ok": True,
         "day": day,
@@ -350,6 +386,7 @@ def cost_efficiency_report(
         "profile_quality_matrix": profiles,
         "reviewer_activity_matrix": reviewers,
         "avg_rework_rounds": round(rework / len(tasks), 4) if tasks else 0,
+        "env_failed_count": env_failed_count,
         "total_calls": len(calls),
         "estimated_calls": sum(bool(a.get("estimated")) for a in calls),
         "incomplete_input_calls": sum(
@@ -360,7 +397,9 @@ def cost_efficiency_report(
         "total_uncached_input_tokens": net,
         "total_cached_input_tokens": cached,
         "total_output_tokens": total("output_tokens"),
+        "cache_measured_input_tokens": cache_measured_input,
+        "cache_measured_cached_tokens": cache_measured_cached,
         "avg_uncached_input_per_passed_task": round(net / len(passed), 2) if passed else 0,
-        "cache_hit_ratio": round(cached / inputs, 4) if inputs else 0,
-        "quality_matrix": _quality_rows(scoped, by_effort=False),
+        "cache_hit_ratio": round(cache_measured_cached / cache_measured_input, 4) if cache_measured_input else None,
+        "quality_matrix": _quality_rows({"attempts": calls}, by_effort=False, decisions=decisions),
     }

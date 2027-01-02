@@ -11,7 +11,7 @@ from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from cowork import auto_route, budget, cli, config, dispatch, pm, quota, reviews
+from cowork import auto_route, budget, cli, config, dispatch, pm, quota, reviews, sessions
 from tests._helpers import patch_unpaused_team
 
 
@@ -129,14 +129,14 @@ class AutoRouteTests(unittest.TestCase):
         )
 
     def test_resolve_mode_matrix(self):
-        self.assertEqual(auto_route.resolve_mode("auto", "low", "strong", "code", "development"), "economy")
-        for risk, verifiability in (("high", "strong"), ("unknown", "strong"), ("low", "weak"), ("low", "unknown")):
-            self.assertEqual(auto_route.resolve_mode("auto", risk, verifiability, "code", "development"), "quality")
-        self.assertEqual(auto_route.resolve_mode("auto", "low", "strong", "code", "architecture"), "quality")
-        self.assertEqual(auto_route.resolve_mode("quality", "low", "strong", "code", "development"), "quality")
-        self.assertEqual(auto_route.resolve_mode("economy", "high", "weak", "code", "development"), "economy")
+        for mode in ("economy", "quality"):
+            quota.set_execution_mode(mode)
+            self.assertEqual(auto_route.resolve_mode("auto", "low", "strong", "code", "development"), mode)
+            self.assertEqual(auto_route.resolve_mode("auto", "high", "weak", "code", "development"), "quality")
+            self.assertEqual(auto_route.resolve_mode("auto", "low", "strong", "code", "architecture"), "quality")
+            self.assertEqual(auto_route.resolve_mode("economy", "high", "weak", "code", "development"), "quality")
 
-    def test_auto_start_uses_preset_despite_history_and_writes_brief(self):
+    def test_auto_start_scores_history_and_writes_brief(self):
         self._rich_history()
         quality = self._start_auto("card-quality", mode="quality", risk="high", verifiability="weak")
         self.assertEqual((quality["author"], quality["channel"], quality["route"]["mode"]),
@@ -144,36 +144,37 @@ class AutoRouteTests(unittest.TestCase):
         self.assertEqual((quality["route"]["model"], quality["route"]["effort"]),
                          (self._recipe("codex")["model"], self._recipe("codex")["effort"]))
         self.assertFalse(quality["route"]["fallback_to_preset"])
-        self.assertEqual(quality["reason_code"], "preset")
+        self.assertEqual(quality["reason_code"], "roi_dynamic")
         brief = (self.root / "tasks" / "card-quality" / "brief.md").read_text(encoding="utf-8")
         self.assertIn("PM claude · 主写 codex · 复核 agy_worker", brief)
         parsed = auto_route.parse_route(brief)
         self.assertEqual(parsed["channel"], "codex_rw")
 
+        quota.set_execution_mode("economy")
         economy = self._start_auto("card-economy", mode="auto", risk="low", verifiability="strong")
-        self.assertEqual((economy["author"], economy["channel"], economy["route"]["mode"]),
-                         ("codex", "codex_rw", "economy"))
-        self.assertEqual((economy["route"]["model"], economy["route"]["effort"]),
-                         (self._recipe("codex")["model"], self._recipe("codex")["effort"]))
+        self.assertEqual(economy["route"]["mode"], "economy")
+        scores = economy["route"]["score_breakdown"]
+        self.assertEqual(economy["author"], max(scores["authors"], key=lambda m: scores["authors"][m]["score"]))
+        self.assertEqual(economy["route"]["model"], self._recipe(economy["author"])["model"])
         self.assertFalse(economy["route"]["fallback_to_preset"])
 
         high_risk = self._start_auto("card-high-risk", mode="auto", risk="high", verifiability="strong")
         self.assertEqual((high_risk["author"], high_risk["route"]["mode"]), ("codex", "quality"))
         weak_verify = self._start_auto("card-weak-verify", mode="auto", risk="low", verifiability="weak")
-        self.assertEqual((weak_verify["author"], weak_verify["route"]["mode"]), ("codex", "quality"))
+        self.assertEqual(weak_verify["route"]["mode"], "economy")
 
-    def test_auto_start_preset_respects_live_order_without_history(self):
+    def test_auto_start_protects_high_risk_without_history(self):
         card = self._start_auto("card-preset", mode="economy", risk="high", verifiability="strong")
         self.assertEqual((card["author"], card["channel"], card["route"]["mode"]),
-                         ("codex", "codex_rw", "economy"))
+                         ("codex", "codex_rw", "quality"))
         self.assertFalse(card["route"]["fallback_to_preset"])
-        self.assertEqual(card["route"]["reason_code"], "preset")
+        self.assertEqual(card["route"]["reason_code"], "roi_dynamic")
         self.assertIn("codex_rw", card["route"]["reason"])
         self.assertEqual(card["route"]["model"], self._recipe("codex")["model"])
         quota.set_cooldown("codex", "2099-01-01T00:00:00+08:00", path=self.quota_path)
         next_card = self._start_auto("card-next")
         self.assertNotEqual(next_card["author"], "codex")
-        self.assertEqual(next_card["route"]["reason_code"], "preset")
+        self.assertEqual(next_card["route"]["reason_code"], "roi_dynamic")
 
         critical = self._start_auto(
             "card-critical", mode="auto", risk="low", verifiability="strong",
@@ -376,15 +377,15 @@ class AutoRouteTests(unittest.TestCase):
             "card-research", mode="quality", risk="unknown", verifiability="unknown",
             task_kind="research", task_profile="research", reviewer="codex",
         )
-        self.assertEqual((card["author"], card["channel"]), ("agy_worker", "agy_ro"))
+        self.assertEqual((card["author"], card["channel"]), ("aws_quick", "aws_quick"))
+        self.assertEqual(sessions.worker_access(card["channel"]), "read-only")
         self.assertFalse(card["route"]["fallback_to_preset"])
         dry = self._run_pm(
             f"run --task-id card-research --prompt 调研任务 --cwd {self.root} --dry-run"
         )
-        self.assertEqual(dry["channel"], "agy_ro")
-        self.assertEqual((dry["model"], dry["effort"]),
-                         (self._recipe("agy_worker", "research")["model"],
-                          self._recipe("agy_worker", "research")["effort"]))
+        self.assertEqual(dry["channel"], card["channel"])
+        recipe = self._recipe(card["author"], "research")
+        self.assertEqual((dry["model"], dry["effort"]), (recipe["model"], recipe["effort"]))
 
     def test_text_authors_use_read_only_routes(self):
         quota.set_cooldown("gemini_pi", "2099-01-01T00:00:00+08:00", path=self.quota_path)
@@ -392,7 +393,7 @@ class AutoRouteTests(unittest.TestCase):
             with self.subTest(kind=kind):
                 task = "text-" + kind
                 card = self._start_auto(task, task_kind=kind, task_profile="research", reviewer="codex")
-                self.assertEqual(card["channel"], "agy_ro")
+                self.assertEqual(card["channel"], "aws_quick")
                 preview = self._run_pm(f"run --task-id {task} --prompt 创作 --dry-run")
                 self.assertEqual(preview["request"]["role"], "author")
                 path = self.root / "tasks" / task / "contract.json"
@@ -425,7 +426,7 @@ class AutoRouteTests(unittest.TestCase):
                 self.assertFalse(dry["dispatched"])
                 self.assertEqual((dry["request"]["member"], dry["request"]["reviewer"]), (card["channel"], "deepseek"))
 
-    def test_deepseek_cannot_be_last_research_author_during_peak_hours(self):
+    def test_last_research_author_during_peak_hours_has_penalty(self):
         status = self._set_deepseek_peak_time()
         research = status["live_routing"]["research"]
         self.assertIn("deepseek_ro", research["low_quota"])
@@ -433,8 +434,9 @@ class AutoRouteTests(unittest.TestCase):
             member = config.resolve_member_id(channel)
             if member not in (status["pm"], "codex", "deepseek"):
                 quota.set_cooldown(member, "2099-01-01T00:00:00+08:00", path=self.quota_path)
-        with self.assertRaisesRegex(ValueError, "无可用候选："):
-            self._start_auto("peak-author", task_kind="research", task_profile="research", reviewer="codex")
+        card = self._start_auto("peak-author", task_kind="research", task_profile="research", reviewer="codex")
+        self.assertEqual(card["author"], "deepseek")
+        self.assertEqual(card["route"]["score_breakdown"]["authors"]["deepseek"]["health_penalty"], -20)
 
     def test_deepseek_cannot_review_during_cooldown(self):
         self._set_deepseek_peak_time()

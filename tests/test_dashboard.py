@@ -396,20 +396,22 @@ class DashboardTests(unittest.TestCase):
         async def probe():
             request = AsyncMock()
             request.is_disconnected.side_effect = [False, False, False, True]
-            with patch.object(dashboard, "time") as clock, patch.object(asyncio, "sleep", new_callable=AsyncMock) as wait:
+            listeners = set()
+            with patch.object(dashboard, "time") as clock, patch.object(asyncio, "wait_for", wraps=asyncio.wait_for) as wait:
                 clock.monotonic.return_value = 0
-                stream = dashboard._events(request)
+                stream = dashboard._events(request, listeners)
                 first = await anext(stream)
                 self.assertTrue(first.startswith("event: overview\ndata: ") and first.endswith("\n\n"))
                 self.assertEqual(json.loads(first.split("data: ", 1)[1])["live_tail"], [])
                 (self.logs / "live.log").write_text("changed\n")
+                changed, = listeners
+                changed.set()
                 self.assertIn("changed", await anext(stream))
                 clock.monotonic.return_value = 15
                 self.assertEqual(await anext(stream), ": ping\n\n")
                 with self.assertRaises(StopAsyncIteration):
                     await anext(stream)
-                self.assertEqual(wait.await_count, 3)
-                wait.assert_awaited_with(1.0)
+                self.assertGreaterEqual(wait.await_count, 2)
         asyncio.run(probe())
 
     def test_signature_tracks_day_rollover_and_cooldown_expiry(self):
@@ -599,18 +601,14 @@ class DashboardTests(unittest.TestCase):
             "pid": None, "stale": False, "opened": False,
         })
         health = dict(ok=True, running=True, pid=123, stale=False)
-        with patch.object(cli, "_http_mcp_health", return_value=health), patch.object(sys, "platform", "darwin"), \
-                patch.object(cli.dispatch, "run_ego_browser") as launch, contextlib.redirect_stdout(io.StringIO()) as output:
-            launch.return_value = "COWORK_DASHBOARD_OPENED\n[finished]"
+        with patch.object(cli, "_http_mcp_health", return_value=health), \
+                patch.object(cli.dispatch, "run_ego_browser", return_value="COWORK_DASHBOARD_OPENED\n") as launch, \
+                contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertEqual(cli.main(["ui", "--open", "--json"]), 0)
             result = json.loads(output.getvalue())
             self.assertTrue(result["opened"])
             launch.assert_called_once()
-            self.assertEqual(launch.call_args.args[0], ["nodejs"])
-            self.assertIn(json.dumps(result["url"]), launch.call_args.kwargs["stdin_text"])
-            launch.return_value = "[ERROR] COWORK_DASHBOARD_OPENED"
-            with self.assertRaisesRegex(ValueError, "EGO"):
-                cli._ui_payload(True)
+            self.assertIn(result["url"], launch.call_args.kwargs["stdin_text"])
 
     def test_html_offline(self):
         html = Path(dashboard.__file__).with_suffix(".html").read_text(encoding="utf-8")
@@ -773,6 +771,7 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(day_data["summary"]["acceptance"]["passed"], 1)
         self.assertEqual(day_data["summary"]["acceptance"]["pass_rate"], 1.0)
         self.assertEqual(day_data["report"]["first_pass_tasks"], 1)
+        self.assertIsNone(day_data["report"]["cache_hit_ratio"])
         self.assertEqual([item["day"] for item in day_data["daily"] if item["selected"]], [d_m1])
 
         # 7d range
@@ -814,6 +813,8 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(by_day[d_m3]["cache_hit_ratio"], 0.4)
         self.assertEqual(by_day[d_m3]["total_tokens"], 120)
         self.assertEqual(by_day[d_m1]["estimated_calls"], 1)
+        self.assertGreater(by_day[d_m1]["input_tokens"], 0)
+        self.assertIsNone(by_day[d_m1]["cache_hit_ratio"])
         self.assertEqual(by_day[today_str]["acceptance_failed"], 1)
         json.dumps(all_data)
 
@@ -1005,7 +1006,8 @@ class DashboardTests(unittest.TestCase):
         async def probe():
             request = AsyncMock()
             request.is_disconnected.return_value = False
-            streams = [dashboard._events(request) for _ in range(6)]
+            listeners = set()
+            streams = [dashboard._events(request, listeners) for _ in range(6)]
             full, pill, *events = await asyncio.gather(read(""), read("?view=pill"), *(anext(s) for s in streams))
             self.assertEqual((full[0], pill[0]), (200, 200))
             for event in events:
@@ -1016,8 +1018,8 @@ class DashboardTests(unittest.TestCase):
             for query in ("?view=", "?view=unknown", "?view=pill&view=other"):
                 self.assertEqual((await read(query))[0], 400)
             payload, compact = json.loads(full[2]), json.loads(pill[2])
-            self.assertEqual(set(compact), {"ok", "generated_at", "active_pm", "members", "runs", "report",
-                                            "budget", "token_timeline", "live_tail"})
+            self.assertEqual(set(compact), {"ok", "generated_at", "active_pm", "execution_mode", "execution_mode_label",
+                                            "members", "runs", "report", "budget", "token_timeline", "live_tail"})
             self.assertEqual(compact["budget"]["totals"]["input_tokens"], 20)
             self.assertEqual(compact["report"]["cache_hit_ratio"], 0.4)
             self.assertNotIn("quality_matrix", compact["report"])

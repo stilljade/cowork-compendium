@@ -5,8 +5,8 @@ import re
 import tempfile
 from pathlib import Path
 
-from . import auto_route, budget, contract, gate, quota, sessions
-from .config import ROOT, load_team, resolve_active_pm
+from . import auto_route, budget, contract, gate, quota, routing_engine, sessions
+from .config import ROOT, load_team, resolve_active_pm, resolve_member_id
 
 
 def configure(parser):
@@ -15,13 +15,14 @@ def configure(parser):
         "start": "Create a task brief and assign roles",
         "board": "Show task progress, attempts, and costs",
         "reject": "Return an attempt for revision",
+        "handoff": "Hand off task author or reviewer",
         "export-thread": "Export task history as Markdown",
         "run": "Run a task or preview its dispatch",
         "dispatch": "Alias for run",
         "decide": "Choose an execution mode for a task",
         "finish": "Record the outcome of a current-session attempt",
     }
-    for name in ("start", "board", "reject", "export-thread", "run", "dispatch", "decide", "finish"):
+    for name in ("start", "board", "reject", "handoff", "export-thread", "run", "dispatch", "decide", "finish"):
         sub = actions.add_parser(name, help=descriptions[name])
         sub.add_argument("--task-id", required=name not in ("board", "decide"))
         sub.add_argument("--json", action="store_true")
@@ -32,12 +33,15 @@ def configure(parser):
             sub.add_argument("--verifiability", choices=auto_route.VERIFIABILITIES, default="unknown")
             sub.add_argument("--isolated", action="store_true", help="Confirm the change is local, reversible, noncritical, and involves no publishing or paid work")
             sub.add_argument("--delegate", action="store_true", help="Assign the work to another member")
+            sub.add_argument("--crisis", action="store_true", help="Major crisis requiring at least three cross-family council seats")
         if name == "finish":
             sub.add_argument("--attempt-id", required=True)
             sub.add_argument("--outcome", choices=("ok", "error"), required=True)
         if name == "start":
+            sub.add_argument("--min-council-seats", type=int, help="Minimum cross-family council seats (at least 2)")
             sub.add_argument("--counterexample", dest="counterexamples", action="append", metavar="JSON")
-            for field in ("goal", "scope", "deliverable", "verify", "stop", "reviewer"):
+            sub.add_argument("--reviewer", default="auto")
+            for field in ("goal", "scope", "deliverable", "verify", "stop"):
                 sub.add_argument("--" + field, required=True)
             sub.add_argument("--author", default="auto", help="Lead author (auto selects by client, with Codex writing in this session for ChatGPT and Codex)")
             sub.add_argument("--mode", choices=auto_route.MODES, default="auto")
@@ -51,6 +55,10 @@ def configure(parser):
             sub.add_argument("--dry-run", "--preview", dest="dry_run", action="store_true")
         if name == "export-thread":
             sub.add_argument("--out", type=Path, help="Write Markdown atomically to this file (default: stdout)")
+        if name == "handoff":
+            sub.add_argument("--author")
+            sub.add_argument("--reviewer")
+            sub.add_argument("--reason")
         if name == "reject":
             sub.add_argument("--attempt-id", required=True)
             sub.add_argument("--reason", required=True)
@@ -91,19 +99,33 @@ def _brief_reviewer(task_id: str) -> str | None:
     return None
 
 
+def _council_requirement(args) -> dict | None:
+    minimum = getattr(args, "min_council_seats", None)
+    if minimum is not None and (type(minimum) is not int or minimum < 2):
+        raise ValueError("--min-council-seats 必须为至少 2 的整数")
+    return auto_route.council_spec(
+        getattr(args, "task_kind", None),
+        getattr(args, "task_profile", None),
+        getattr(args, "risk", "unknown"),
+        crisis=getattr(args, "crisis", False),
+        min_seats=minimum,
+    )
+
+
 def _start_auto(args, *, card_root=None):
     if not all(v.strip() for v in (args.goal, args.scope, args.deliverable, args.verify, args.stop)):
         raise ValueError("任务卡不能留空")
     if not args.task_profile:
         raise ValueError("自动路由需要 --task-profile")
-    if getattr(args, "isolated", False):
+    council = _council_requirement(args)
+    if council is None and getattr(args, "isolated", False):
         choice = _decide(args)
         if choice["execution"] == "solo":
             return dict(choice, ok=True, status="solo", dispatched=False, brief=None, task_id=args.task_id)
     route = auto_route.select_route(
         task_kind=args.task_kind,
         task_profile=args.task_profile,
-        mode=args.mode,
+        mode="quality" if getattr(args, "crisis", False) else args.mode,
         risk=args.risk,
         verifiability=args.verifiability,
         reviewer=args.reviewer,
@@ -111,7 +133,8 @@ def _start_auto(args, *, card_root=None):
         cwd=args.cwd,
         delegate=getattr(args, "delegate", False),
     )
-    folder = contract.create(card_root or ROOT, args, route, route["cwd"], auto_route.render_route, route)
+    folder = contract.create(card_root or ROOT, args, route, route["cwd"], auto_route.render_route, route,
+                             council=council)
     return dict(
         ok=True, author=route["author"], reviewer=route["reviewer"], pm=route["pm"],
         task_id=args.task_id, brief=str(folder / "brief.md"), status="planned",
@@ -145,8 +168,35 @@ def _launch(args, root, create):
 def start(args):
     if args.author == "auto":
         return _start_auto(args)
+    council = _council_requirement(args)
     team = load_team()
-    roles = gate.check_role(args.author, args.reviewer, team=team)
+    reviewer = args.reviewer
+    if reviewer in (None, "", "auto"):
+        author_id = resolve_member_id(args.author, team)
+        active_pm = resolve_active_pm(team)
+        profile = args.task_profile or routing_engine.default_profile_for_kind(args.task_kind)
+        if author_id != active_pm and profile is not None:
+            routing_engine.require_capability(team, author_id, args.task_kind, profile)
+        if not profile or args.task_kind in auto_route.AUTO_EXCLUDED_KINDS:
+            raise ValueError(f"无法为 {author_id} 自动选择合法的跨家族可用复核人，请显式指定 --reviewer")
+        try:
+            route = auto_route.select_route(
+                task_kind=args.task_kind,
+                task_profile=profile,
+                mode="quality" if getattr(args, "crisis", False) else args.mode,
+                risk=args.risk,
+                verifiability=args.verifiability,
+                reviewer="auto",
+                root=ROOT,
+                cwd=args.cwd,
+                delegate=True if author_id != active_pm else getattr(args, "delegate", False),
+                author=author_id,
+            )
+        except ValueError as exc:
+            raise ValueError(f"无法为 {author_id} 自动选择合法的跨家族可用复核人：{exc}") from exc
+        reviewer = route["reviewer"]
+    roles = gate.check_role(args.author, reviewer, team=team, task_kind=args.task_kind,
+                            task_profile=args.task_profile)
     if roles["author"] == roles["pm"] and args.task_profile and args.task_kind not in auto_route.AUTO_EXCLUDED_KINDS:
         identity = sessions.get_active_main()
         if identity and team["policies"].get("pm_direct_author_by_main_cli", {}).get(identity[0]) == roles["pm"]:
@@ -157,7 +207,8 @@ def start(args):
     for key in ("author", "reviewer"):
         if roles[key] in active and roles[key] != roles["pm"]:
             raise ValueError(f"{roles[key]} 冷却中，请调整分工")
-    folder = contract.create(ROOT, args, roles, auto_route._normalize_cwd(args.cwd, ROOT), auto_route.render_route)
+    folder = contract.create(ROOT, args, roles, auto_route._normalize_cwd(args.cwd, ROOT), auto_route.render_route,
+                             council=council)
     return dict(roles, task_id=args.task_id, brief=str(folder / "brief.md"), status="planned")
 
 
@@ -263,7 +314,137 @@ def export_thread(task_id, snapshot, out=None):
 
 def _decide(args):
     return auto_route.decide(args.task_kind, args.task_profile, args.risk, args.verifiability,
-                             isolated=args.isolated, delegate=args.delegate)
+                             isolated=args.isolated, delegate=args.delegate, crisis=getattr(args, "crisis", False))
+
+
+_TIER_RANK = {"C": 0, "B": 1, "A": 2, "S": 3}
+
+
+def _manual_handoff(args, snap, folder, card):
+    team = load_team()
+    pm = resolve_active_pm(team)
+    old_roles = card["roles"]
+    if old_roles["pm"] != pm:
+        raise ValueError("PM 身份已变化")
+    if any(r.get("task_id") == args.task_id and r.get("outcome") == "running" for r in snap["attempts"]):
+        raise ValueError("任务存在运行中尝试")
+    if args.author in (None, "auto"):
+        raise ValueError("非自动路由任务卡交接须显式指定 --author")
+    new_author = resolve_member_id(args.author, team)
+    if new_author == old_roles["author"]:
+        raise ValueError("交接目标作者不能与原作者相同")
+    quota.check_available(new_author, team=team)
+    members = team["members"]
+    author_caps = (members.get(new_author) or {}).get("capabilities") or {}
+    task_kind = card["task_kind"]
+    if task_kind not in (author_caps.get("task_kinds") or ()):
+        raise ValueError(f"成员 {new_author} 不支持任务类型 {task_kind}")
+    task_profile = card.get("task_profile")
+    if task_profile:
+        min_tier = ((team.get("routing_policy") or {}).get("profile_min_tier") or {}).get(task_profile)
+        max_tier = author_caps.get("max_tier")
+        if min_tier in _TIER_RANK and max_tier in _TIER_RANK and _TIER_RANK[max_tier] < _TIER_RANK[min_tier]:
+            raise ValueError(f"成员 {new_author} 档位 {max_tier} 不满足 {task_profile} 最低要求 {min_tier}")
+    new_author_family = members[new_author]["family"]
+    old_reviewer = old_roles["reviewer"]
+    if getattr(args, "reviewer", None) not in (None, "auto"):
+        new_reviewer = resolve_member_id(args.reviewer, team)
+        if new_reviewer != pm:
+            quota.check_available(new_reviewer, team=team)
+    else:
+        new_reviewer = None
+        if members[old_reviewer]["family"] != new_author_family and old_reviewer != new_author:
+            if old_reviewer == pm:
+                new_reviewer = old_reviewer
+            else:
+                try:
+                    quota.check_available(old_reviewer, team=team)
+                    new_reviewer = old_reviewer
+                except ValueError:
+                    new_reviewer = None
+        if new_reviewer is None:
+            for cand in team.get("review_candidates") or ():
+                if cand not in members or cand in (new_author, old_roles["author"]):
+                    continue
+                if members[cand]["family"] == new_author_family:
+                    continue
+                try:
+                    quota.check_available(cand, team=team)
+                except ValueError:
+                    continue
+                new_reviewer = cand
+                break
+        if new_reviewer is None:
+            raise ValueError("未找到可用的跨家族复核成员，请显式指定 --reviewer")
+    if members[new_reviewer]["family"] == new_author_family:
+        raise ValueError("交接后作者与复核必须跨家族")
+    gate.check_role(
+        new_author, new_reviewer, pm=pm, team=team,
+        task_kind=task_kind, task_profile=task_profile,
+    )
+    used_ids = {event.get("source_attempt_id") for event in card.get("handoff_history", [])}
+    task_attempts = [
+        r for r in snap["attempts"]
+        if r.get("task_id") == args.task_id and r.get("member") == old_roles["author"]
+    ]
+    source_id = next(
+        (r.get("attempt_id") for r in reversed(task_attempts)
+         if isinstance(r.get("attempt_id"), str) and r.get("attempt_id") and r.get("attempt_id") not in used_ids),
+        None,
+    )
+    if source_id is None:
+        seq = len(used_ids) + 1
+        while f"manual-{seq}" in used_ids:
+            seq += 1
+        source_id = f"manual-{seq}"
+    plan = {"source_attempt_id": source_id, "rework_type": "env", "strategy": "manual_handoff"}
+    reason = (args.reason or "manual_handoff").strip()
+    new_roles = {"pm": pm, "author": new_author, "reviewer": new_reviewer}
+    with budget._ledger_lock():
+        latest = budget.ledger_snapshot(task_id=args.task_id, read_only=True)
+        if latest != budget._filter_snapshot_by_task(snap, args.task_id):
+            raise ValueError("交接期间任务账本已变化")
+        updated = contract.handoff(
+            folder, card, None, plan, reason, auto_route.render_route,
+            roles_override=new_roles,
+        )
+    return dict(ok=True, task_id=args.task_id, route=None, handoff_history=updated["handoff_history"],
+                sha256=updated["sha256"], **updated["roles"])
+
+
+def _handoff(args, snap):
+    folder = ROOT / "tasks" / args.task_id
+    card = contract.read(folder)
+    if not card:
+        raise ValueError("交接需要任务契约")
+    if not card.get("route"):
+        return _manual_handoff(args, snap, folder, card)
+    route = card["route"]
+    if route["pm"] != resolve_active_pm():
+        raise ValueError("PM 身份已变化")
+    if any(r.get("task_id") == args.task_id and r.get("outcome") == "running" for r in snap["attempts"]):
+        raise ValueError("任务存在运行中尝试")
+    auto_route._check_author_history(args.task_id, card, route, snap)
+    plan = auto_route.rework_plan(args.task_id, snap, route)
+    if not plan or plan["member"] != route["author"] or plan["strategy"] == "warm_same_tier":
+        raise ValueError("仅允许当前主写环境、推理失败或熔断后交接")
+    team = load_team()
+    if plan["strategy"] == "escalate_tier":
+        plan = auto_route.rework_plan(args.task_id, snap, route, force_circuit=True)
+    author = None if args.author in (None, "auto") else resolve_member_id(args.author, team)
+    new = auto_route.select_route(route["task_kind"], route["task_profile"], "quality", route["risk"],
+                                  route["verifiability"], args.reviewer, ROOT, route["cwd"], delegate=True,
+                                  author=author, excluded=plan["excluded"], failed_member=plan["member"])
+    if new["pm"] != route["pm"]:
+        raise ValueError("PM 身份已变化")
+    reason = (args.reason or plan["rework_type"]).strip()
+    with budget._ledger_lock():
+        latest = budget.ledger_snapshot(task_id=args.task_id, read_only=True)
+        if latest != budget._filter_snapshot_by_task(snap, args.task_id):
+            raise ValueError("交接期间任务账本已变化")
+        updated = contract.handoff(folder, card, new, plan, reason, auto_route.render_route)
+    return dict(ok=True, task_id=args.task_id, route=new, handoff_history=updated["handoff_history"],
+                sha256=updated["sha256"], **updated["roles"])
 
 
 def run(args):
@@ -280,6 +461,8 @@ def run(args):
             allow_health_override=args.allow_health_override,
         )
     snap = budget.ledger_snapshot()
+    if args.action == "handoff":
+        return _handoff(args, snap)
     if args.action == "finish":
         identity = sessions.get_active_main()
         pm = resolve_active_pm(load_team())
@@ -314,4 +497,7 @@ def run(args):
                                  rework_type=getattr(args, "rework_type", None),
                                  source="pm.reject", require_match=True)
         snap = budget.ledger_snapshot()
-    return {"ok": True, "pm": resolve_active_pm(required=False), "tasks": board(snap, args.task_id)}
+    result = {"ok": True, "pm": resolve_active_pm(required=False), "tasks": board(snap, args.task_id)}
+    if args.action == "reject" and card and card.get("route"):
+        result["rework_plan"] = auto_route.rework_plan(args.task_id, snap, card["route"])
+    return result

@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -234,7 +235,7 @@ class AgyWorkerSplitTests(unittest.TestCase):
                     "provider": "agy",
                     "remaining_ratio": 0.68,
                     "window_label": "Gemini 周余 68%",
-                    "reset_at": "2026-12-29T02:32:17Z",
+                    "reset_at": "2099-12-29T02:32:17Z",
                 }
             }
             with patch.dict(os.environ, {
@@ -418,6 +419,97 @@ class AgyWorkerSplitTests(unittest.TestCase):
             shims_only_path = f"{shim_dir_1}:{shim_dir_2}"
             with patch.object(dispatch, "subprocess_env", return_value={"PATH": shims_only_path}):
                 self.assertIsNone(dispatch.resolve_bin("agy"))
+
+
+    def test_agy_rw_prompt_prefix_forbids_short_command_async_wakeup(self) -> None:
+        rendered = dispatch.apply_standard_prompt("agy_rw", "run tests", task_kind="code")
+        self.assertIn("WaitMsBeforeAsync=10000", rendered)
+        self.assertIn("严禁将短命令后台异步化触发跨 turn <SYSTEM_MESSAGE> 唤醒导致前缀缓存清零", rendered)
+
+    def test_agy_context_tokens_transcript_security_and_180k_rotation(self) -> None:
+        self.assertTrue(AgyAdapter.uses_parsed_context_tokens)
+        sid = "agy-ctx-sess-1"
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            transcript = (
+                fake_home / ".gemini" / "antigravity-cli" / "brain" / sid
+                / ".system_generated" / "logs" / "transcript.jsonl"
+            )
+            transcript.parent.mkdir(parents=True)
+            rows = [
+                json.dumps({"type": "USER", "input_tokens": 999_999}),
+                json.dumps({"type": "PLANNER_RESPONSE", "source": "MODEL", "input_tokens": 1200, "cache_read_tokens": 179_000}),
+                json.dumps({"type": "TOOL", "source": "SYSTEM", "input_tokens": 50}),
+            ]
+            transcript.write_text("\n".join(rows) + "\n", encoding="utf-8")
+            payload = json.dumps({
+                "conversation_id": sid,
+                "status": "SUCCESS",
+                "num_turns": 4,
+                "response": "done",
+                "usage": {"input_tokens": 500_000, "cache_read_tokens": 500_000, "output_tokens": 100},
+            })
+            with patch.object(Path, "home", return_value=fake_home):
+                parsed = sessions.parse_agy_output(payload)
+            self.assertEqual(parsed["context_tokens"], 180_200)
+            self.assertEqual(parsed["usage"]["input_tokens"], 500_000)
+
+            cwd = str(fake_home.resolve())
+            patch_unpaused_team(self, headless=True)
+            sessions.record_task_session(
+                "agy-rot-high", member="agy_rw", worker_member="agy_worker", protocol="agy",
+                mode="workspace-write", cwd=cwd, session_id=sid,
+                model="gemini-2.5-flash-medium", effort="medium",
+                usage=parsed["usage"], context_tokens=parsed["context_tokens"],
+            )
+            meta_high = {"model": "gemini-2.5-flash-medium", "effective_effort": "medium"}
+            selected = dispatch._select_dispatch_task_session(
+                "agy-rot-high", worker="agy_rw", worker_member="agy_worker", protocol="agy",
+                mode="workspace-write", cwd=cwd, meta=meta_high, task_kind="code",
+            )
+            self.assertIsNone(selected)
+            self.assertEqual(meta_high["session_rebuilt_reason"], "rw_session_usage_high")
+
+            target = fake_home / "secret.jsonl"
+            target.write_text(json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 777}) + "\n", encoding="utf-8")
+            transcript.unlink()
+            transcript.symlink_to(target)
+            with patch.object(Path, "home", return_value=fake_home):
+                parsed_sym = sessions.parse_agy_output(payload)
+            self.assertIsNone(parsed_sym["context_tokens"])
+
+            transcript.unlink()
+            os.mkfifo(transcript)
+            with patch.object(Path, "home", return_value=fake_home):
+                parsed_fifo = sessions.parse_agy_output(payload)
+            self.assertIsNone(parsed_fifo["context_tokens"])
+
+            single_turn = json.dumps({
+                "conversation_id": "agy-single-turn",
+                "status": "SUCCESS",
+                "num_turns": 1,
+                "response": "ok",
+                "usage": {"input_tokens": 3000, "cache_read_tokens": 2000, "output_tokens": 10},
+            })
+            with patch.object(Path, "home", return_value=fake_home):
+                parsed_single = sessions.parse_agy_output(single_turn)
+            self.assertEqual(parsed_single["context_tokens"], 5000)
+
+            ext_home = Path(tmp) / "ext_gemini"
+            ext_transcript = (
+                ext_home / "antigravity-cli" / "brain" / sid
+                / ".system_generated" / "logs" / "transcript.jsonl"
+            )
+            ext_transcript.parent.mkdir(parents=True)
+            ext_transcript.write_text(
+                json.dumps({"type": "PLANNER_RESPONSE", "input_tokens": 99999}) + "\n",
+                encoding="utf-8",
+            )
+            sym_home = Path(tmp) / "sym_home_agy"
+            sym_home.mkdir()
+            (sym_home / ".gemini").symlink_to(ext_home)
+            with patch.object(Path, "home", return_value=sym_home):
+                self.assertIsNone(sessions._read_agy_transcript_context_tokens(sid))
 
 
 if __name__ == "__main__":

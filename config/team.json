@@ -57,7 +57,8 @@
       "paused",
       "cooldown"
     ],
-    "forbid_caller_timeout_sec": true
+    "forbid_caller_timeout_sec": true,
+    "frozen_paths": []
   },
   "dispatch_limits": {
     "max_return_chars": 1500
@@ -187,7 +188,7 @@
       "gemini_pi": "【执行约束】先读完任务卡/材料，优先在有限轮次内产出最小可交付结果（初稿/结论/文件），再做必要核验；只用 pack-context 切片与定向读取，禁止全仓扫描或反复整读大文件；不要自动重试超时/失败任务；如遇工具或网络错误，保留当前会话并明确回报阻塞。仅使用本地文件与 Shell 工具，禁止调用内置网页搜索或代码执行等原生工具。",
       "agy_worker": "【执行约束】你运行在无头 agy --print 只读 plan 模式，仅使用内置 read_file 读取必要切片，严禁调用 Bash、命令行工具、任何文件修改/写入工具或外部 MCP 工具（含 agy-fast / mcp_* / call_mcp_tool）。",
       "agy_ro": "【执行约束】你运行在无头 agy --print 只读 plan 模式，仅使用内置 read_file 读取必要切片，严禁调用 Bash、命令行工具、任何文件修改/写入工具或外部 MCP 工具（含 agy-fast / mcp_* / call_mcp_tool）。",
-      "agy_rw": "【执行约束】你运行在无头 agy --print 模式，请直接使用内置基础文件与终端工具（read_file/view_file、edit_file/replace_file_content、write_file、grep_search、run_command）完成任务与测试，严禁调用任何外部 MCP 工具（含 agy-fast / mcp_* / call_mcp_tool），否则会触发无头 MCP 权限拦截。严禁在 run_command 中使用 BypassSandbox 或对工作区外目录执行破坏性 rm -f/rm -rf，删除与只读校验请分步执行。"
+      "agy_rw": "【执行约束】你运行在无头 agy --print 模式，请直接使用内置基础文件与终端工具（read_file/view_file、edit_file/replace_file_content、write_file、grep_search、run_command）完成任务与测试，严禁调用任何外部 MCP 工具（含 agy-fast / mcp_* / call_mcp_tool），否则会触发无头 MCP 权限拦截。严禁在 run_command 中使用 BypassSandbox 或对工作区外目录执行破坏性 rm -f/rm -rf，删除与只读校验请分步执行。短耗时命令（单测/语法检查/探针等 <=60s）务必同步等待完成（run_command 设 WaitMsBeforeAsync=10000 或单条命令串联），严禁将短命令后台异步化触发跨 turn <SYSTEM_MESSAGE> 唤醒导致前缀缓存清零。"
     },
     "complex_task_prefix": {
       "enabled": true,
@@ -208,9 +209,9 @@
       "exempt_prompts": [
         "仅回复 GEMINI_BRIDGE_OK"
       ],
-      "dedup_marker": "基于实际证据，从专业角度来评价，用你自己的话重述你认为我的目标是什么",
-      "read_write_prefix": "【协作标准要求】基于实际证据，从专业角度来评价，用你自己的话重述你认为我的目标是什么，以及我试图解决的问题是什么，并且帮我解决我的问题（严格控长：仅基于给定文件/切片落地修改，严禁全仓扫描无关文件；完成后仅汇报「改动清单｜实测命令与退出码｜遗留风险」，总输出控制在 600 字内）。\n\n",
-      "read_only_prefix": "【协作标准要求（只读审阅）】基于实际证据，从专业角度来评价，用你自己的话重述你认为我的目标是什么，以及我试图解决的问题是什么，并给出可直接执行的裁决方案或逐条修改清单（只读权限，严禁修改文件；每条缺陷须附复现命令/代码探针与实际输出，未实际验证的猜测与主观风格偏好一律不报；严格控长：无实质缺陷仅回复 APPROVE 及不超过 100 字依据，有缺陷仅列「位置｜问题｜复现与建议」且总输出控制在 600 字内，禁止复述背景或全文总结）。\n\n"
+      "dedup_marker": "基于实际证据，从专业角度独立评价我的需求",
+      "read_write_prefix": "【协作标准要求】基于实际证据，从专业角度独立评价我的需求。用你自己的话说明你认为我真正想达成的目标，以及我试图解决的核心问题。区分我的目标、我提出的解决方案和你自己的假设。检查我的前提是否成立，是否存在更好的解决方案。结合项目的长期原则、成功标准、已有能力和现实约束，给出有证据支持的判断。在已授权范围内自主推进，直到问题得到解决并完成验证。只有遇到需要我做价值判断、补充必要信息或授权的事项时，才让我参与（严格控长：仅基于给定文件/切片落地修改，严禁全仓扫描无关文件；完成后仅汇报「改动清单｜实测命令与退出码｜遗留风险」，总输出控制在 600 字内）。\n\n",
+      "read_only_prefix": "【协作标准要求（只读审阅）】基于实际证据，从专业角度独立评价我的需求。用你自己的话说明你认为我真正想达成的目标，以及我试图解决的核心问题。区分我的目标、我提出的解决方案和你自己的假设。检查我的前提是否成立，是否存在更好的解决方案。结合项目的长期原则、成功标准、已有能力和现实约束，给出有证据支持的判断，并给出可直接执行的裁决方案或逐条修改清单（只读权限，严禁修改文件；每条缺陷须附复现命令/代码探针与实际输出，未实际验证的猜测与风格挑刺一律不报；严格控长：无实质缺陷仅回复 APPROVE 及不超过 100 字依据，有缺陷仅列「位置｜问题｜复现与建议」且总输出控制在 600 字内，禁止复述背景或全文总结）。\n\n"
     }
   },
   "members": {
@@ -218,7 +219,21 @@
       "name": "Antigravity",
       "tier": "core",
       "channel": "Antigravity Desktop App（主会话 PM，不经 CLI 子进程派单）",
-      "family": "gemini"
+      "family": "gemini",
+      "capabilities": {
+        "cost_class": "sub_scarce",
+        "can_write_workspace": false,
+        "can_review": false,
+        "task_kinds": [],
+        "max_tier": "S",
+        "prior_scores": {
+          "default": 90,
+          "review": 90
+        },
+        "ro_channel": null,
+        "write_channel": null,
+        "review_channel": null
+      }
     },
     "claude": {
       "name": "Claude",
@@ -451,7 +466,34 @@
       "aliases": [
         "claude_code"
       ],
-      "supports_ro_bash_probe": true
+      "supports_ro_bash_probe": true,
+      "capabilities": {
+        "cost_class": "sub_ample",
+        "can_write_workspace": true,
+        "can_review": true,
+        "task_kinds": [
+          "research",
+          "planning",
+          "writing",
+          "doc_review",
+          "second_opinion",
+          "code",
+          "script"
+        ],
+        "max_tier": "S",
+        "prior_scores": {
+          "default": 94,
+          "review": 94,
+          "architecture": 97,
+          "development": 95,
+          "debug": 96,
+          "core_review": 97,
+          "document": 96
+        },
+        "ro_channel": "claude",
+        "write_channel": "claude",
+        "review_channel": "claude"
+      }
     },
     "codex": {
       "name": "Codex",
@@ -682,7 +724,34 @@
       "aliases": [
         "openai_codex"
       ],
-      "supports_ro_bash_probe": true
+      "supports_ro_bash_probe": true,
+      "capabilities": {
+        "cost_class": "sub_scarce",
+        "can_write_workspace": true,
+        "can_review": true,
+        "task_kinds": [
+          "research",
+          "planning",
+          "writing",
+          "doc_review",
+          "second_opinion",
+          "code",
+          "script"
+        ],
+        "max_tier": "S",
+        "prior_scores": {
+          "default": 96,
+          "review": 96,
+          "architecture": 99,
+          "development": 99,
+          "debug": 98,
+          "core_review": 99,
+          "code_review": 98
+        },
+        "ro_channel": "codex_ro",
+        "write_channel": "codex_rw",
+        "review_channel": "codex_ro"
+      }
     },
     "deepseek": {
       "name": "DeepSeek",
@@ -717,7 +786,7 @@
           "script": "low",
           "code": "low",
           "research": "low",
-          "planning": "high",
+          "planning": "low",
           "writing": "low",
           "novel_writing": "high",
           "doc_review": "low",
@@ -851,17 +920,17 @@
           "architecture": {
             "label": "架构",
             "model": "deepseek-reasoner",
-            "effort": "high"
+            "effort": "low"
           },
           "core_review": {
             "label": "核心与权限审核",
             "model": "deepseek-reasoner",
-            "effort": "high"
+            "effort": "low"
           },
           "decision": {
             "label": "重大决策",
             "model": "deepseek-reasoner",
-            "effort": "high"
+            "effort": "low"
           },
           "breakthrough": {
             "label": "攻关",
@@ -883,9 +952,34 @@
             "model": "deepseek-reasoner",
             "effort": "high"
           }
-        ]
+        ],
+        "risk_escalates_effort": false
       },
-      "supports_ro_bash_probe": true
+      "supports_ro_bash_probe": true,
+      "capabilities": {
+        "cost_class": "sub_ample",
+        "can_write_workspace": true,
+        "can_review": true,
+        "task_kinds": [
+          "research",
+          "planning",
+          "doc_review",
+          "second_opinion",
+          "code",
+          "script"
+        ],
+        "max_tier": "A",
+        "prior_scores": {
+          "default": 86,
+          "review": 92,
+          "development": 87,
+          "debug": 89,
+          "code_review": 92
+        },
+        "ro_channel": "deepseek_ro",
+        "write_channel": "deepseek_rw",
+        "review_channel": "deepseek_ro"
+      }
     },
     "google_flow": {
       "name": "Google Flow",
@@ -990,6 +1084,23 @@
             "output_count": 1
           }
         }
+      },
+      "capabilities": {
+        "cost_class": "sub_scarce",
+        "can_write_workspace": false,
+        "can_review": false,
+        "task_kinds": [
+          "image",
+          "video"
+        ],
+        "max_tier": "S",
+        "prior_scores": {
+          "default": 90,
+          "review": 90
+        },
+        "ro_channel": "google_flow",
+        "write_channel": null,
+        "review_channel": null
       }
     },
     "gemini_pi": {
@@ -1199,7 +1310,32 @@
       "aliases": [
         "pi"
       ],
-      "supports_ro_bash_probe": false
+      "supports_ro_bash_probe": false,
+      "capabilities": {
+        "cost_class": "sub_ample",
+        "can_write_workspace": true,
+        "can_review": false,
+        "task_kinds": [
+          "research",
+          "planning",
+          "writing",
+          "novel_writing",
+          "code",
+          "script"
+        ],
+        "max_tier": "A",
+        "prior_scores": {
+          "default": 85,
+          "review": 85,
+          "research": 97,
+          "writing": 96,
+          "document": 95,
+          "novel_writing": 98
+        },
+        "ro_channel": "gemini_pi",
+        "write_channel": "gemini_pi",
+        "review_channel": null
+      }
     },
     "aws_quick": {
       "name": "AWS Quick",
@@ -1414,7 +1550,32 @@
           }
         ]
       },
-      "supports_ro_bash_probe": false
+      "supports_ro_bash_probe": false,
+      "capabilities": {
+        "cost_class": "sub_ample",
+        "can_write_workspace": false,
+        "can_review": true,
+        "task_kinds": [
+          "research",
+          "planning",
+          "writing",
+          "novel_writing",
+          "doc_review",
+          "second_opinion"
+        ],
+        "max_tier": "S",
+        "prior_scores": {
+          "default": 90,
+          "review": 90,
+          "research": 99,
+          "planning": 97,
+          "technical_plan": 96,
+          "doc_review": 97
+        },
+        "ro_channel": "aws_quick",
+        "write_channel": null,
+        "review_channel": "aws_quick"
+      }
     },
     "grok": {
       "name": "Grok",
@@ -1422,7 +1583,7 @@
       "aliases": [
         "gork"
       ],
-      "channel": "grok -p --output-format stream-json（grok_ro 恒只读沙箱；grok_rw 工作区可写沙箱，固定 grok-3 / medium）",
+      "channel": "grok -p --output-format stream-json（grok_ro 恒只读沙箱；grok_rw 工作区可写沙箱，grok-3 按任务调档）",
       "family": "grok",
       "reviewer_families": [
         "gemini",
@@ -1441,7 +1602,10 @@
           "--permission-mode",
           "dontAsk",
           "--disallowed-tools",
-          "StrReplace,Delete,EditNotebook",
+          "StrReplace,Delete,EditNotebook,mcp__*",
+          "--disable-web-search",
+          "--no-subagents",
+          "--no-plan",
           "--no-memory",
           "-p"
         ],
@@ -1452,7 +1616,10 @@
             "--permission-mode",
             "dontAsk",
             "--disallowed-tools",
-            "StrReplace,Delete,EditNotebook",
+            "StrReplace,Delete,EditNotebook,mcp__*",
+            "--disable-web-search",
+            "--no-subagents",
+            "--no-plan",
             "--no-memory",
             "-p"
           ],
@@ -1461,166 +1628,133 @@
             "workspace",
             "--permission-mode",
             "bypassPermissions",
+            "--disallowed-tools",
+            "mcp__*",
+            "--disable-web-search",
+            "--no-subagents",
+            "--no-plan",
             "--no-memory",
             "-p"
           ]
         },
         "fixed_model": "grok-3",
-        "fixed_effort": "medium",
         "dynamic_model": false,
-        "dynamic_effort": false,
-        "always_emit_defaults": false,
+        "dynamic_effort": true,
+        "always_emit_defaults": true,
         "effort_levels": [
-          "medium"
+          "low",
+          "medium",
+          "high",
+          "xhigh"
         ],
         "worker_effort_levels": [
-          "medium"
+          "low",
+          "medium",
+          "high",
+          "xhigh"
         ],
-        "default_effort": "medium",
+        "default_effort": "high",
         "effort_by_task_kind": {
-          "code": "medium",
-          "script": "medium",
-          "research": "medium",
-          "planning": "medium",
-          "writing": "medium",
-          "novel_writing": "medium",
-          "doc_review": "medium",
-          "second_opinion": "medium"
+          "code": "high",
+          "script": "high",
+          "research": "high",
+          "planning": "high",
+          "writing": "high",
+          "novel_writing": "high",
+          "doc_review": "high",
+          "second_opinion": "high"
         },
         "pm_recommendation": {
           "model": "grok-3",
-          "effort": "medium"
+          "effort": "high"
         },
         "model_roles": {
-          "grok-3": "固定模型（256K / medium）"
+          "grok-3": "256K / 500K，按任务调档"
         },
         "session_binding": {
           "protocol": "grok"
         },
-        "task_profiles": {
-          "local": {
-            "label": "固定工作（本地脚本）",
-            "model": null,
-            "effort": null
-          },
+        "effort_flag": "--reasoning-effort",
+        "max_turns_by_mode": {
+          "read-only": 60,
+          "workspace-write": 100
+        },
+        "task_profile_default": {
+          "model": "grok-3",
+          "effort": "high"
+        },
+        "task_profile_overrides": {
           "copy": {
-            "label": "简单文案",
-            "model": "grok-3",
             "effort": "medium"
           },
           "extract": {
-            "label": "提取",
-            "model": "grok-3",
             "effort": "medium"
           },
           "classify": {
-            "label": "分类",
-            "model": "grok-3",
             "effort": "medium"
           },
           "organize": {
-            "label": "资料整理",
-            "model": "grok-3",
-            "effort": "medium"
-          },
-          "document": {
-            "label": "文档编写",
-            "model": "grok-3",
-            "effort": "medium"
-          },
-          "script": {
-            "label": "脚本",
-            "model": "grok-3",
-            "effort": "medium"
-          },
-          "simple_fix": {
-            "label": "简单修复",
-            "model": "grok-3",
-            "effort": "medium"
-          },
-          "research": {
-            "label": "调研",
-            "model": "grok-3",
             "effort": "medium"
           },
           "development": {
-            "label": "常规开发",
-            "model": "grok-3",
-            "effort": "medium"
-          },
-          "screenshot": {
-            "label": "截图识别",
-            "model": "grok-3",
-            "effort": "medium"
-          },
-          "reconstruction": {
-            "label": "界面还原",
-            "model": "grok-3",
-            "effort": "medium"
-          },
-          "design": {
-            "label": "设计",
-            "model": "grok-3",
-            "effort": "medium"
-          },
-          "visual_acceptance": {
-            "label": "复杂视觉验收",
-            "model": "grok-3",
-            "effort": "medium"
-          },
-          "requirements": {
-            "label": "需求分析",
-            "model": "grok-3",
-            "effort": "medium"
-          },
-          "technical_plan": {
-            "label": "技术方案",
-            "model": "grok-3",
-            "effort": "medium"
+            "effort": "high"
           },
           "code_review": {
-            "label": "代码审查",
-            "model": "grok-3",
-            "effort": "medium"
-          },
-          "debug": {
-            "label": "复杂调试",
-            "model": "grok-3",
-            "effort": "medium"
+            "effort": "high"
           },
           "cross_module": {
-            "label": "跨模块开发",
-            "model": "grok-3",
-            "effort": "medium"
+            "effort": "high"
           },
           "architecture": {
-            "label": "架构",
-            "model": "grok-3",
-            "effort": "medium"
+            "effort": "xhigh"
+          },
+          "debug": {
+            "effort": "high"
           },
           "core_review": {
-            "label": "核心与权限审核",
-            "model": "grok-3",
-            "effort": "medium"
+            "effort": "xhigh"
           },
           "decision": {
-            "label": "重大决策",
-            "model": "grok-3",
-            "effort": "medium"
+            "effort": "high"
           },
           "breakthrough": {
-            "label": "攻关",
-            "model": "grok-3",
-            "effort": "medium"
-          },
-          "doc_review": {
-            "label": "文档审核",
-            "model": "grok-3",
-            "effort": "medium"
+            "effort": "xhigh"
           }
+        },
+        "long_context_models": {
+          "grok-3": "grok-3"
         }
       },
-      "supports_ro_bash_probe": true
+      "supports_ro_bash_probe": true,
+      "capabilities": {
+        "cost_class": "sub_ample",
+        "can_write_workspace": true,
+        "can_review": true,
+        "task_kinds": [
+          "research",
+          "planning",
+          "writing",
+          "novel_writing",
+          "doc_review",
+          "second_opinion",
+          "code",
+          "script"
+        ],
+        "max_tier": "S",
+        "prior_scores": {
+          "default": 91,
+          "review": 96,
+          "architecture": 92,
+          "development": 92,
+          "debug": 96,
+          "core_review": 95,
+          "code_review": 96,
+          "research": 75
+        },
+        "ro_channel": "grok_ro",
+        "write_channel": "grok_rw",
+        "review_channel": "grok_ro"
+      }
     },
     "doubao": {
       "name": "Doubao",
@@ -1861,7 +1995,33 @@
           }
         ]
       },
-      "supports_ro_bash_probe": true
+      "supports_ro_bash_probe": true,
+      "capabilities": {
+        "cost_class": "sub_ample",
+        "can_write_workspace": true,
+        "can_review": true,
+        "task_kinds": [
+          "research",
+          "planning",
+          "writing",
+          "novel_writing",
+          "doc_review",
+          "second_opinion",
+          "code",
+          "script"
+        ],
+        "max_tier": "A",
+        "prior_scores": {
+          "default": 84,
+          "review": 84,
+          "research": 86,
+          "writing": 88,
+          "code": 82
+        },
+        "ro_channel": "doubao_ro",
+        "write_channel": "doubao_rw",
+        "review_channel": "doubao_ro"
+      }
     },
     "codebuddy": {
       "name": "CodeBuddy",
@@ -1887,6 +2047,9 @@
           "plan",
           "--disallowedTools",
           "Write,Edit,MultiEdit,NotebookEdit",
+          "--strict-mcp-config",
+          "--tools",
+          "Read,Grep,Glob",
           "-p"
         ],
         "variants": {
@@ -1895,11 +2058,17 @@
             "plan",
             "--disallowedTools",
             "Write,Edit,MultiEdit,NotebookEdit",
+            "--strict-mcp-config",
+            "--tools",
+            "Read,Grep,Glob",
             "-p"
           ],
           "codebuddy_rw": [
             "--permission-mode",
             "acceptEdits",
+            "--strict-mcp-config",
+            "--tools",
+            "Read,Grep,Glob,Bash,Edit,Write",
             "-p"
           ]
         },
@@ -2058,7 +2227,33 @@
           }
         }
       },
-      "supports_ro_bash_probe": true
+      "supports_ro_bash_probe": false,
+      "capabilities": {
+        "cost_class": "free",
+        "can_write_workspace": true,
+        "can_review": false,
+        "task_kinds": [
+          "research",
+          "writing",
+          "code",
+          "script"
+        ],
+        "max_tier": "B",
+        "prior_scores": {
+          "default": 78,
+          "review": 78,
+          "script": 94,
+          "simple_fix": 91,
+          "copy": 90,
+          "extract": 94,
+          "classify": 93,
+          "organize": 92,
+          "research": 58
+        },
+        "ro_channel": "codebuddy_ro",
+        "write_channel": "codebuddy_rw",
+        "review_channel": null
+      }
     },
     "agy_worker": {
       "name": "AGY",
@@ -2315,7 +2510,37 @@
           }
         ]
       },
-      "supports_ro_bash_probe": false
+      "supports_ro_bash_probe": false,
+      "capabilities": {
+        "cost_class": "sub_scarce",
+        "can_write_workspace": true,
+        "can_review": true,
+        "task_kinds": [
+          "research",
+          "planning",
+          "writing",
+          "novel_writing",
+          "doc_review",
+          "second_opinion",
+          "code",
+          "script"
+        ],
+        "max_tier": "S",
+        "prior_scores": {
+          "default": 94,
+          "review": 94,
+          "architecture": 97,
+          "development": 95,
+          "debug": 97,
+          "core_review": 97,
+          "design": 98,
+          "reconstruction": 97,
+          "visual_acceptance": 98
+        },
+        "ro_channel": "agy_ro",
+        "write_channel": "agy_rw",
+        "review_channel": "agy_ro"
+      }
     },
     "chatgpt_web": {
       "name": "ChatGPT Web",
@@ -2345,22 +2570,16 @@
         },
         "default_effort": "medium",
         "effort_levels": [
-          "low",
           "medium",
           "high",
           "xhigh",
           "max"
         ],
         "worker_effort_levels": [
-          "low",
           "medium",
           "high"
         ],
         "ui_effort_map": {
-          "low": {
-            "tick": 0,
-            "label": "Light"
-          },
           "medium": {
             "tick": 1,
             "label": "Medium"
@@ -2401,7 +2620,7 @@
           "image_draft": {
             "label": "快速草图与风格试探",
             "model": "gpt-5",
-            "effort": "low"
+            "effort": "medium"
           },
           "video_fallback": {
             "label": "视频备选",
@@ -2410,7 +2629,74 @@
           }
         }
       },
-      "quota_source": "codex"
+      "quota_source": "codex",
+      "capabilities": {
+        "cost_class": "sub_scarce",
+        "can_write_workspace": false,
+        "can_review": false,
+        "task_kinds": [
+          "image",
+          "video"
+        ],
+        "max_tier": "S",
+        "prior_scores": {
+          "default": 90,
+          "review": 90
+        },
+        "ro_channel": "chatgpt_web",
+        "write_channel": null,
+        "review_channel": null
+      }
+    }
+  },
+  "routing_policy": {
+    "weights": {
+      "economy": {
+        "quality": 0.3,
+        "roi": 0.47,
+        "quota": 0.2,
+        "tools": 0.03
+      },
+      "quality": {
+        "quality": 0.9,
+        "roi": 0.02,
+        "quota": 0.01,
+        "tools": 0.07
+      }
+    },
+    "bayesian_prior_k": 5,
+    "rework_cost_multiplier": 2.44,
+    "window_days": 30,
+    "profile_min_tier": {
+      "architecture": "S",
+      "core_review": "S",
+      "decision": "S",
+      "breakthrough": "S",
+      "development": "A",
+      "cross_module": "A",
+      "debug": "A",
+      "technical_plan": "A",
+      "requirements": "A",
+      "code_review": "A",
+      "doc_review": "A",
+      "visual_acceptance": "A",
+      "design": "A",
+      "reconstruction": "A",
+      "research": "B",
+      "document": "B",
+      "simple_fix": "B",
+      "script": "B",
+      "copy": "C",
+      "extract": "C",
+      "classify": "C",
+      "organize": "C",
+      "screenshot": "C"
+    },
+    "base_cost": {
+      "free": 0.35,
+      "sub_ample": 0.85,
+      "sub_scarce": 1.35,
+      "payg": 1.8
     }
   }
 }

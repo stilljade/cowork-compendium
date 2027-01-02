@@ -63,9 +63,7 @@ def snapshot(root):
     body = files['AGENTS.md'].strip() + '\n\n## 0.' + core.rstrip()
     require(BEGIN not in body and END not in body, '规则中不能嵌套入口标记')
     fingerprint = hashlib.sha256(json.dumps(files, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-    overview = [line for line in core.splitlines()
-                if line.startswith(('**禁令**', '1. **先判模式', '2. **入口选择', '3. **主写和复核'))]
-    excerpt = files['AGENTS.md'].strip() + '\n\n' + '\n'.join(overview)
+    excerpt = files['AGENTS.md'].strip() + f'\n\n操作细节见 `{SKILL}`。'
     return dict(version=fingerprint, excerpt=excerpt, root=str(root), sources=list(files), mapping=mapping,
                 direct=direct, body=body, members=team['members'])
 
@@ -82,19 +80,11 @@ def render(snap, entries):
     known = [entry_info(snap, entry) for entry in entries if entry in snap['mapping']]
     require(known, '该客户端没有已登记入口')
     labels = '、'.join(f"{r['entry']} → {r['pm']}" for r in known)
-    if any(k in entries for k in ('agy', 'antigravity')):
-        labels += '。桌面端用 antigravity，独立命令行用 agy，不混用。'
     command = shlex.quote(str(root / 'tools/workflow_entry.py'))
-    cli = shlex.quote(str(root / 'manage.py'))
     return '\n'.join([
-        BEGIN, '## 共事录中台工作流',
-        '规则版本 CW-' + snap['version'][:16], '入口映射 ' + labels,
-        '只在中台及其受管项目任务中应用。日常聊天不触发派单。作为已派单成员时只执行本单，禁止抢占主会话、另建卡或再次派单。',
-        '主会话接到新任务、恢复会话、切换项目或准备派单及验收前，先按实际客户端读取最新规则。只读核查不替换活动 PM。',
-        f'跨目录执行 `python3 -B {command} show`，根据实际入口选取对应映射。读取失败时停止中台写操作与派单，报告错误。版本变化立即以最新输出为准，无须用户提醒。',
-        '署名、视觉资产、账号保护、提交与对外授权的本地约束保留。不要自行恢复旧名单、固定分工或过期的操作步骤。',
-        f'中台根目录为 `{root}`，完整规则取自该处的 `AGENTS.md` 和 `{SKILL}`。下列 manage.py 均指 `python3 -B {cli}`。以实际入口登记、回读状态并执行 pm decide 后再分工，不把其他会话的 PM 当成本会话。',
-        '以下为自动同步的开工摘要，后续更新以实时命令输出和机器规则为准。禁止主动设置派单时限。',
+        BEGIN,
+        '规则版本 CW-' + snap['version'][:16] + ' · 入口映射 ' + labels,
+        f'跨目录执行 `python3 -B {command} show --entry <实际入口>`。',
         snap['excerpt'], END,
     ])
 

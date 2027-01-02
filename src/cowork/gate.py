@@ -12,7 +12,7 @@ from typing import Any
 
 from .config import ROOT, load_team, resolve_active_pm, resolve_main_cli, resolve_member_id
 from .taxonomy import TaskGroup, known_kinds
-from . import budget, contract
+from . import budget, contract, quota, routing_engine
 
 logger = logging.getLogger("cowork.gate")
 
@@ -150,15 +150,19 @@ def check_role(
     fallback_evidence: str | Path | None = None,
     team: dict[str, Any] | None = None,
     *,
+    task_kind: str | None = None,
+    task_profile: str | None = None,
     main_cli: str | None = None,
     main_session_id: str | None = None,
 ) -> dict[str, Any]:
     team = load_team() if team is None else team
     entry = resolve_main_cli(main_cli, main_session_id)
-    return _check_role(author, reviewer, pm, fallback_reason, fallback_evidence, team, entry)
+    return _check_role(author, reviewer, pm, fallback_reason, fallback_evidence, team, entry,
+                       task_kind=task_kind, task_profile=task_profile)
 
 
-def _check_role(author, reviewer, pm, fallback_reason, fallback_evidence, team, entry):
+def _check_role(author, reviewer, pm, fallback_reason, fallback_evidence, team, entry, *,
+                task_kind=None, task_profile=None):
     from . import quota as _quota
 
     members = team["members"]
@@ -192,6 +196,14 @@ def _check_role(author, reviewer, pm, fallback_reason, fallback_evidence, team, 
     allowed = members[author].get("reviewer_families")
     if allowed is not None and members[reviewer]["family"] not in allowed:
         raise ValueError(f"reviewer family not allowed for {author}")
+    profile = None if task_profile == "local" else task_profile
+    routing_engine.require_capability(team, reviewer, task_kind, profile, reviewer=True)
+    if task_profile == "local":
+        raise ValueError("固定工作请使用本地脚本 local_script，不派模型")
+    if author != active_pm:
+        author_profile = profile if profile is not None else routing_engine.default_profile_for_kind(task_kind)
+        if author_profile is not None:
+            routing_engine.require_capability(team, author, task_kind, author_profile)
     return {"ok": True, "author": author, "reviewer": reviewer, "pm": active_pm}
 
 
@@ -200,6 +212,7 @@ def check_skip_member(
     team: dict[str, Any] | None = None,
     *,
     quota_path: str | Path | None = None,
+    quota_cache_path: str | Path | None = None,
     now: Any = None,
 ) -> dict[str, Any]:
     """Allow skipping/not scheduling a member ONLY when paused or in active cooldown."""
@@ -209,8 +222,13 @@ def check_skip_member(
     canonical = resolve_member_id(member, resolved_team)
     policies = resolved_team.get("policies") or {}
     allowed_states = tuple(policies.get("skip_member_only_when") or ("paused", "cooldown"))
+    if "cooldown" in allowed_states and "exhausted" not in allowed_states:
+        allowed_states = (*allowed_states, "exhausted")
     path_arg = Path(quota_path) if quota_path is not None else None
-    avail = _quota.member_availability(resolved_team, path=path_arg, now=now).get(canonical)
+    cache_arg = Path(quota_cache_path) if quota_cache_path is not None else None
+    avail = _quota.member_availability(
+        resolved_team, path=path_arg, quota_cache_path=cache_arg, now=now,
+    ).get(canonical)
     state = (avail or {}).get("state") or "available"
     if state not in allowed_states:
         raise ValueError(
@@ -322,6 +340,79 @@ def _review_verdict(path: Path) -> str:
     return approved
 
 
+_COUNCIL_HEADING = "## 合议要求"
+_COUNCIL_LINE = re.compile(r"^至少 ([1-9]\d*) 席跨家族独立复核。原因：(.+)。$")
+
+
+def _parse_brief_council(text: str) -> dict[str, Any] | None:
+    lines = text.splitlines()
+    indexes = [idx for idx, line in enumerate(lines) if line.strip() == _COUNCIL_HEADING]
+    if not indexes:
+        return None
+    if len(indexes) != 1:
+        raise GateInputError("brief.md council requirement is malformed")
+    body = []
+    for line in lines[indexes[0] + 1:]:
+        if line.startswith("## "):
+            break
+        if line.strip():
+            body.append(line.strip())
+    if len(body) != 1:
+        raise GateInputError("brief.md council requirement is malformed")
+    match = _COUNCIL_LINE.match(body[0])
+    if match is None:
+        raise GateInputError("brief.md council requirement is malformed")
+    return dict(required=True, min_seats=int(match.group(1)), reason=match.group(2))
+
+
+def _brief_council(folder: Path) -> dict[str, Any] | None:
+    brief = folder / "brief.md"
+    if not evidence(brief):
+        return None
+    try:
+        return _parse_brief_council(brief.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError) as exc:
+        raise GateInputError("could not read brief.md") from exc
+
+
+def _consumed_review_ids(acceptances: list[dict[str, Any]]) -> set[str]:
+    return budget.consumed_review_ids(acceptances)
+
+
+def _council_evidence(entries: list[str] | tuple[str, ...], author: str,
+                      reviewer: str, pm: str, team: dict[str, Any], *,
+                      task_kind: str, task_profile: str | None = None,
+                      main_cli: str | None = None, main_session_id: str | None = None) -> list[tuple[str, Path]]:
+    if not isinstance(entries, (list, tuple)):
+        raise GateInputError("council_reviews must be a list or tuple of MEMBER:PATH entries")
+    members = team["members"]
+    families = {members[author]["family"], members[reviewer]["family"]}
+    reviews = []
+    for entry in entries:
+        member, sep, path = entry.partition(":") if isinstance(entry, str) else ("", "", "")
+        if not sep or not member.strip() or not path.strip():
+            raise GateInputError("council review must use MEMBER:PATH")
+        try:
+            member = resolve_member_id(member.strip(), team)
+        except ValueError as exc:
+            raise GateInputError(str(exc)) from exc
+        if quota.is_member_paused(member, team, active_pm=pm)[0]:
+            raise GateInputError(f"council reviewer {member} is paused")
+        family = members[member]["family"]
+        if family in families:
+            raise GateInputError(f"same-family council review forbidden: {member}")
+        if member == pm:
+            raise GateInputError(f"council reviewer {member} cannot be the active PM")
+        try:
+            check_role(author, member, pm, team=team, task_kind=task_kind, task_profile=task_profile,
+                       main_cli=main_cli, main_session_id=main_session_id)
+        except ValueError as exc:
+            raise GateInputError(str(exc)) from exc
+        families.add(family)
+        reviews.append((member, Path(path)))
+    return reviews
+
+
 def _check_registered_card(folder, key):
     if key and Path(key).name == key:
         registered = ROOT / "tasks" / key
@@ -330,7 +421,8 @@ def _check_registered_card(folder, key):
             raise GateInputError("registered contract.json required")
 
 
-def _bind_review(folder, task_id, attempt_id, reviewer_attempt_id, author, reviewer, kind, digest, strict):
+def _bind_review(folder, task_id, attempt_id, reviewer_attempt_id, author, reviewer, kind, digest, strict,
+                 exclude=None):
     snapshot = budget.ledger_snapshot(read_only=True)
     rows = snapshot["attempts"]
     source = next((r for r in rows if r.get("attempt_id") == attempt_id), None)
@@ -347,7 +439,9 @@ def _bind_review(folder, task_id, attempt_id, reviewer_attempt_id, author, revie
     author_end_ts = budget._parse_event_ts(source.get("finish_ts") or source.get("ts"))
     if source.get("finish_seq") is None or author_end_ts is None:
         raise GateInputError("missing author completion evidence")
-    consumed = budget.consumed_review_ids(snapshot["acceptances"])
+    consumed = _consumed_review_ids(snapshot["acceptances"])
+    if exclude:
+        consumed.update(exclude)
     latest = None
     selected = None
     for row in rows:
@@ -487,6 +581,7 @@ def _check_delivery_impl(
     attempt_id: str | None = None,
     reviewer_attempt_id: str | None = None,
     delivery_files=None,
+    council_reviews: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
     team = load_team() if team is None else team
     if not nonempty(task_kind) or task_kind not in get_kinds():
@@ -505,7 +600,14 @@ def _check_delivery_impl(
             if task_id not in (None, card["task_id"]) or task_kind != card["task_kind"] or not attempt_id:
                 raise GateInputError("contract.json task mismatch, matching attempt_id required")
             task_id = card["task_id"]
+        declared = _brief_council(folder)
+        if declared is not None and card is None:
+            raise GateInputError("brief.md council requirement requires contract.json")
+        if card is not None and declared != card.get("council"):
+            raise GateInputError("brief.md council requirement mismatch")
+        task_profile = (card.get("task_profile") or (card.get("route") or {}).get("task_profile")) if card else None
         result = check_role(author, reviewer, pm, fallback_reason, fallback_evidence, team,
+                            task_kind=task_kind, task_profile=task_profile,
                             main_cli=main_cli, main_session_id=main_session_id)
         if card and any(result[key] != value for key, value in card["roles"].items()):
             raise GateInputError("contract.json role mismatch")
@@ -518,6 +620,13 @@ def _check_delivery_impl(
             raise GateInputError(str(exc)) from exc
         raise
     author, reviewer = result["author"], result["reviewer"]
+    extra_reviews = [] if council_reviews is None else _council_evidence(
+        council_reviews, author, reviewer, result["pm"], team, task_kind=task_kind, task_profile=task_profile,
+        main_cli=main_cli, main_session_id=main_session_id)
+    council_seats = [reviewer, *(member for member, _ in extra_reviews)]
+    council = (card.get("council") if card else None) or declared
+    if council and len(council_seats) < council["min_seats"]:
+        raise GateInputError(f"council requires at least {council['min_seats']} seats, got {len(council_seats)}")
     try:
         files = (
             ("brief", Path(task_dir) / "brief.md"),
@@ -531,6 +640,7 @@ def _check_delivery_impl(
     thread = Path(task_dir) / "thread.md"
     if thread.is_symlink() or thread.exists():
         files += (("thread", thread),)
+    files += tuple((f"council review file for {member}", path) for member, path in extra_reviews)
     for label, path in files:
         if not evidence(path):
             raise GateInputError(label + " must be a nonempty regular non-symlink file")
@@ -543,6 +653,8 @@ def _check_delivery_impl(
             if same_file:
                 raise GateInputError(label + " and " + other_label + " must be different files")
     _review_verdict(Path(review_file))
+    for _, path in extra_reviews:
+        _review_verdict(path)
     from .annotation_guard import check_files
 
     credentials = [path for _, path in files]
@@ -588,11 +700,22 @@ def _check_delivery_impl(
         except (OSError, RuntimeError, TypeError, ValueError) as exc:
             raise GateInputError(f"verification evidence rejected: {exc}") from exc
         _check_verification(data)
+    council_reviewer_attempt_ids = []
     if attempt_id is not None or reviewer_attempt_id is not None:
         strict = reviewer_attempt_id is not None or bool(card and card["review"]["strict_version_binding"])
         reviewer_attempt_id = _bind_review(folder, task_id, attempt_id, reviewer_attempt_id,
                                            author, reviewer, task_kind, digest, strict)
-    return dict(result, reviewer_attempt_id=reviewer_attempt_id, delivery_sha256=digest)
+        if strict:
+            bound = {reviewer_attempt_id} if reviewer_attempt_id else set()
+            for member, _ in extra_reviews:
+                council_attempt_id = _bind_review(folder, task_id, attempt_id, None,
+                                                  author, member, task_kind, digest, True, exclude=bound)
+                if not council_attempt_id or council_attempt_id in bound:
+                    raise GateInputError("missing independent read-only reviewer attempt")
+                bound.add(council_attempt_id)
+                council_reviewer_attempt_ids.append(council_attempt_id)
+    return dict(result, reviewer_attempt_id=reviewer_attempt_id, delivery_sha256=digest,
+                council_seats=council_seats, council_reviewer_attempt_ids=council_reviewer_attempt_ids)
 
 
 def _record_acceptance(args, kwargs, outcome: str, reason: str | None) -> None:
@@ -606,11 +729,15 @@ def _record_acceptance(args, kwargs, outcome: str, reason: str | None) -> None:
         return
     if task_kind not in get_kinds():
         return
+    council_ids = None
     try:
         task_dir = kwargs.get("task_dir") or (args[0] if args else None)
         task_id = kwargs.get("task_id")
         if task_id is None and task_dir and kwargs.get("attempt_id") is None:
             task_id = Path(task_dir).resolve().name
+        raw_council = kwargs.get("council_reviewer_attempt_ids")
+        if isinstance(raw_council, (list, tuple)):
+            council_ids = [item for item in raw_council if isinstance(item, str) and item] or None
         budget.record_acceptance(
             member=author,
             task_kind=task_kind,
@@ -622,21 +749,27 @@ def _record_acceptance(args, kwargs, outcome: str, reason: str | None) -> None:
             task_id=task_id,
             attempt_id=kwargs.get("attempt_id"),
             reviewer_attempt_id=kwargs.get("reviewer_attempt_id"),
+            council_reviewer_attempt_ids=council_ids,
             delivery_sha256=kwargs.get("delivery_sha256"),
             require_match=kwargs.get("attempt_id") is not None,
         )
     except Exception as exc:
-        if outcome == "passed" and kwargs.get("attempt_id") is not None:
+        if outcome == "passed" and (
+            kwargs.get("attempt_id") is not None
+            or kwargs.get("reviewer_attempt_id") is not None
+            or bool(council_ids)
+        ):
             if isinstance(exc, ValueError):
                 raise GateInputError(str(exc)) from exc
             raise
         logger.warning("acceptance record failed author=%s task_kind=%s err=%s", author, task_kind, exc)
 
 
-def check_delivery(*args, reviewer_attempt_id: str | None = None, dry_run: bool = False, **kwargs):
+def check_delivery(*args, reviewer_attempt_id: str | None = None, dry_run: bool = False,
+                   council_reviews: list[str] | tuple[str, ...] | None = None, **kwargs):
     kwargs["reviewer_attempt_id"] = reviewer_attempt_id
     try:
-        result = _check_delivery_impl(*args, **kwargs)
+        result = _check_delivery_impl(*args, council_reviews=council_reviews, **kwargs)
     except (GateInputError, TypeError):
         raise
     except Exception as exc:

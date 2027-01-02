@@ -15,7 +15,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from cowork import browser_policy, cli, config, dispatch, gate, monitor, sessions
+from cowork import cli, config, dispatch, gate, monitor, sessions
 from cowork.adapters import get_adapter
 from cowork.taxonomy import (
     LLM_TASK_KINDS,
@@ -63,7 +63,7 @@ class GrokConfigAndGateTests(unittest.TestCase):
         self.assertEqual(member["aliases"], ["gork"])
         self.assertEqual(
             member["channel"],
-            "grok -p --output-format stream-json（grok_ro 恒只读沙箱；grok_rw 工作区可写沙箱，固定 grok-3 / medium）",
+            "grok -p --output-format stream-json（grok_ro 恒只读沙箱；grok_rw 工作区可写沙箱，grok-3 按任务调档）",
         )
         self.assertEqual(member["family"], "grok")
         self.assertEqual(
@@ -75,37 +75,34 @@ class GrokConfigAndGateTests(unittest.TestCase):
         ro_args = [
             "--sandbox", "read-only",
             "--permission-mode", "dontAsk",
-            "--disallowed-tools", "StrReplace,Delete,EditNotebook",
+            "--disallowed-tools", "StrReplace,Delete,EditNotebook,mcp__*",
+            "--disable-web-search", "--no-subagents", "--no-plan",
             "--no-memory", "-p",
         ]
         rw_args = [
             "--sandbox", "workspace",
             "--permission-mode", "bypassPermissions",
+            "--disallowed-tools", "mcp__*",
+            "--disable-web-search", "--no-subagents", "--no-plan",
             "--no-memory", "-p",
         ]
         self.assertEqual(cli_cfg["base_args"], ro_args)
         self.assertEqual(cli_cfg["variants"]["grok_ro"], ro_args)
         self.assertEqual(cli_cfg["variants"]["grok_rw"], rw_args)
         self.assertEqual(cli_cfg["fixed_model"], "grok-3")
-        self.assertEqual(cli_cfg["fixed_effort"], "medium")
         self.assertFalse(cli_cfg["dynamic_model"])
-        self.assertFalse(cli_cfg["dynamic_effort"])
-        self.assertFalse(cli_cfg["always_emit_defaults"])
-        self.assertEqual(cli_cfg["effort_levels"], ["medium"])
-        self.assertEqual(cli_cfg["worker_effort_levels"], ["medium"])
-        self.assertEqual(cli_cfg["default_effort"], "medium")
+        self.assertTrue(cli_cfg["dynamic_effort"])
+        self.assertEqual(cli_cfg["effort_levels"], ["low", "medium", "high", "xhigh"])
+        self.assertEqual(cli_cfg["worker_effort_levels"], ["low", "medium", "high", "xhigh"])
+        self.assertEqual(cli_cfg["default_effort"], "high")
         expected_kinds = (
             "code", "script", "research", "planning",
             "writing", "novel_writing", "doc_review", "second_opinion",
         )
         self.assertEqual(set(cli_cfg["effort_by_task_kind"]), set(expected_kinds))
-        self.assertTrue(all(v == "medium" for v in cli_cfg["effort_by_task_kind"].values()))
-        self.assertEqual(
-            cli_cfg["pm_recommendation"], {"model": "grok-3", "effort": "medium"}
-        )
-        self.assertEqual(
-            cli_cfg["model_roles"], {"grok-3": "固定模型（256K / medium）"}
-        )
+        self.assertTrue(all(v in {"low", "medium", "high", "xhigh"} for v in cli_cfg["effort_by_task_kind"].values()))
+        self.assertEqual(cli_cfg["pm_recommendation"]["model"], "grok-3")
+        self.assertIn("grok-3", cli_cfg["model_roles"])
         self.assertEqual(cli_cfg["session_binding"], {"protocol": "grok"})
         profiles = cli_cfg["task_profiles"]
         self.assertEqual(len(profiles), 24)
@@ -116,7 +113,7 @@ class GrokConfigAndGateTests(unittest.TestCase):
                 continue
             with self.subTest(profile=key):
                 self.assertEqual(row["model"], "grok-3")
-                self.assertEqual(row["effort"], "medium")
+                self.assertIn(row["effort"], {"low", "medium", "high", "xhigh"})
 
         self.assertEqual(team["pm_by_main_cli"]["grok"], "grok")
         self.assertIn("grok", team["review_candidates"])
@@ -134,14 +131,10 @@ class GrokConfigAndGateTests(unittest.TestCase):
         cap = get_model_capability("grok-3")
         self.assertEqual(cap.label, "Grok 3")
         self.assertTrue(cap.reasoning)
-        self.assertEqual(cap.supported_effort_levels, ("medium",))
-        self.assertEqual(cap.context_window, 256000)
+        self.assertEqual(cap.supported_effort_levels, ("low", "medium", "high", "xhigh"))
+        self.assertEqual(cap.context_window, 500000)
         self.assertIsNone(cap.max_output_tokens)
         self.assertEqual(cap.supported_task_kinds, LLM_TASK_KINDS)
-        self.assertEqual(
-            cap.source,
-            "~/.grok/agent-host/models_cache.json (grok-3, 256k, fixed medium)",
-        )
 
         specs = dispatch._cli_specs(team)
         self.assertEqual(sessions.protocol_for(specs["grok"]), "grok")
@@ -155,7 +148,10 @@ class GrokConfigAndGateTests(unittest.TestCase):
         self.assertEqual(config.resolve_member_id("grok_ro"), "grok")
         self.assertEqual(config.resolve_member_id("grok_rw"), "grok")
         self.assertEqual(config.resolve_member_id("gork"), "grok")
-        for other in ("gemini_pi", "codex", "deepseek", "aws_quick"):
+        with self.assertRaisesRegex(ValueError, "can_review=false"):
+            gate.check_role("grok", "gemini_pi")
+        self.assertTrue(gate.check_role("gemini_pi", "grok")["ok"])
+        for other in ("codex", "deepseek", "aws_quick"):
             with self.subTest(author="grok", reviewer=other):
                 result = gate.check_role("grok", other)
                 self.assertTrue(result["ok"])
@@ -189,49 +185,40 @@ class GrokAdapterTests(unittest.TestCase):
         )
         self.assertEqual(ro_cmd[0], "/fake/grok")
         self.assertEqual(
-            ro_cmd,
+            ro_cmd[:11],
             [
                 "/fake/grok",
                 "--sandbox", "read-only",
                 "--permission-mode", "dontAsk",
-                "--disallowed-tools", "StrReplace,Delete,EditNotebook",
+                "--disallowed-tools", "StrReplace,Delete,EditNotebook,mcp__*",
+                "--disable-web-search", "--no-subagents", "--no-plan",
                 "--no-memory",
-                "--output-format", "stream-json",
-                "-p",
-                "prompt",
             ],
         )
+        self.assertEqual(ro_cmd[-2:], ["-p", "prompt"])
         self.assertEqual(ro_meta["model"], "grok-3")
-        self.assertEqual(ro_meta["effort"], "medium")
-        self.assertEqual(ro_meta["effective_effort"], "medium")
 
         rw_cmd, rw_meta = self.build(
             "grok_rw", task_kind="code", task_profile="development",
         )
         self.assertEqual(
-            rw_cmd,
+            rw_cmd[:11],
             [
                 "/fake/grok",
                 "--sandbox", "workspace",
                 "--permission-mode", "bypassPermissions",
+                "--disallowed-tools", "mcp__*",
+                "--disable-web-search", "--no-subagents", "--no-plan",
                 "--no-memory",
-                "--output-format", "stream-json",
-                "-p",
-                "prompt",
             ],
         )
+        self.assertEqual(rw_cmd[-2:], ["-p", "prompt"])
         self.assertEqual(rw_meta["model"], "grok-3")
-        self.assertEqual(rw_meta["effort"], "medium")
-        self.assertNotIn("--disallowed-tools", rw_cmd)
 
         for command in (ro_cmd, rw_cmd):
             self.assertEqual(command.count("--output-format"), 1)
             self.assertEqual(command.count("-p"), 1)
             self.assertEqual(command[-2:], ["-p", "prompt"])
-            self.assertNotIn("--model", command)
-            for forbidden in ("--reasoning-effort", "--effort", "--thinking"):
-                self.assertNotIn(forbidden, command)
-                self.assertFalse(any(token.startswith(forbidden + "=") for token in command))
 
     def test_explicit_model_effort_and_attach_paths_rejected(self):
         with self.assertRaises(ValueError):
@@ -267,7 +254,6 @@ class GrokAdapterTests(unittest.TestCase):
             "grok_ro", "prompt", "/fake/grok",
             spec=spec, task_kind="research",
         )
-        self.assertNotIn("--model", command)
         self.assertEqual(meta["model"], "grok-3")
 
     def test_resume_and_interactive_command(self):
@@ -422,7 +408,7 @@ class GrokAdapterTests(unittest.TestCase):
         self.assertEqual(parsed["session_id"], "grok-sess-asst")
         self.assertEqual(parsed["text"], "第一段\n第二段")
         self.assertIsNone(parsed["usage"])
-        self.assertIsNone(parsed["error"])
+        self.assertIn("缺失终态 result 事件", parsed["error"])
 
         single = json.dumps({
             "type": "result",
@@ -636,9 +622,6 @@ class GrokDispatchResumeTests(unittest.TestCase):
         self.assertIn("[session_id: grok-sess-e2e-1]", second)
 
         first_cmd, second_cmd = commands
-        for cmd in commands:
-            self.assertEqual(cmd[:3], browser_policy.seatbelt([]))
-        first_cmd, second_cmd = first_cmd[3:], second_cmd[3:]
         self.assertEqual(first_cmd[0], "/fake/grok")
         self.assertEqual(
             first_cmd[:10],
@@ -646,30 +629,31 @@ class GrokDispatchResumeTests(unittest.TestCase):
                 "/fake/grok",
                 "--sandbox", "read-only",
                 "--permission-mode", "dontAsk",
-                "--disallowed-tools", "StrReplace,Delete,EditNotebook",
-                "--no-memory",
-                "--output-format", "stream-json",
+                "--disallowed-tools", "StrReplace,Delete,EditNotebook,mcp__*",
+                "--disable-web-search", "--no-subagents", "--no-plan",
             ],
         )
+        self.assertIn("--no-memory", first_cmd)
+        self.assertIn("--output-format", first_cmd)
         self.assertEqual(first_cmd[-2:], ["-p", "第一轮调研" + dispatch._ANNOTATION_CONSTRAINT])
         self.assertNotIn("--resume", first_cmd)
         self.assertEqual(first_cmd.count("--output-format"), 1)
-        self.assertNotIn("--reasoning-effort", first_cmd)
-        self.assertNotIn("--effort", first_cmd)
+        self.assertEqual(first_cmd[first_cmd.index("--reasoning-effort") + 1], "high")
+        self.assertEqual(first_cmd[first_cmd.index("--max-turns") + 1], "60")
 
         self.assertIn("--resume", second_cmd)
         self.assertEqual(second_cmd[second_cmd.index("--resume") + 1], "grok-sess-e2e-1")
         self.assertEqual(second_cmd.count("--resume"), 1)
         self.assertEqual(second_cmd.count("--output-format"), 1)
         self.assertLess(second_cmd.index("--resume"), second_cmd.index("--output-format"))
-        self.assertEqual(second_cmd[-2:], ["-p", "第二轮续接" + dispatch._ANNOTATION_CONSTRAINT])
+        self.assertEqual(second_cmd[-2:], ["-p", "第二轮续接"])
 
         record = sessions.get_task_session("grok-task-1", worker="grok_ro")
         self.assertIsNotNone(record)
         self.assertEqual(record["protocol"], "grok")
         self.assertEqual(record["session_id"], "grok-sess-e2e-1")
         self.assertEqual(record["model"], "grok-3")
-        self.assertEqual(record["effort"], "medium")
+        self.assertEqual(record["effort"], "high")
         self.assertEqual(record["worker_member"], "grok")
         self.assertEqual(record["last_usage"]["input_tokens"], 1303)
         self.assertEqual(record["last_usage"]["output_tokens"], 113)
@@ -695,9 +679,9 @@ class GrokDispatchResumeTests(unittest.TestCase):
         self.assertEqual(result["protocol"], "grok")
         self.assertEqual(
             result["command"],
-            browser_policy.resume(f"cd -- {self.cwd} && exec /fake/grok --sandbox read-only "
+            f"cd -- {self.cwd} && exec /fake/grok --sandbox read-only "
             "--permission-mode dontAsk --disallowed-tools StrReplace,Delete,EditNotebook "
-            "--no-memory --resume grok-sess-resume-1", "grok", self.cwd),
+            "--no-memory --resume grok-sess-resume-1",
         )
 
     def test_resume_task_grok_rw_uses_workspace_sandbox(self):
@@ -719,8 +703,8 @@ class GrokDispatchResumeTests(unittest.TestCase):
         self.assertEqual(result["protocol"], "grok")
         self.assertEqual(
             result["command"],
-            browser_policy.resume(f"cd -- {self.cwd} && exec /fake/grok --sandbox workspace "
-            "--permission-mode bypassPermissions --no-memory --resume grok-sess-resume-rw-1", "grok", self.cwd),
+            f"cd -- {self.cwd} && exec /fake/grok --sandbox workspace "
+            "--permission-mode bypassPermissions --no-memory --resume grok-sess-resume-rw-1",
         )
 
 

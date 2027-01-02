@@ -136,7 +136,7 @@ class DynamicPMTests(unittest.TestCase):
         self.active.return_value = ('pi', 'test')
         team = config.load_team()
         candidates = team['review_candidates']
-        self.assertCountEqual(candidates, ['codex', 'deepseek', 'aws_quick', 'grok', 'doubao', 'codebuddy', 'claude', 'agy_worker'])
+        self.assertCountEqual(candidates, ['codex', 'deepseek', 'aws_quick', 'grok', 'doubao', 'claude', 'agy_worker'])
         ev = self.root / 'ev.md'
         ev.write_text('verified')
         for reviewer in candidates:
@@ -156,7 +156,7 @@ class DynamicPMTests(unittest.TestCase):
         self.assertEqual(routes['code'], ['codex_rw', 'agy_rw', 'gemini_pi', 'doubao_rw', 'grok_rw', 'deepseek_rw', 'codebuddy_rw', 'claude'])
         self.assertEqual(routes['script'], ['codebuddy_rw', 'agy_rw', 'codex_rw', 'doubao_rw', 'gemini_pi', 'grok_rw', 'deepseek_rw', 'claude'])
         self.assertEqual(routes['writing'], ['gemini_pi', 'agy_ro', 'aws_quick', 'doubao_ro', 'codex_ro', 'grok_ro', 'codebuddy_ro', 'claude'])
-        self.assertEqual(routes['novel_writing'], ['gemini_pi', 'agy_ro', 'doubao_ro', 'aws_quick', 'grok_ro', 'claude'])
+        self.assertEqual(routes['novel_writing'], ['gemini_pi', 'agy_ro', 'doubao_ro', 'aws_quick', 'grok_ro'])
         for kind in ('doc_review', 'second_opinion'):
             self.assertEqual(routes[kind], ['codex_ro', 'agy_ro', 'aws_quick', 'doubao_ro', 'grok_ro', 'deepseek_ro', 'claude'])
 

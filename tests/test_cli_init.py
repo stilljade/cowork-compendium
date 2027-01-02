@@ -198,8 +198,8 @@ class InitAutoDiscoverTests(unittest.TestCase):
         self.assertIn("card-codex", html)
         self.assertNotIn("card-grok", html)
         self.assertNotIn('"grok":', html)
-        self.assertNotIn("card-doubao", html)
-        self.assertNotIn('"doubao":', html)
+        self.assertNotIn("card-codebuddy", html)
+        self.assertNotIn('"codebuddy":', html)
 
 
 if __name__ == "__main__":

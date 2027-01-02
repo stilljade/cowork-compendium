@@ -5,8 +5,13 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta
+import sys
 from pathlib import Path
 from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
 
 from cowork import cli, dispatch, quota, router
 from cowork.adapters import get_adapter
@@ -42,13 +47,60 @@ class HighQualityModeTests(unittest.TestCase):
         self.assertEqual(quota.list_member_modes(now=now)["active"], {})
 
     def test_retired_modes_are_rejected(self):
-        self.assertEqual(quota.QUALITY_MODES, ("cost_effective", "high_quality"))
-        self.assertEqual(quota.ACTIVE_QUALITY_MODES, ("high_quality",))
+        self.assertEqual(quota.QUALITY_MODES, ("cost_effective", "high_quality", "gpt_5_pro"))
+        self.assertEqual(quota.ACTIVE_QUALITY_MODES, ("high_quality", "gpt_5_pro"))
         for member in quota.MEMBER_MODE_PRESETS:
             for mode in ("max", "ultra"):
                 with self.subTest(member=member, mode=mode), self.assertRaises(ValueError):
                     quota.set_member_mode(member, mode, duration="30d")
+            if member != "codex":
+                with self.subTest(member=member, mode="gpt_5_pro"), self.assertRaises(ValueError):
+                    quota.set_member_mode(member, "gpt_5_pro", duration="30d")
         self.assertEqual(quota.list_member_modes()["active"], {})
+
+    def test_gpt_5_pro_mode_fixed_model_and_dynamic_effort(self):
+        quota.set_member_mode("codex", "gpt_5_pro", duration="30d")
+        active_codex = quota.apply_member_modes(self.team)["members"]["codex"]
+        self.assertEqual(active_codex["_active_member_mode"], "gpt_5_pro")
+        for member, profile, effort in (
+            ("codex_ro", "copy", "low"),
+            ("codex_ro", "screenshot", "low"),
+            ("codex_rw", "script", "medium"),
+            ("codex_rw", "development", "medium"),
+            ("codex_rw", "simple_fix", "high"),
+            ("codex_ro", "doc_review", "high"),
+            ("codex_rw", "technical_plan", "xhigh"),
+            ("codex_ro", "code_review", "xhigh"),
+            ("codex_rw", "debug", "xhigh"),
+            ("codex_rw", "cross_module", "xhigh"),
+            ("codex_rw", "architecture", "max"),
+            ("codex_ro", "core_review", "max"),
+        ):
+            with self.subTest(profile=profile):
+                command, meta = dispatch.build_cli_command(
+                    member, "Verify gpt-5-pro routing", "codex", team=self.team, task_kind="code",
+                    task_profile=profile,
+                )
+                model_flag = command.index("-m")
+                effort_arg = f'model_reasoning_effort="{effort}"'
+                self.assertEqual(command[model_flag:model_flag + 2], ["-m", "gpt-5-pro"])
+                self.assertEqual(command[command.index(effort_arg) - 1], "-c")
+                self.assertEqual(meta["model_id"], "gpt-5-pro")
+                self.assertEqual(meta["effective_effort"], effort)
+                self.assertEqual(meta["member_mode"], "gpt_5_pro")
+                self.assertNotIn("effort_clamped", meta)
+        _, clamped = dispatch.build_cli_command(
+            "codex_rw", "Clamp gpt-5-pro", "codex", team=self.team, task_kind="code",
+            task_profile="development", risk="max",
+        )
+        self.assertEqual(clamped["effective_effort"], "high")
+        self.assertEqual(clamped["effort_clamped"], "max->high")
+        _, xhigh_clamped = dispatch.build_cli_command(
+            "codex_ro", "Clamp xhigh", "codex", team=self.team, task_kind="code",
+            task_profile="code_review", risk="max",
+        )
+        self.assertEqual(xhigh_clamped["effective_effort"], "xhigh")
+        self.assertEqual(xhigh_clamped["effort_clamped"], "max->xhigh")
 
     def test_dispatch_builds_exact_max_and_lightweight_flags(self):
         baseline_cli = self.team["members"]["codex"]["cli"]
@@ -56,11 +108,11 @@ class HighQualityModeTests(unittest.TestCase):
         active_codex = quota.apply_member_modes(self.team)["members"]["codex"]
         self.assertEqual(active_codex["_active_member_mode"], "high_quality")
         self.assertEqual(active_codex["cli"]["effort_by_task_kind"]["code"], "medium")
-        self.assertEqual(active_codex["cli"]["worker_effort_levels"], ["low", "medium", "high", "max"])
+        self.assertEqual(active_codex["cli"]["worker_effort_levels"], ["low", "medium", "high", "xhigh", "max"])
         self.assertNotIn("max", baseline_cli["worker_effort_levels"])
         for member, profile, model, effort in (
             ("codex_rw", "development", "gpt-5-pro", "medium"),
-            ("codex_ro", "code_review", "gpt-5-pro", "high"),
+            ("codex_ro", "code_review", "gpt-5-pro", "xhigh"),
             ("codex_rw", "architecture", "gpt-5-pro", "max"),
             ("codex_rw", "simple_fix", "gpt-5", "high"),
             ("codex_rw", "script", "gpt-5", "medium"),
@@ -100,28 +152,40 @@ class HighQualityModeTests(unittest.TestCase):
         for member, channel in (("codex", "codex_rw"), ("claude", "claude"), ("agy_worker", "agy_rw")):
             quota.set_member_mode(member, "high_quality", duration="30d")
             for profile in ("copy", "simple_fix", "development", "code_review", "debug"):
+                is_codex_xhigh = member == "codex" and profile in quota.XHIGH_PROFILES
                 for field, requested in (("risk", "max"), ("risk", "xhigh"), ("difficulty", "max")):
                     with self.subTest(member=member, profile=profile, field=field, requested=requested):
                         cmd, meta = dispatch.build_cli_command(
                             channel, "Clamp", channel, task_kind="code", task_profile=profile,
                             **{field: requested},
                         )
-                        expected = "medium" if member == "agy_worker" and profile == "copy" else "high"
-                        self.assertEqual(meta["effective_effort"], expected)
-                        self.assertEqual(meta["effort_clamped"], f"{requested}->{expected}")
+                        if is_codex_xhigh:
+                            expected = "xhigh"
+                            self.assertEqual(meta["effective_effort"], expected)
+                            if requested == "max":
+                                self.assertEqual(meta["effort_clamped"], "max->xhigh")
+                            else:
+                                self.assertNotIn("effort_clamped", meta)
+                        else:
+                            expected = "medium" if member == "agy_worker" and profile == "copy" else "high"
+                            self.assertEqual(meta["effective_effort"], expected)
+                            self.assertEqual(meta["effort_clamped"], f"{requested}->{expected}")
                         self.assertNotIn("gemini-2.5-ultra-xhigh", cmd)
                 _, meta = dispatch.build_cli_command(
                     channel, "Rework", channel, task_kind="code", task_profile=profile,
                     same_hypothesis_failures=1, reasoning_insufficient=True,
                 )
-                self.assertNotIn(meta["effective_effort"], ("max", "xhigh"))
+                if is_codex_xhigh:
+                    self.assertEqual(meta["effective_effort"], "xhigh")
+                else:
+                    self.assertNotIn(meta["effective_effort"], ("max", "xhigh"))
 
     def test_claude_high_quality_only_changes_top_effort(self):
-        codex = quota.MEMBER_MODE_PRESETS["codex"]["high_quality"]
+        base = quota._GPT_HIGH_QUALITY_PRESET
         claude = quota.MEMBER_MODE_PRESETS["claude"]["high_quality"]
         self.assertEqual(claude["worker_effort_levels"], ["low", "medium", "high", "xhigh"])
-        self.assertEqual(claude["escalation_ladder"][:-1], codex["escalation_ladder"][:-1])
-        for key, row in codex["task_profiles"].items():
+        self.assertEqual(claude["escalation_ladder"][:-1], base["escalation_ladder"][:-1])
+        for key, row in base["task_profiles"].items():
             with self.subTest(profile=key):
                 expected = dict(row, effort="xhigh") if key in quota.TOP_PROFILES else row
                 self.assertEqual(claude["task_profiles"][key], expected)

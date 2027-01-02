@@ -62,9 +62,54 @@ class DeepSeekModeConfigAndCommandTests(unittest.TestCase):
             cmd, meta = dispatch.build_deepseek_command("deepseek", task_profile="development", team=team, **options)
             self.assertEqual(meta["effective_effort"], "high")
             self.assertIn(str(config.DEEPSEEK_PATCH_DIR / "high.yml"), cmd)
-        del team["members"]["deepseek"]["_active_member_mode"]
-        _, meta = dispatch.build_deepseek_command("deepseek", task_profile="architecture", team=team)
-        self.assertEqual(meta["effective_effort"], "high")
+        fresh_team = config.load_team()
+        _, meta = dispatch.build_deepseek_command("deepseek", task_profile="architecture", team=fresh_team)
+        self.assertEqual(meta["effective_effort"], "low")
+        _, meta_bt = dispatch.build_deepseek_command("deepseek", task_profile="breakthrough", team=fresh_team)
+        self.assertEqual(meta_bt["effective_effort"], "high")
+        _, meta_esc = dispatch.build_deepseek_command(
+            "deepseek", task_profile="architecture", reasoning_insufficient=True,
+            same_hypothesis_failures=1, team=fresh_team,
+        )
+        self.assertEqual(meta_esc["effective_effort"], "high")
+
+    def test_deepseek_risk_does_not_escalate_effort_and_validates_config(self) -> None:
+        fresh_team = config.load_team()
+        self.assertIs(fresh_team["members"]["deepseek"]["cli"]["risk_escalates_effort"], False)
+        for profile in ("code_review", "doc_review", "core_review", "development", "architecture"):
+            with self.subTest(profile=profile):
+                cmd, meta = dispatch.build_deepseek_command(
+                    "/fake/deepseek", task_profile=profile, risk="high", team=fresh_team,
+                )
+                self.assertEqual(meta["effective_effort"], "low")
+                self.assertEqual(Path(cmd[cmd.index("--patch") + 1]).name, "low.yml")
+        cmd_clamp, meta_clamp = dispatch.build_deepseek_command(
+            "/fake/deepseek", task_profile="development", difficulty="max", risk="xhigh", team=fresh_team,
+        )
+        self.assertEqual(meta_clamp["effective_effort"], "high")
+        self.assertEqual(meta_clamp["effort_clamped"], "max->high")
+        self.assertEqual(Path(cmd_clamp[cmd_clamp.index("--patch") + 1]).name, "high.yml")
+        _, meta_bt = dispatch.build_deepseek_command(
+            "/fake/deepseek", task_profile="breakthrough", risk="low", team=fresh_team,
+        )
+        self.assertEqual(meta_bt["effective_effort"], "high")
+        _, meta_esc = dispatch.build_deepseek_command(
+            "/fake/deepseek", task_profile="development", risk="high",
+            same_hypothesis_failures=1, reasoning_insufficient=True, team=fresh_team,
+        )
+        self.assertEqual(meta_esc["effective_effort"], "high")
+        with self.assertRaisesRegex(ValueError, "risk"):
+            dispatch.build_deepseek_command(
+                "/fake/deepseek", task_profile="development", risk="bogus", team=fresh_team,
+            )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "team.json"
+            for bad in ("false", 0, 1, "true"):
+                data = json.loads(config.TEAM_FILE.read_text(encoding="utf-8"))
+                data["members"]["deepseek"]["cli"]["risk_escalates_effort"] = bad
+                path.write_text(json.dumps(data), encoding="utf-8")
+                with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "risk_escalates_effort must be a boolean"):
+                    config.load_team(path)
 
     def test_build_command_defaults_read_only_and_never_adds_directory(self) -> None:
         default_cmd, default_meta = dispatch.build_deepseek_command("/fake/deepseek", task_kind="code", task_profile="development")
@@ -114,7 +159,7 @@ class DeepSeekHeadlessSessionTests(unittest.TestCase):
         if worker == "deepseek":
             return dispatch.dispatch_deepseek("检查", **options)
         if worker == "deepseek_rw":
-            options.update(task_kind="code", task_profile="development", reviewer="gemini_pi")
+            options.update(task_kind="code", task_profile="development", reviewer="grok")
         return dispatch.dispatch_cli(worker, "检查", **options)
 
     def test_both_entry_points_and_permissions_resume_then_replace_across_mains(self):
@@ -135,8 +180,8 @@ class DeepSeekHeadlessSessionTests(unittest.TestCase):
                 self.assertEqual((record["protocol"], record["worker_member"], record["mode"]), ("deepseek", "deepseek", mode))
                 self.assertEqual(record["model"], "deepseek-reasoner")
                 self.assertIn(record["effort"], ("low", "high"))
-                self.assertEqual(record["last_usage"], {"inputTokens": 13, "outputTokens": 2})
-                self.assertIsNone(record["context_tokens"])
+                self.assertEqual(record["last_usage"], {"inputTokens": 13, "outputTokens": 2, "contextTokens": 13})
+                self.assertEqual(record["context_tokens"], 13)
                 sessions.set_active_main(("claude", "main-two"))
                 self.assertEqual(self._dispatch(worker, allow_cache=True), "OK")
                 cmd = self.run.call_args.args[0]
@@ -275,7 +320,7 @@ class DeepSeekSyncModeTests(unittest.TestCase):
                     "deepseek_rw", "task", task_kind=kind, task_profile="research", reviewer="codex"
                 )
                 self.assertIn("[ERROR]", result)
-                self.assertIn("workspace-write", result)
+                self.assertRegex(result, "workspace-write|unsupported task_kind")
                 quota_check.assert_not_called()
                 resolve.assert_not_called()
                 run.assert_not_called()
@@ -399,20 +444,28 @@ class DeepSeekAsyncModeTests(unittest.TestCase):
                 self.assertIn(needle, result["error"])
                 popen.assert_not_called()
 
-    def test_mcp_literals_descriptions_and_forwarding(self) -> None:
+    def test_mcp_registry_descriptions_and_forwarding(self) -> None:
         try:
             from cowork import mcp_server
         except ImportError:
             self.skipTest("MCP package unavailable")
         descriptions = {tool.name: tool.description or "" for tool in asyncio.run(mcp_server.mcp.list_tools())}
+        for member in ("deepseek_ro", "deepseek_rw"):
+            mcp_server._require_cli_member(member)
+        team = config.load_team()
+        del team["members"]["deepseek"]["cli"]["variants"]["deepseek_rw"]
+        with patch.object(mcp_server._dispatch, "load_team", return_value=team):
+            mcp_server._require_cli_member("deepseek_ro")
+            with self.assertRaisesRegex(ValueError, "不支持的成员: deepseek_rw"):
+                mcp_server._require_cli_member("deepseek_rw")
         for name in ("dispatch_cli", "start_cli_job"):
-            annotation = typing.get_type_hints(getattr(mcp_server, name))["member"]
-            self.assertIn("deepseek_ro", typing.get_args(annotation))
-            self.assertIn("deepseek_rw", typing.get_args(annotation))
+            with self.subTest(tool=name), self.assertRaisesRegex(ValueError, "不支持的成员: deepseek_unknown"):
+                asyncio.run(getattr(mcp_server, name)("deepseek_unknown", "task"))
             doc = descriptions[name]
             self.assertIn("deepseek_ro", doc)
             self.assertIn("deepseek_rw", doc)
-            self.assertIn("workspace-write", doc)
+            if name == "dispatch_cli":
+                self.assertIn("workspace-write", doc)
         for name in ("dispatch_deepseek", "start_deepseek_job"):
             doc = descriptions[name]
             self.assertIn("read-only", doc)

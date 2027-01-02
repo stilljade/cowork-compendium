@@ -27,6 +27,7 @@ struct PillQuota: Codable, Sendable {
     var capDimension: String?
     var used: Double?
     var cap: Double?
+    var softLimit: Bool?
     var balanceAmount: Double?
     var balanceCurrency: String?
     var balanceCap: Double?
@@ -38,6 +39,10 @@ struct PillQuota: Codable, Sendable {
 struct PillMember: Codable, Sendable {
     var id: String?
     var name: String?
+    var executionModeOverride: String?
+    var effectiveExecutionMode: String?
+    var effectiveExecutionModeLabel: String?
+    var executionModeSource: String?
     var family: String?
     var paused: Bool?
     var pausedReason: String?
@@ -45,6 +50,40 @@ struct PillMember: Codable, Sendable {
     var isPm: Bool?
     var today: PillToday?
     var quota: PillQuota?
+
+    func selectedMode(team: String) -> String {
+        if executionModeSource == "low_quota" { return "economy" }
+        return executionModeOverride ?? team
+    }
+
+    var executionModeSummary: String {
+        guard effectiveExecutionMode != nil else { return "暂不可用" }
+        if executionModeSource == "low_quota" { return "低额自动" }
+        return executionModeOverride == nil ? "跟随团队" : "单独锁定"
+    }
+
+    var executionModeBadge: String? {
+        guard let mode = effectiveExecutionMode, executionModeOverride != nil || executionModeSource == "low_quota" else {
+            return nil
+        }
+        return mode == "economy" ? "巡航" : "全开"
+    }
+
+    var modeState: [String?] {
+        [id, executionModeOverride, effectiveExecutionMode, executionModeSource]
+    }
+}
+
+struct ExecutionModeReply: Decodable, Sendable {
+    let ok: Bool
+    let member: String?
+    let executionMode: String
+    let executionModeLabel: String
+    let memberModes: [PillMember]?
+    let executionModeOverride: String?
+    let effectiveExecutionMode: String?
+    let effectiveExecutionModeLabel: String?
+    let executionModeSource: String?
 }
 
 struct PillUsage: Codable, Sendable {
@@ -161,12 +200,32 @@ struct PillOverview: Codable, Sendable {
     var ok: Bool?
     var generatedAt: String?
     var activePm: String?
+    var executionMode: String?
+    var executionModeLabel: String?
     var members: [PillMember]?
     var runs: [PillRun]?
     var report: PillReport?
     var budget: PillBudget?
     var tokenTimeline: PillTokenTimeline?
     var liveTail: [String]?
+
+    mutating func applyTeamMode(_ reply: ExecutionModeReply) {
+        executionMode = reply.executionMode
+        executionModeLabel = reply.executionModeLabel
+        members = members?.map { member in
+            var updated = member
+            if let row = reply.memberModes?.first(where: { $0.id == member.id }) {
+                updated.executionModeOverride = row.executionModeOverride
+                updated.effectiveExecutionMode = row.effectiveExecutionMode
+                updated.effectiveExecutionModeLabel = row.effectiveExecutionModeLabel
+                updated.executionModeSource = row.executionModeSource
+            } else if member.executionModeOverride == nil && member.executionModeSource == "global" {
+                updated.effectiveExecutionMode = reply.executionMode
+                updated.effectiveExecutionModeLabel = reply.executionModeLabel
+            }
+            return updated
+        }
+    }
 }
 
 // MARK: - Theme & metrics
@@ -220,6 +279,7 @@ enum PillMetrics {
     static let teamRowHeight: CGFloat = 26
     static let footerHeight: CGFloat = 34
     static let memberHeaderHeight: CGFloat = 48
+    static let memberModeHeight: CGFloat = 40
     static let metricsRowHeight: CGFloat = 26
     static let metricsVerticalPadding: CGFloat = 10
     static let bubbleGap: CGFloat = 6
@@ -294,6 +354,7 @@ enum PillMetrics {
 
     static func memberDetailUnclampedHeight(activeRunCount: Int, metricRows: Int = 2) -> CGFloat {
         var height = memberHeaderHeight
+        height += 1 + memberModeHeight
         height += 1 + metricsHeight(rows: metricRows)
         if activeRunCount > 0 {
             height += 1 + memberRunsSectionHeight(runCount: activeRunCount)
@@ -492,7 +553,15 @@ enum PillURLPolicy {
 @MainActor
 final class PillModel: ObservableObject {
     @Published private(set) var overview: PillOverview?
+    @Published private(set) var switchingMode = false
+    private var modeRevision = 0
+
+    var executionMode: String {
+        overview?.executionMode ?? "quality"
+    }
     @Published private(set) var isConnected = false
+    @Published private(set) var showDisconnectDot = false
+    @Published private(set) var togglingPauseMemberID: String?
     @Published private(set) var expandMode: ExpandMode {
         didSet {
             // Member selection is part of ExpandMode.member(id).
@@ -528,6 +597,8 @@ final class PillModel: ObservableObject {
     private let demoBubbleMember: String?
     private let demoBotMember: String?
     private var streamTask: Task<Void, Never>?
+    private var disconnectDotTask: Task<Void, Never>?
+    private var lastStreamActivity: Date = .distantPast
     private var toastTask: Task<Void, Never>?
     private var takeoverTimeoutTask: Task<Void, Never>?
     private var bubbleExpiryTask: Task<Void, Never>?
@@ -558,6 +629,23 @@ final class PillModel: ObservableObject {
     nonisolated static let dockEdgeDefaultsKey = "cowork.pill.dockEdge"
     nonisolated static let edgeFractionDefaultsKey = "cowork.pill.edgeFraction"
     nonisolated static let bubbleLifetime: Double = 4.0
+    nonisolated static let streamIdleTimeoutSeconds: TimeInterval = 75.0
+    nonisolated static let disconnectDotDelaySeconds: TimeInterval = 3.0
+
+    private var _streamSession: URLSession?
+
+    private func activeStreamSession() -> URLSession {
+        if let existing = _streamSession {
+            return existing
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        config.timeoutIntervalForRequest = PillModel.streamIdleTimeoutSeconds
+        config.timeoutIntervalForResource = 86_400
+        let session = URLSession(configuration: config)
+        _streamSession = session
+        return session
+    }
 
     init(
         serverURL: String,
@@ -1155,7 +1243,7 @@ final class PillModel: ObservableObject {
         let statusText: String
         switch state {
         case "warn": statusText = "预警"
-        case "low": statusText = "告急"
+        case "low": statusText = quota.softLimit == true ? "临界" : "告急"
         case "exhausted": statusText = "已用尽"
         default: statusText = "正常"
         }
@@ -2098,10 +2186,23 @@ final class PillModel: ObservableObject {
 
     func start() {
         guard streamTask == nil else { return }
+        startStreamTask(fetchFirst: true)
+    }
+
+    func reconnectNow() {
+        reconnectAttempt = 0
+        streamTask?.cancel()
+        streamTask = nil
+        startStreamTask(fetchFirst: true)
+    }
+
+    private func startStreamTask(fetchFirst: Bool) {
         streamTask = Task { [weak self] in
             guard let self else { return }
-            await self.fetchOverviewOnce()
-            if Task.isCancelled { return }
+            if fetchFirst {
+                await self.fetchOverviewOnce()
+                if Task.isCancelled { return }
+            }
             await self.streamLoop()
         }
     }
@@ -2109,6 +2210,11 @@ final class PillModel: ObservableObject {
     func stop() {
         streamTask?.cancel()
         streamTask = nil
+        _streamSession?.invalidateAndCancel()
+        _streamSession = nil
+        disconnectDotTask?.cancel()
+        disconnectDotTask = nil
+        showDisconnectDot = false
         toastTask?.cancel()
         toastTask = nil
         heartbeatTask?.cancel()
@@ -2126,15 +2232,140 @@ final class PillModel: ObservableObject {
 
     // MARK: Networking
 
-    private func fetchOverviewOnce() async {
+    func setExecutionMode(_ mode: String, memberID: String? = nil) {
+        guard !switchingMode, overview?.executionMode != nil,
+              let url = URL(string: serverBase + "/api/execution-mode") else { return }
+        var body = ["mode": mode]
+        if let memberID {
+            guard let member = member(forID: memberID), member.effectiveExecutionMode != nil,
+                  ["follow", "economy", "quality"].contains(mode),
+                  mode != (member.executionModeOverride ?? "follow") else { return }
+            body["member"] = memberID
+        } else {
+            guard mode != executionMode, mode == "economy" || mode == "quality" else { return }
+        }
+        switchingMode = true
+        let revision = modeRevision
+        Task {
+            defer { switchingMode = false }
+            do {
+                var request = URLRequest(url: url)
+                request.httpMethod = "POST"
+                request.httpBody = try JSONEncoder().encode(body)
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                request.setValue(serverBase, forHTTPHeaderField: "Origin")
+                let (data, response) = try await URLSession.shared.data(for: request)
+                let decoder = JSONDecoder()
+                decoder.keyDecodingStrategy = .convertFromSnakeCase
+                guard (response as? HTTPURLResponse)?.statusCode == 200,
+                      let reply = try? decoder.decode(ExecutionModeReply.self, from: data),
+                      reply.ok, reply.member == memberID else {
+                    throw URLError(.badServerResponse)
+                }
+                guard revision == modeRevision, var current = overview else { return }
+                if let memberID {
+                    guard let index = current.members?.firstIndex(where: { $0.id == memberID }),
+                          reply.effectiveExecutionMode != nil, reply.executionModeSource != nil,
+                          (reply.executionModeOverride ?? "follow") == mode else {
+                        throw URLError(.badServerResponse)
+                    }
+                    current.members?[index].executionModeOverride = reply.executionModeOverride
+                    current.members?[index].effectiveExecutionMode = reply.effectiveExecutionMode
+                    current.members?[index].effectiveExecutionModeLabel = reply.effectiveExecutionModeLabel
+                    current.members?[index].executionModeSource = reply.executionModeSource
+                    current.executionMode = reply.executionMode
+                    current.executionModeLabel = reply.executionModeLabel
+                } else {
+                    guard reply.executionMode == mode else { throw URLError(.badServerResponse) }
+                    current.applyTeamMode(reply)
+                }
+                overview = current
+                if !isConnected { await fetchOverviewOnce() }
+            } catch {
+                showToast("执行模式切换失败", error: true)
+            }
+        }
+    }
+
+    func toggleMemberPause(_ memberID: String) {
+        guard togglingPauseMemberID == nil else { return }
+        let canonical = PillModel.canonicalMemberID(memberID)
+        guard let member = member(forID: canonical) else { return }
+        let isPm = member.isPm == true || canonical == activePMIdentifier
+        if isPm {
+            showToast("当前活跃 PM 不可直接停用", error: true)
+            return
+        }
+        guard let url = URL(string: serverBase + "/api/member-pause") else {
+            showToast("操作失败：服务地址无效", error: true)
+            return
+        }
+        let quota = effectiveQuota(for: member)
+        let isPaused = member.paused == true || quotaStateValue(state: quota.state, member: member) == "paused"
+        let action = isPaused ? "resume" : "pause"
+        let body: [String: String] = [
+            "member": canonical,
+            "action": action,
+            "reason": "HUD 胶囊切换",
+        ]
+        guard let httpBody = try? JSONEncoder().encode(body) else {
+            showToast("操作失败：请求编码错误", error: true)
+            return
+        }
+        togglingPauseMemberID = canonical
+        let label = member.name ?? canonical
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.httpBody = httpBody
+        request.timeoutInterval = 15
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(serverBase, forHTTPHeaderField: "Origin")
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.togglingPauseMemberID = nil }
+            do {
+                let (data, response) = try await URLSession.shared.data(for: request)
+                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                if (200..<300).contains(status), (json?["ok"] as? Bool) == true {
+                    self.showToast(action == "pause" ? "已停用 \(label)" : "已启用 \(label)", error: false)
+                    await self.refreshOverviewNow()
+                } else {
+                    let reason = json?["reason"] as? String ?? "切换失败（HTTP \(status)）"
+                    self.showToast(reason, error: true)
+                }
+            } catch {
+                self.showToast("切换失败：\(error.localizedDescription)", error: true)
+            }
+        }
+    }
+
+    private func refreshOverviewNow() async {
         guard let url = URL(string: serverBase + "/api/overview") else { return }
+        let revision = modeRevision
         var request = URLRequest(url: url)
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         request.timeoutInterval = 8
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return }
-            if let payload = decodeOverview(data) {
+            if revision == modeRevision, let payload = decodeOverview(data) {
+                applyOverview(payload)
+            }
+        } catch {
+        }
+    }
+
+    private func fetchOverviewOnce() async {
+        guard let url = URL(string: serverBase + "/api/overview?view=pill") else { return }
+        let revision = modeRevision
+        var request = URLRequest(url: url)
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        request.timeoutInterval = 8
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return }
+            if revision == modeRevision, !isConnected, let payload = decodeOverview(data) {
                 applyOverview(payload)
             }
         } catch {
@@ -2165,20 +2396,41 @@ final class PillModel: ObservableObject {
         setConnected(false)
     }
 
-    private func consumeStream() async throws {
-        guard let url = URL(string: serverBase + "/api/stream") else {
+    private func consumeStream(path: String = "/api/pill/stream") async throws {
+        guard let url = URL(string: serverBase + path) else {
             throw URLError(.badURL)
         }
         var request = URLRequest(url: url)
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        request.timeoutInterval = 86_400
-        let (bytes, response) = try await URLSession.shared.bytes(for: request)
+        request.timeoutInterval = PillModel.streamIdleTimeoutSeconds
+        let (bytes, response) = try await activeStreamSession().bytes(for: request)
+        if (response as? HTTPURLResponse)?.statusCode == 404, path == "/api/pill/stream" {
+            return try await consumeStream(path: "/api/stream")
+        }
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             throw URLError(.badServerResponse)
         }
         reconnectAttempt = 0
         setConnected(true)
+        lastStreamActivity = Date()
+        let timeoutSeconds = PillModel.streamIdleTimeoutSeconds
+        let streamTaskRef = bytes.task
+        let watchdog = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .seconds(5))
+                } catch {
+                    break
+                }
+                guard let self else { break }
+                if Date().timeIntervalSince(self.lastStreamActivity) > timeoutSeconds {
+                    streamTaskRef.cancel()
+                    break
+                }
+            }
+        }
+        defer { watchdog.cancel() }
         var currentEvent = ""
         var dataLines: [String] = []
         var dataBytes = 0
@@ -2188,6 +2440,7 @@ final class PillModel: ObservableObject {
         let maxEventBytes = 4 * 1024 * 1024
         for try await byte in bytes {
             if Task.isCancelled { break }
+            lastStreamActivity = Date()
             if byte == 0x0A {
                 if lineBuffer.last == 0x0D {
                     lineBuffer.removeLast()
@@ -2269,6 +2522,10 @@ final class PillModel: ObservableObject {
 
     private func applyOverview(_ payload: PillOverview) {
         let previousOverview = overview
+        if previousOverview?.executionMode != payload.executionMode ||
+            previousOverview?.members?.map(\.modeState) != payload.members?.map(\.modeState) {
+            modeRevision += 1
+        }
         let previousSize = visualSize
         let previousBarSize = barSize
         let previousRuns = Dictionary(
@@ -2474,6 +2731,22 @@ final class PillModel: ObservableObject {
         if isConnected != value {
             isConnected = value
         }
+        if value {
+            disconnectDotTask?.cancel()
+            disconnectDotTask = nil
+            if showDisconnectDot {
+                showDisconnectDot = false
+            }
+        } else if disconnectDotTask == nil && !showDisconnectDot {
+            let delay = PillModel.disconnectDotDelaySeconds
+            disconnectDotTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(delay))
+                if Task.isCancelled { return }
+                guard let self, !self.isConnected else { return }
+                self.disconnectDotTask = nil
+                self.showDisconnectDot = true
+            }
+        }
     }
 
     func showToast(_ message: String, error: Bool) {
@@ -2666,6 +2939,26 @@ final class PillModel: ObservableObject {
 
 // MARK: - Formatting helpers
 
+func shortTaskTitle(_ raw: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return "" }
+    let pattern = #"^\d{4}-\d{2}-\d{2}-(?:(?:personal|work)-)?"#
+    guard let regex = try? NSRegularExpression(pattern: pattern) else { return trimmed }
+    let range = NSRange(location: 0, length: (trimmed as NSString).length)
+    let stripped = regex.stringByReplacingMatches(in: trimmed, range: range, withTemplate: "")
+    let result = stripped.trimmingCharacters(in: .whitespacesAndNewlines)
+    return result.isEmpty ? trimmed : result
+}
+
+func runTitleTooltip(_ run: PillRun) -> String {
+    let taskId = (run.taskId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let lastEvent = cleanMarkdown(run.lastEvent ?? "")
+    var parts: [String] = []
+    if !taskId.isEmpty { parts.append(taskId) }
+    if !lastEvent.isEmpty { parts.append("最新: \(lastEvent)") }
+    return parts.joined(separator: "\n")
+}
+
 func formatElapsed(_ seconds: Double) -> String {
     let total = max(0, Int(seconds.rounded(.down)))
     let hours = total / 3600
@@ -2789,6 +3082,10 @@ let runModelShortNames: [String: String] = [
     "glm-4-plus": "GLM-4 Plus",
     "kimi-k2": "Kimi K2",
     "qwen-max": "Qwen Max",
+    "imagen-3-fast": "Imagen 3 Fast",
+    "imagen-3": "Imagen 3",
+    "imagen-4": "Imagen 4",
+    "veo-3-flash": "Veo 3 Flash",
 ]
 
 func runModelEffortParts(_ run: PillRun) -> (model: String?, effort: String?) {
@@ -3049,6 +3346,52 @@ func formatTokenReading(_ value: Double?) -> String {
     return String(format: "%.0f", clamped)
 }
 
+func timelineBucketCacheHitPercent(_ bucket: PillTimelineBucket) -> Int? {
+    guard bucket.cached != nil || bucket.uncached != nil else { return nil }
+    if let rawCached = bucket.cached, !rawCached.isFinite { return nil }
+    if let rawUncached = bucket.uncached, !rawUncached.isFinite { return nil }
+    let cachedVal = max(0.0, bucket.cached ?? 0.0)
+    let inputDenom: Double
+    if let rawUncached = bucket.uncached {
+        inputDenom = cachedVal + max(0.0, rawUncached)
+    } else if let rawOutput = bucket.output, rawOutput.isFinite {
+        let tokens = max(0.0, bucket.tokens ?? 0.0)
+        inputDenom = max(0.0, tokens - max(0.0, rawOutput))
+    } else {
+        inputDenom = cachedVal
+    }
+    guard inputDenom > 0, inputDenom.isFinite else { return nil }
+    return Int((max(0.0, min(1.0, cachedVal / inputDenom)) * 100.0).rounded())
+}
+
+private func extractBucketClockLabel(_ bucket: PillTimelineBucket) -> String? {
+    if let label = bucket.label, !label.isEmpty {
+        return label
+    }
+    if let hour = bucket.hour, let marker = hour.firstIndex(of: "T") {
+        let suffix = hour[hour.index(after: marker)...]
+        if suffix.count >= 5 {
+            return String(suffix.prefix(5))
+        }
+    }
+    return nil
+}
+
+func resolveTimelineBucketLabel(
+    _ bucket: PillTimelineBucket,
+    index: Int,
+    fallbackBuckets: [PillTimelineBucket]?
+) -> String {
+    if let direct = extractBucketClockLabel(bucket) {
+        return direct
+    }
+    if let fallbackBuckets, fallbackBuckets.indices.contains(index),
+       let fallback = extractBucketClockLabel(fallbackBuckets[index]) {
+        return fallback
+    }
+    return String(format: "%02d:00", index)
+}
+
 func formatBalanceAmount(_ amount: Double, currency: String?) -> String {
     let cur = (currency ?? "CNY").uppercased()
     let symbol = cur == "CNY" ? "¥" : "\(cur) "
@@ -3067,8 +3410,12 @@ func quotaStateValue(state: String?, member: PillMember) -> String {
 /// - (0%, 20%] or state == "low" -> red
 /// - (20%, 45%] or state == "warn" -> yellow
 /// - (45%, 100%] -> green
+func isQuotaDepleted(state: String, remainingRatio: Double) -> Bool {
+    state == "paused" || state == "cooldown" || state == "exhausted" || (state != "low" && remainingRatio <= 0.001)
+}
+
 func quotaRingColor(state: String, remainingRatio: Double) -> Color {
-    if state == "paused" || state == "cooldown" || state == "exhausted" || remainingRatio <= 0.001 {
+    if isQuotaDepleted(state: state, remainingRatio: remainingRatio) {
         return PillTheme.idle
     }
     if state == "low" || remainingRatio <= 0.20 {
@@ -3415,7 +3762,7 @@ struct BotSignView: View {
     var body: some View {
         Group {
             if sign == .ellipsis {
-                TimelineView(.animation) { timeline in
+                TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
                     canvasView(time: timeline.date.timeIntervalSinceReferenceDate)
                 }
             } else {
@@ -3466,7 +3813,7 @@ struct MemberAvatarCircle: View {
     }
 
     private var isDepleted: Bool {
-        isPaused || state == "cooldown" || state == "exhausted" || remainingRatio <= 0.001
+        isPaused || isQuotaDepleted(state: state, remainingRatio: remainingRatio)
     }
 
     private var hasExplicitCap: Bool {
@@ -3602,7 +3949,7 @@ private struct ActiveBreathingRingView<Ring: View>: View {
     }
 
     var body: some View {
-        TimelineView(.animation) { timeline in
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
             let t = timeline.date.timeIntervalSinceReferenceDate
             let cycle = t / 3.8
             let corePulse = 0.5 + 0.5 * sin(t * 1.65)
@@ -4056,7 +4403,7 @@ struct OrigamiFlightStageView: View {
 
     var body: some View {
         if model.flightStageActive {
-            TimelineView(.animation) { timeline in
+            TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
                 stageContent(time: timeline.date.timeIntervalSinceReferenceDate)
             }
             .frame(width: visualSize.width, height: visualSize.height, alignment: .topLeading)
@@ -4301,6 +4648,25 @@ struct MinimalCloseButton: View {
 
 // MARK: - Top / side circle strip (shared header)
 
+private struct LiveSecondTickView<Content: View>: View {
+    @ViewBuilder let content: (Date) -> Content
+
+    var body: some View {
+        TimelineView(.periodic(from: Date(), by: 1.0)) { context in
+            content(context.date)
+        }
+    }
+}
+
+private struct DisconnectDotView: View {
+    var body: some View {
+        Circle()
+            .fill(PillTheme.amber.opacity(0.82))
+            .frame(width: 5, height: 5)
+            .help("与中台连接已断开，正在重连…")
+    }
+}
+
 struct CircleStripBar: View {
     @ObservedObject var model: PillModel
     let highlightCowork: Bool
@@ -4323,13 +4689,7 @@ struct CircleStripBar: View {
     }
 
     var body: some View {
-        if !model.activeRuns.isEmpty || model.hasCooldownMembers {
-            TimelineView(.periodic(from: Date(), by: 1.0)) { context in
-                stripContent(now: context.date)
-            }
-        } else {
-            stripContent(now: Date())
-        }
+        stripContent(now: Date())
     }
 
     @ViewBuilder
@@ -4354,7 +4714,9 @@ struct CircleStripBar: View {
             }
             if !activeRuns.isEmpty {
                 Spacer().frame(width: PillMetrics.stripSpacing)
-                timerView(runs: activeRuns, now: now, vertical: false)
+                LiveSecondTickView { tick in
+                    timerView(runs: activeRuns, now: tick, vertical: false)
+                }
             }
             if showCollapse {
                 Spacer(minLength: 0)
@@ -4378,7 +4740,9 @@ struct CircleStripBar: View {
             }
             if !activeRuns.isEmpty {
                 Spacer().frame(height: PillMetrics.verticalCircleSpacing)
-                timerView(runs: activeRuns, now: now, vertical: true)
+                LiveSecondTickView { tick in
+                    timerView(runs: activeRuns, now: tick, vertical: true)
+                }
             }
             if showCollapse {
                 Spacer(minLength: 0)
@@ -4450,6 +4814,12 @@ struct CollapsedPillView: View {
         .background(capsuleBackground)
         .clipShape(Capsule(style: .continuous))
         .overlay(capsuleOutline)
+        .overlay(alignment: .topTrailing) {
+            if model.showDisconnectDot {
+                DisconnectDotView()
+                    .offset(x: -5, y: 5)
+            }
+        }
         .contentShape(Capsule(style: .continuous))
         .accessibilityLabel(model.activeRuns.isEmpty ? "Co-Work · 待命" : "Co-Work")
     }
@@ -4697,7 +5067,7 @@ struct AgentPeekView: View {
         let statusText: String
         switch state {
         case "warn": statusText = "预警"
-        case "low": statusText = "告急"
+        case "low": statusText = quota.softLimit == true ? "临界" : "告急"
         case "exhausted": statusText = "已用尽"
         default: statusText = "正常"
         }
@@ -4851,16 +5221,11 @@ struct TokenBarChartView: View {
     private static let zeroBarHeight: CGFloat = 1.5
 
     private func normalizedLabel(_ bucket: PillTimelineBucket, index: Int) -> String {
-        if let label = bucket.label, !label.isEmpty {
-            return label
-        }
-        if let hour = bucket.hour, let marker = hour.firstIndex(of: "T") {
-            let suffix = hour[hour.index(after: marker)...]
-            if suffix.count >= 5 {
-                return String(suffix.prefix(5))
-            }
-        }
-        return String(format: "%02d:00", index)
+        resolveTimelineBucketLabel(
+            bucket,
+            index: index,
+            fallbackBuckets: model.tokenBuckets(forMember: nil)
+        )
     }
 
     var body: some View {
@@ -4874,6 +5239,9 @@ struct TokenBarChartView: View {
                 let label = normalizedLabel(bucket, index: index)
                 let tokens = max(0.0, bucket.tokens ?? 0.0)
                 let calls = Int((bucket.calls ?? 0).rounded())
+                if tokens > 0, let hitPct = timelineBucketCacheHitPercent(bucket) {
+                    return "\(label) · \(formatTokenReading(tokens)) · 命中 \(hitPct)% · \(calls)次"
+                }
                 return "\(label) · \(formatTokenReading(tokens)) · \(calls)次"
             }
             return "24h · \(formatTokenReading(totals.tokens)) tok"
@@ -4973,27 +5341,64 @@ struct MinimalIconButton: View {
     }
 }
 
+struct ExecutionModePicker: View {
+    @ObservedObject var model: PillModel
+    let member: PillMember?
+
+    var body: some View {
+        HStack(spacing: 0) {
+            modeButton("economy", "经济巡航")
+            modeButton("quality", "火力全开")
+        }
+        .padding(2)
+        .background(Capsule().fill(PillTheme.surfaceFill))
+        .overlay(Capsule().strokeBorder(PillTheme.hairline, lineWidth: 1).allowsHitTesting(false))
+        .disabled(model.switchingMode || model.overview?.executionMode == nil ||
+                  (member != nil && member?.effectiveExecutionMode == nil))
+        .transaction { $0.animation = nil }
+    }
+
+    private func modeButton(_ mode: String, _ title: String) -> some View {
+        let selected = (member?.selectedMode(team: model.executionMode) ?? model.executionMode) == mode
+        let targetMode = (member != nil && mode == model.executionMode) ? "follow" : mode
+        let hint: String
+        if member == nil {
+            hint = "团队使用\(title)"
+        } else if targetMode == "follow" {
+            hint = "跟随团队（\(title)）"
+        } else {
+            hint = "单独锁定此成员为\(title)"
+        }
+        return Button {
+            model.setExecutionMode(targetMode, memberID: member?.id)
+        } label: {
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(selected ? PillTheme.textPrimary : PillTheme.textSecondary)
+                .frame(width: 62, height: 22)
+                .background(Capsule().fill(selected ? PillTheme.track : Color.clear))
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(hint)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .help(hint)
+    }
+}
+
 struct ExpandedPillView: View {
     @ObservedObject var model: PillModel
 
     var body: some View {
-        Group {
-            if !model.activeRuns.isEmpty || model.hasCooldownMembers {
-                TimelineView(.periodic(from: Date(), by: 1.0)) { context in
-                    content(now: context.date)
-                }
-            } else {
-                content(now: Date())
-            }
-        }
-        .frame(width: model.allPanelWidth, height: model.expandedVisualHeight, alignment: .top)
-        .background(panelBackground)
-        .clipShape(RoundedRectangle(cornerRadius: PillMetrics.expandedCornerRadius, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: PillMetrics.expandedCornerRadius, style: .continuous)
-                .strokeBorder(PillTheme.hairline, lineWidth: 1)
-        )
-        .overlay(alignment: .bottom) { toastOverlay }
+        content(now: Date())
+            .frame(width: model.allPanelWidth, height: model.expandedVisualHeight, alignment: .top)
+            .background(panelBackground)
+            .clipShape(RoundedRectangle(cornerRadius: PillMetrics.expandedCornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: PillMetrics.expandedCornerRadius, style: .continuous)
+                    .strokeBorder(PillTheme.hairline, lineWidth: 1)
+            )
+            .overlay(alignment: .bottom) { toastOverlay }
     }
 
     private var panelBackground: some View {
@@ -5059,6 +5464,9 @@ struct ExpandedPillView: View {
             Text("团队总览")
                 .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(PillTheme.textPrimary)
+            if model.showDisconnectDot {
+                DisconnectDotView()
+            }
             if activeCount > 0 {
                 Text("· \(activeCount) 运行中")
                     .font(.system(size: 11, weight: .medium).monospacedDigit())
@@ -5069,6 +5477,7 @@ struct ExpandedPillView: View {
                     .foregroundStyle(PillTheme.textTertiary)
             }
             Spacer(minLength: 0)
+            ExecutionModePicker(model: model, member: nil)
             MinimalCloseButton {
                 model.collapse()
             }
@@ -5093,7 +5502,7 @@ struct ExpandedPillView: View {
         let quota = model.effectiveQuota(for: member)
         let state = quotaStateValue(state: quota.state, member: member)
         let remainingRatio = quota.remainingRatio ?? (state == "available" ? 1.0 : 0.0)
-        let isDepleted = state == "paused" || state == "cooldown" || state == "exhausted" || remainingRatio <= 0.001
+        let isDepleted = isQuotaDepleted(state: state, remainingRatio: remainingRatio)
         let memberActiveRuns = model.activeRunsForMember(canonical)
         let activeRun = memberActiveRuns.first
         let isActive = activeRun != nil || model.isMemberActive(member)
@@ -5105,6 +5514,7 @@ struct ExpandedPillView: View {
         let dotColor = isActive ? activeTint : semanticColor
         let progress: Double = {
             if isDepleted { return 0.0 }
+            if state == "low" && remainingRatio <= 0.001 { return 0.04 }
             return max(0, min(1, remainingRatio))
         }()
         let statusValue: String = {
@@ -5118,7 +5528,11 @@ struct ExpandedPillView: View {
                 let resetRaw = quota.cooldownResetAt ?? member.cooldown?.resetAt
                 return cooldownShortRemaining(resetRaw, now: now)
             }
-            if state == "exhausted" || remainingRatio <= 0.001 { return "已用尽" }
+            if state == "exhausted" { return "已用尽" }
+            if state == "low" && remainingRatio <= 0.001 {
+                return quota.softLimit == true ? "临界" : "<1%"
+            }
+            if remainingRatio <= 0.001 { return "已用尽" }
             if isActive { return "执行中" }
             if let bal = quota.balanceAmount, bal.isFinite {
                 return formatBalanceAmount(bal, currency: quota.balanceCurrency)
@@ -5160,8 +5574,18 @@ struct ExpandedPillView: View {
                             .font(.system(size: 8.5, weight: .semibold))
                             .foregroundStyle(PillTheme.crownGold.opacity(0.9))
                     }
+                    if let modeLabel = member.executionModeBadge {
+                        Text(modeLabel)
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundStyle(PillTheme.textSecondary)
+                            .padding(.horizontal, 4)
+                            .frame(height: 15)
+                            .background(Capsule().fill(PillTheme.track))
+                            .fixedSize()
+                            .help(member.executionModeSummary)
+                    }
                 }
-                .frame(width: 92, alignment: .leading)
+                .frame(width: 96, alignment: .leading)
                 GeometryReader { geometry in
                     ZStack(alignment: .leading) {
                         Capsule().fill(PillTheme.track)
@@ -5171,12 +5595,33 @@ struct ExpandedPillView: View {
                     }
                 }
                 .frame(height: 4)
-                Text(statusValue)
-                    .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(valueColor)
-                    .frame(width: 56, alignment: .trailing)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
+                if let activeRun, memberActiveRuns.count == 1 {
+                    LiveSecondTickView { tick in
+                        Text(runElapsedText(activeRun, now: tick))
+                            .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(valueColor)
+                            .frame(width: 56, alignment: .trailing)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
+                } else if state == "cooldown" {
+                    let resetRaw = quota.cooldownResetAt ?? member.cooldown?.resetAt
+                    LiveSecondTickView { tick in
+                        Text(cooldownShortRemaining(resetRaw, now: tick))
+                            .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(valueColor)
+                            .frame(width: 56, alignment: .trailing)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
+                } else {
+                    Text(statusValue)
+                        .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(valueColor)
+                        .frame(width: 56, alignment: .trailing)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                }
                 Text("\(callsText)次")
                     .font(.system(size: 11).monospacedDigit())
                     .foregroundStyle(PillTheme.textTertiary)
@@ -5242,29 +5687,21 @@ struct MemberDetailView: View {
     let memberID: String
 
     var body: some View {
-        Group {
-            if !model.activeRuns.isEmpty || model.hasCooldownMembers {
-                TimelineView(.periodic(from: Date(), by: 1.0)) { context in
-                    content(now: context.date)
-                }
-            } else {
-                content(now: Date())
+        content(now: Date())
+            .frame(
+                width: model.memberPanelWidth,
+                height: model.memberDetailHeight(for: memberID),
+                alignment: .top
+            )
+            .background(panelBackground)
+            .clipShape(RoundedRectangle(cornerRadius: PillMetrics.expandedCornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: PillMetrics.expandedCornerRadius, style: .continuous)
+                    .strokeBorder(PillTheme.hairline, lineWidth: 1)
+            )
+            .overlay(alignment: .bottom) {
+                PillToastOverlay(model: model)
             }
-        }
-        .frame(
-            width: model.memberPanelWidth,
-            height: model.memberDetailHeight(for: memberID),
-            alignment: .top
-        )
-        .background(panelBackground)
-        .clipShape(RoundedRectangle(cornerRadius: PillMetrics.expandedCornerRadius, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: PillMetrics.expandedCornerRadius, style: .continuous)
-                .strokeBorder(PillTheme.hairline, lineWidth: 1)
-        )
-        .overlay(alignment: .bottom) {
-            PillToastOverlay(model: model)
-        }
     }
 
     private var panelBackground: some View {
@@ -5304,6 +5741,20 @@ struct MemberDetailView: View {
         )
         let needsScroll = unclampedHeight > PillMetrics.maxExpandedHeight
         let middleContent = VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text("执行模式")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(PillTheme.textPrimary)
+                Text(member.executionModeSummary)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(PillTheme.textSecondary)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+                ExecutionModePicker(model: model, member: member)
+            }
+            .padding(.horizontal, PillMetrics.panelHorizontalPadding)
+            .frame(height: PillMetrics.memberModeHeight)
+            sectionDivider
             metricsBlock(member: member, metricRows: metricRows, now: now)
                 .frame(height: PillMetrics.metricsHeight(rows: metricRows))
             if !memberRuns.isEmpty {
@@ -5384,19 +5835,40 @@ struct MemberDetailView: View {
                     .foregroundStyle(PillTheme.crownGold)
             }
             if let activeRun {
-                Text(
-                    memberActiveRuns.count > 1
-                        ? "· \(memberActiveRuns.count) 运行中 · \(runElapsedText(activeRun, now: now))"
-                        : "· 执行中 \(runElapsedText(activeRun, now: now))"
-                )
+                LiveSecondTickView { tick in
+                    Text(
+                        memberActiveRuns.count > 1
+                            ? "· \(memberActiveRuns.count) 运行中 · \(runElapsedText(activeRun, now: tick))"
+                            : "· 执行中 \(runElapsedText(activeRun, now: tick))"
+                    )
                     .font(.system(size: 11, weight: .medium).monospacedDigit())
                     .foregroundStyle(isReviewer ? PillTheme.accent : PillTheme.green)
+                }
             } else if isActive {
                 Text("· 执行中")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(isReviewer ? PillTheme.accent : PillTheme.green)
             }
             Spacer(minLength: 0)
+            let isPaused = state == "paused" || member.paused == true
+            let isPauseBusy = model.togglingPauseMemberID == PillModel.canonicalMemberID(memberID)
+            Button {
+                model.toggleMemberPause(memberID)
+            } label: {
+                Image(systemName: isPaused ? "play.circle" : "pause.circle")
+                    .font(.system(size: 12, weight: .regular))
+                    .foregroundStyle(
+                        isPm
+                            ? PillTheme.textTertiary.opacity(0.45)
+                            : (isPaused ? PillTheme.green : PillTheme.textSecondary)
+                    )
+                    .frame(width: 22, height: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isPm || isPauseBusy)
+            .opacity(isPauseBusy ? 0.5 : 1.0)
+            .help(isPm ? "当前活跃 PM 不可直接停用" : (isPaused ? "启用该成员" : "停用该成员"))
             MinimalTextLink(title: "全部", fontSize: 11) {
                 model.setExpandMode(.all)
             }
@@ -5415,15 +5887,23 @@ struct MemberDetailView: View {
         let calls = max(0, today?.calls ?? 0)
         let hasCap = quota.cap != nil && quota.capDimension != nil && quota.capDimension != "cooldown"
         let remainingRatio = quota.remainingRatio ?? (state == "available" ? 1.0 : 0.0)
-        let isDepleted = state == "paused" || state == "cooldown" || state == "exhausted" || remainingRatio <= 0.001
+        let isDepleted = isQuotaDepleted(state: state, remainingRatio: remainingRatio)
         let quotaSemanticColor = quotaRingColor(state: state, remainingRatio: remainingRatio)
-        let quotaProgress: Double = isDepleted ? 0.0 : max(0, min(1, remainingRatio))
+        let quotaProgress: Double = {
+            if isDepleted { return 0.0 }
+            if state == "low" && remainingRatio <= 0.001 { return 0.04 }
+            return max(0, min(1, remainingRatio))
+        }()
         let hasBalance = quota.balanceAmount != nil && quota.balanceAmount?.isFinite == true
         let quotaRowLabel = hasBalance ? "当前余额" : "额度状态"
         let quotaValue: String = {
             if state == "paused" { return "已停用" }
             if state == "cooldown" { return "冷却中" }
-            if state == "exhausted" || remainingRatio <= 0.001 { return "已用尽" }
+            if state == "exhausted" { return "已用尽" }
+            if state == "low" && remainingRatio <= 0.001 {
+                return quota.softLimit == true ? "临界可用" : "<1%"
+            }
+            if remainingRatio <= 0.001 { return "已用尽" }
             if let bal = quota.balanceAmount, bal.isFinite {
                 return formatBalanceAmount(bal, currency: quota.balanceCurrency)
             }
@@ -5455,14 +5935,17 @@ struct MemberDetailView: View {
                 detail: "净入 \(formatCompactNumber(today?.uncachedInputTokens))"
             )
             if metricRows >= 3 || state == "cooldown" {
-                ModelUsageRow(
-                    dotColor: PillTheme.red,
-                    label: "冷却恢复",
-                    progress: recharge,
-                    barColor: PillTheme.red,
-                    value: "剩余 \(cooldownShortRemaining(resetAt, now: now))",
-                    detail: nil
-                )
+                LiveSecondTickView { tick in
+                    let liveRecharge = cooldownRechargeProgress(quota: quota, member: member, now: tick) ?? recharge
+                    ModelUsageRow(
+                        dotColor: PillTheme.red,
+                        label: "冷却恢复",
+                        progress: liveRecharge,
+                        barColor: PillTheme.red,
+                        value: "剩余 \(cooldownShortRemaining(resetAt, now: tick))",
+                        detail: nil
+                    )
+                }
             }
         }
         .padding(.vertical, PillMetrics.metricsVerticalPadding)
@@ -5577,6 +6060,7 @@ struct RunCardView: View {
                     .fill(statusColor)
                     .frame(width: 5.5, height: 5.5)
                     .shadow(color: needsGlow ? statusColor.opacity(0.85) : .clear, radius: 3)
+                let titleHelp = runTitleTooltip(run)
                 if hasTaskId, let taskId = run.taskId {
                     Button(action: {
                         model.openTaskDeliverable(taskId: taskId)
@@ -5590,23 +6074,33 @@ struct RunCardView: View {
                     }
                     .buttonStyle(.plain)
                     .onHover { openCardHovering = $0 }
-                    .help("点击打开任务卡 / 产物")
+                    .help(titleHelp.isEmpty ? "点击打开任务卡 / 产物" : titleHelp)
                 } else {
                     Text(summaryLine)
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(PillTheme.textPrimary)
                         .lineLimit(1)
                         .truncationMode(.tail)
+                        .help(titleHelp)
                 }
                 Spacer(minLength: 4)
                 Text(runStatusLabel(run))
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(statusColor)
                     .fixedSize()
-                Text(runDurationAndAgeText(run, now: now))
-                    .font(.system(size: 10, weight: .medium).monospacedDigit())
-                    .foregroundStyle(run.isActive ? statusColor : PillTheme.textTertiary)
-                    .fixedSize()
+                if run.isActive {
+                    LiveSecondTickView { tick in
+                        Text(runDurationAndAgeText(run, now: tick))
+                            .font(.system(size: 10, weight: .medium).monospacedDigit())
+                            .foregroundStyle(statusColor)
+                            .fixedSize()
+                    }
+                } else {
+                    Text(runDurationAndAgeText(run, now: now))
+                        .font(.system(size: 10, weight: .medium).monospacedDigit())
+                        .foregroundStyle(PillTheme.textTertiary)
+                        .fixedSize()
+                }
             }
             HStack(spacing: 6) {
                 modelBadge(parts: modelParts, tooltip: modelTooltip)
@@ -5747,7 +6241,7 @@ struct RunCardView: View {
     }
 
     private var summaryLine: String {
-        let task = (run.taskId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let task = shortTaskTitle(run.taskId ?? "")
         let event = cleanMarkdown(run.error ?? run.lastEvent ?? "")
         if showMemberName {
             let member = model.runMemberName(run)
@@ -6051,6 +6545,12 @@ final class PillController: NSObject {
             name: NSApplication.didChangeScreenParametersNotification,
             object: nil
         )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(systemDidWake(_:)),
+            name: NSWorkspace.didWakeNotification,
+            object: nil
+        )
         updateFrame(animated: false)
     }
 
@@ -6168,6 +6668,7 @@ final class PillController: NSObject {
         model.stop()
         setOutsideMonitor(false)
         NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         panel.orderOut(nil)
         cleanupPidFile()
     }
@@ -6534,6 +7035,10 @@ final class PillController: NSObject {
 
     @objc private func screenParametersChanged(_ notification: Notification) {
         updateFrame(animated: false)
+    }
+
+    @objc private func systemDidWake(_ notification: Notification) {
+        model.reconnectNow()
     }
 
     private func writePidFile() {

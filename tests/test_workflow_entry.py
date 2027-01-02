@@ -132,3 +132,17 @@ class EntryTests(unittest.TestCase):
         self.config.write_text(json.dumps(self.team))
         with self.assertRaises(ValueError):
             self.run_sync()
+
+    def test_managed_block_injects_agents_once_and_links_to_skill(self):
+        snap = entry.snapshot(self.root)
+        block = entry.render(snap, ("codex", "chatgpt"))
+        self.assertEqual(block.splitlines()[:2], [
+            entry.BEGIN,
+            f"规则版本 CW-{snap['version'][:16]} · 入口映射 codex → codex、chatgpt → codex",
+        ])
+        self.assertIn(f"'{self.root}/tools/workflow_entry.py' show --entry <实际入口>", block)
+        self.assertEqual(block.count("团队策略"), 1)
+        self.assertIn(f"操作细节见 `{entry.SKILL}`", block)
+        self.assertNotIn("sessions claim", block)
+        self.assertIn("sessions claim pm decide gate check-delivery", snap["body"])
+        self.assertTrue(block.endswith(entry.END))

@@ -52,6 +52,7 @@ CODEX_FEATURE_FLAGS = [
     "--disable", "browser_use",
     "--disable", "in_app_browser",
     "--disable", "hooks",
+    "-c", "model_context_window=262144",
 ]
 
 
@@ -139,12 +140,19 @@ class HeadlessCommandTests(AdapterTestBase):
             "[mcp_servers.'with\"quote']\n",
             encoding="utf-8",
         )
-        expected = CODEX_FEATURE_FLAGS + [
+        expected = [
+            "--disable", "plugins",
+            "--disable", "memories",
+            "--disable", "apps",
+            "--disable", "computer_use",
+            "--disable", "browser_use",
+            "--disable", "in_app_browser",
+            "--disable", "hooks",
             "-c", "mcp_servers.alpha_tools.enabled=false",
             "-c", "mcp_servers.zulu-tools.enabled=false",
-            "-c", 'service_tier="default"',
+            "-c", "model_context_window=262144",
         ]
-        model_flags = ["-m", "gpt-5", "-c", 'model_reasoning_effort="medium"']
+        model_flags = ["-c", 'service_tier="default"', "-m", "gpt-5", "-c", 'model_reasoning_effort="medium"']
         session_id = "11111111-1111-4111-8111-111111111111"
         output_file = str(self.root / "out.jsonl")
         for member, sandbox in (("codex_ro", "read-only"), ("codex_rw", "workspace-write")):

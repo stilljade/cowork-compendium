@@ -4,11 +4,11 @@
 
 把多份 AI CLI 订阅接入同一条工作流，在原生 Swift 6 macOS HUD 或零构建实时 Web SSE 控制台跟踪每次执行，用代码级交付门禁落实跨模型家族盲审。
 
-[![Version](https://img.shields.io/badge/Version-3.2.0-2563eb)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-3.3.0-2563eb)](CHANGELOG.md)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab)](pyproject.toml)
 [![macOS HUD](https://img.shields.io/badge/macOS_HUD-Swift_6_Native-f05138)](#视觉画廊)
 [![MCP](https://img.shields.io/badge/MCP-Streamable_HTTP_%2F_stdio-475569)](#mcp)
-[![Tests](https://img.shields.io/badge/Tests-847_passed-16803c)](tests/)
+[![Tests](https://img.shields.io/badge/Tests-931_passed-16803c)](tests/)
 [![License](https://img.shields.io/badge/License-MIT-475569)](LICENSE)
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [变更记录](CHANGELOG.md) · [互动图谱](docs/index.html) · [常见问题](FAQ.md)
@@ -25,9 +25,9 @@
 | --- | --- | --- |
 | 同家族盲审容易漏掉相同缺陷 | `gate check-role` 校验家族，`gate check-delivery` 核验 `check --bind` 生成的 HMAC 凭据。 | 同家族组合被拒，验测后改动文件会使凭据失效。 |
 | 多会话反复撞上 429 | 官方额度探针、共享冷却账本 `state/quota_cooldowns.json` 和 `avoid_windows` | 其他会话能读到冷却状态，并避开配置的高峰时段。 |
-| 无头上下文膨胀，常规任务误用顶档 | 默认 `cost_effective`，限时 `high_quality`，四端精简无头启动上下文 | 基线输入 Token 降幅为 16.5% 至 63.0%，交互式会话零改动。 |
-| 后台 Agent 难以观察和干预 | Swift 6 macOS HUD、实时 Web SSE 控制台、`monitor` 和 `watch` | 可只读围观，支持的会话可用 `manage.py resume --stop-running` 运行中即时接管（Running Takeover）。 |
-| 提示词规范漂移，冗余注释堆积 | 零外部依赖的 Python 标准库内核用 `pm decide` 自动路由，`annotation_guard` 硬拦冗余注解。 | 847 项测试通过，0 项跳过。 |
+| 无头上下文膨胀，常规任务误用顶档 | 动态 ROI 路由（`routing_engine.py`）、执行模式切换、Codex 限时速度档位与全成员无头瘦身 | 精简多端无头启动上下文，瘦身 `AGENTS.md` 与 `config/guide.json` 按需加载，交互式会话零改动。 |
+| 后台 Agent 难以观察和干预 | 升级版 Swift 6 macOS HUD、校准指标的实时 Web SSE 控制台、`monitor` 和 `watch` | 实时查看缓存命中率、净输入与首过率，支持执行模式切换、断连提示、唤醒重连或 `manage.py resume --stop-running` 即时接管。 |
+| 提示词规范漂移，冗余注释堆积 | 零外部依赖的 Python 标准库内核提供 `pm decide`、`frozen_guard.py`、`council_seats` 与 `annotation_guard`。 | 931 项测试通过，0 项跳过。 |
 
 **无头输入变化** · Codex -16.5% · DeepSeek 约 -39% · Claude -50.7% · Gemini Pi -63.0%。实际省量取决于本机 MCP 服务和技能数量。限时 `high_quality` 仅在 `architecture`、`core_review`、`decision`、`breakthrough` 四类关键任务开放顶档。
 
@@ -73,13 +73,14 @@ python3 -B manage.py pill start
 
 | 组件 | 能力 |
 | --- | --- |
-| 原生 Swift 6 macOS HUD | 悬浮胶囊显示运行中的任务、模型、推理强度和额度。 |
-| 零构建 Web SSE 控制台 | 实时推送派单事件和日志，按日期查看用量历史。 |
+| 原生 Swift 6 macOS HUD | 悬浮胶囊支持执行模式切换、断连指示、唤醒自动重连，显示模型、推理强度与额度。 |
+| 零构建 Web SSE 控制台 | 实时推送派单事件与日志，展示校准后的缓存命中率、净输入与首过率。 |
 | 适配层 | 9 个可插拔 CLI 适配器（`agy`、`claude`、`codex`、`deepseek`、`doubao`、`codebuddy`、`quick`、`grok`、`pi`）、纯 PM 桌面入口 `antigravity` 和两个可选 Web 媒体渠道 `google_flow`、`chatgpt_web`。 |
-| 上下文与质量 | 双质量模式切换，四端无头派单精简上下文。 |
+| 路由与上下文 | 动态 ROI 路由（`routing_engine.py`）、Codex 限时速度档位、全成员无头瘦身与 5MB MCP 日志轮转。 |
+| 浏览器护栏 | 零冲突只读浏览器策略校验（`browser_policy.py` 与 `browser_runtime/browsers.json`）。 |
 | 额度 | 按渠道支持情况探测官方额度，自动冷却并避开高峰。 |
-| 会话控制 | `watch` 只读围观，运行中即时接管，或一键前置 Terminal 接管。 |
-| Code-First 门禁 | `pm decide` 自动路由，`check --bind` 用 HMAC 绑定验测，反冗余注解门禁拦截违规增量。 |
+| 会话控制 | `watch` 只读围观、会话轮转、运行中即时接管，或一键前置 Terminal 接管。 |
+| Code-First 门禁 | `pm decide` 路由、`council_seats` 跨家族合议、冻结路径保护（`frozen_guard.py`）、HMAC 绑定验测与反冗余注解门禁。 |
 
 ## 适用人群
 
@@ -197,15 +198,23 @@ python3 -B manage.py accept --run-check --task-id "$task" --attempt-id "$attempt
 manage.py
 config/
   team.json
+  guide.json
   deepseek_patches/headless_slim.yml
 src/cowork/
   adapters/
     agy.py       claude.py   codex.py
     deepseek.py  doubao.py   codebuddy.py
     quick.py     grok.py     pi.py
+  browser_runtime/browsers.json
   annotation_guard.py
   auto_route.py
+  browser_policy.py
+  check_engine.py
   contract.py
+  frozen_guard.py
+  queue_scheduler.py
+  routing_engine.py
+  swift_cache.py
   update_check.py
   verification.py
   dashboard.py
@@ -215,7 +224,7 @@ tools/
   workflow_entry.py
   audit_public_repo.py
   render_compendium_html.py
-tests/                         847 项测试
+tests/                         931 项测试
 ```
 
 ## 文档与模板

@@ -27,9 +27,9 @@ class QualityFirstRoutingTests(unittest.TestCase):
 
     def test_baseline(self):
         self.assertEqual(self.team["channel_routing"]["code"][:2], ["codex_rw", "agy_rw"])
-        for member in "codex deepseek grok doubao codebuddy claude".split():
+        for member in "codex deepseek grok doubao claude".split():
             self.assertIs(self.members[member]["supports_ro_bash_probe"], True)
-        for member in "agy_worker aws_quick gemini_pi".split():
+        for member in "agy_worker aws_quick gemini_pi codebuddy".split():
             self.assertIs(self.members[member]["supports_ro_bash_probe"], False)
         for member, profile, model, effort in (
             ("codex", "code_review", "gpt-5-pro", "medium"),
@@ -56,7 +56,8 @@ class QualityFirstRoutingTests(unittest.TestCase):
             for profile in ("architecture", "core_review", "decision", "breakthrough"):
                 with self.subTest(member=member, profile=profile):
                     row = profiles[profile]
-                    self.assertEqual((row["model"], row["effort"]), (model, "high"))
+                    expected_effort = "low" if member == "deepseek" and profile != "breakthrough" else "high"
+                    self.assertEqual((row["model"], row["effort"]), (model, expected_effort))
 
     def test_only_explicit_high_quality_extends_worker_ladders(self):
         expected = {
@@ -70,12 +71,14 @@ class QualityFirstRoutingTests(unittest.TestCase):
                 base = self.members[member]["cli"]
                 quota.set_member_mode(member, "high_quality", duration="1h", path=self.path)
                 active = self.apply()[member]["cli"]
-                self.assertEqual(active["worker_effort_levels"], [*base["worker_effort_levels"], top])
+                extra = ["xhigh", top] if member == "codex" else [top]
+                self.assertEqual(active["worker_effort_levels"], [*base["worker_effort_levels"], *extra])
                 self.assertEqual(active["escalation_ladder"][-1], {"model": model, "effort": top})
-                self.assertEqual(
-                    {k for k, row in active["task_profiles"].items() if row["effort"] in ("xhigh", "max")},
-                    {"architecture", "core_review", "decision", "breakthrough"},
-                )
+                expected_effort = dict.fromkeys(("architecture", "core_review", "decision", "breakthrough"), top)
+                if member == "codex":
+                    expected_effort.update(dict.fromkeys(("technical_plan", "code_review", "debug", "cross_module"), "xhigh"))
+                self.assertEqual({k: row["effort"] for k, row in active["task_profiles"].items()
+                                  if row["effort"] in ("xhigh", "max")}, expected_effort)
                 quota.set_member_mode(member, "cost_effective", path=self.path)
                 self.assertEqual(self.apply()[member]["cli"], base)
 
@@ -124,7 +127,7 @@ class QualityFirstRoutingTests(unittest.TestCase):
             routed = self.apply()
             if ratio != 0.18:
                 self.assertEqual(routed, self.members)
-        self.assertEqual(routed["codex"]["_auto_economy_reason"], "remaining_ratio=0.18<0.25")
+        self.assertEqual(routed["codex"]["_auto_economy_reason"], "remaining_ratio=0.18<0.2")
         self.assertEqual(routed["codex"]["cli"]["task_profiles"]["debug"]["model"], "gpt-5")
         self.assertEqual(routed["chatgpt_web"]["web"]["default_model"], "gpt-5")
         with patch.object(quota, "_read_cached_quota_windows") as read:
@@ -150,25 +153,23 @@ class QualityFirstRoutingTests(unittest.TestCase):
                     "fetched_ts": now.timestamp(), "remaining_ratio": remaining,
                     "window_label": label, "reset_at": reset,
                 }}}))
-                routed = quota.apply_member_modes(
-                    self.team, path=self.path, quota_cache_path=self.cache, now=now, auto_economy_threshold=.20,
-                )["members"]
+                routed = self.apply(now)
                 for member in ("codex", "chatgpt_web"):
                     self.assertEqual(routed[member].get("_active_member_mode"),
                                      "auto_economy" if throttle else None)
 
     def test_tightest_window_and_manual_low_quota(self):
         now = datetime.fromisoformat("2026-12-28T16:00:00+08:00")
-        weekly = dict(id="gemini-weekly", label="Gemini", remaining_ratio=.20,
+        weekly = dict(id="gemini-weekly", label="Gemini", remaining_ratio=.19,
                       reset_at=(now + timedelta(hours=15)).isoformat())
         short = dict(id="gemini-5h", remaining_ratio=.15, reset_at=(now + timedelta(hours=3)).isoformat())
-        entry = dict(fetched_ts=now.timestamp(), remaining_ratio=.20, window_label="周限额",
+        entry = dict(fetched_ts=now.timestamp(), remaining_ratio=.19, window_label="周限额",
                      reset_at=weekly["reset_at"], windows=[None, {"remaining_ratio": False}, weekly, short])
         self.cache.write_text(json.dumps({"members": {"antigravity": entry}}))
         self.assertEqual(quota._read_cached_remaining_ratios(self.cache, now=now), {"antigravity": .15})
         worker = self.apply(now)["agy_worker"]
         self.assertEqual(worker["_active_member_mode"], "auto_economy")
-        self.assertEqual(worker["_auto_economy_reason"], "remaining_ratio=0.15<0.25")
+        self.assertEqual(worker["_auto_economy_reason"], "remaining_ratio=0.15<0.2")
         short["remaining_ratio"] = .30
         self.cache.write_text(json.dumps({"members": {"antigravity": entry}}))
         self.assertEqual(self.apply(now)["agy_worker"], self.members["agy_worker"])
@@ -191,7 +192,7 @@ class QualityFirstRoutingTests(unittest.TestCase):
                 self.assertEqual(quota._read_cached_remaining_ratios(self.cache, now=now), {"antigravity": .15})
                 worker = self.apply(now)["agy_worker"]
                 self.assertEqual(worker.get("_active_member_mode"), "auto_economy")
-                self.assertEqual(worker["_auto_economy_reason"], "remaining_ratio=0.19<0.25")
+                self.assertEqual(worker["_auto_economy_reason"], "remaining_ratio=0.19<0.2")
 
     def test_doubao_profiles_and_modes(self):
         writer_model = "deepseek-v3"
@@ -219,6 +220,7 @@ class QualityFirstRoutingTests(unittest.TestCase):
                 for profile in names.split():
                     row = cfg["task_profiles"][profile]
                     self.assertEqual((row["model"], row["effort"]), (model, effort), profile)
+        quota.clear_low_quota("doubao", path=self.path, team=self.team)
         quota.set_member_mode("doubao", "high_quality", duration="1h", path=self.path, team=self.team)
         high = self.apply()["doubao"]
         self.assertEqual(high["_active_member_mode"], "high_quality")
@@ -232,7 +234,10 @@ class QualityFirstRoutingTests(unittest.TestCase):
         routed = self.apply()
         self.assertEqual(routed["google_flow"], self.members["google_flow"])
         for member, modes in quota.MEMBER_MODE_PRESETS.items():
-            self.assertEqual(set(modes), {"cost_effective", "high_quality"})
+            expected_modes = {"cost_effective", "high_quality"}
+            if member == "codex":
+                expected_modes.add("gpt_5_pro")
+            self.assertEqual(set(modes), expected_modes)
             if member == "google_flow":
                 continue
             self.assertEqual(routed[member]["_active_member_mode"], "auto_economy")
@@ -250,13 +255,13 @@ class QualityFirstRoutingTests(unittest.TestCase):
             ("deepseek", "visual_acceptance", "deepseek-reasoner", "off"),
             ("aws_quick", "debug", "quick-balanced", "low"),
             ("gemini_pi", "simple_fix", "gemini-pro", "minimal"),
-            ("chatgpt_web", "image_default", "gpt-5", "low"),
+            ("chatgpt_web", "image_default", "gpt-5", "medium"),
         ):
             entry = routed[member]
             row = (entry.get("cli") or entry["web"])["task_profiles"][profile]
             self.assertEqual((row["model"], row["effort"]), (model, effort), member)
         quota.set_member_mode("codex", "high_quality", duration="1h", path=self.path)
-        self.assertEqual(self.apply()["codex"]["_active_member_mode"], "high_quality")
+        self.assertEqual(self.apply()["codex"]["_active_member_mode"], "auto_economy")
         quota.clear_low_quota("codex", path=self.path, team=self.team)
         self.assertEqual(self.apply()["codex"]["_active_member_mode"], "high_quality")
 
@@ -264,7 +269,7 @@ class QualityFirstRoutingTests(unittest.TestCase):
         self.cache.write_text(json.dumps({"members": {
             "antigravity": {"remaining_ratio": 0.15, "fetched_ts": time.time()},
         }}))
-        for reason in ("remaining_ratio=0.15<0.25", "low_quota"):
+        for reason in ("remaining_ratio=0.15<0.2", "low_quota"):
             with self.subTest(reason=reason):
                 if reason == "low_quota":
                     self.cache.unlink()

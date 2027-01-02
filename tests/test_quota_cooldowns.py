@@ -317,7 +317,7 @@ class QuotaCooldownTests(unittest.TestCase):
             with patch.object(dispatch.subprocess, "run") as run:
                 blocked = dispatch.dispatch_cli(
                     "grok_ro", "check plan",
-                    reviewer="antigravity",
+                    reviewer="agy_worker",
                     task_kind="second_opinion",
                     task_profile="decision",
                 )
@@ -334,7 +334,7 @@ class QuotaCooldownTests(unittest.TestCase):
                     team=None,
                     raw_texts=("Error: You've hit your usage limit",),
                     task_kind="second_opinion",
-                    reviewer="antigravity",
+                    reviewer="agy_worker",
                 )
             self.assertIn("[auto-cooldown:", err_msg)
             self.assertIn("[fallback-candidates]", err_msg)
@@ -791,7 +791,7 @@ class QuotaCooldownTests(unittest.TestCase):
 
             # Live dispatch/web routing assertions under high_quality
             _, codex_hq = dispatch.build_cli_command("codex_rw", "PROMPT", "/fake/codex", task_profile="technical_plan")
-            self.assertEqual((codex_hq["model"], codex_hq["effective_effort"], codex_hq["member_mode"]), ("gpt-5-pro", "high", "high_quality"))
+            self.assertEqual((codex_hq["model"], codex_hq["effective_effort"], codex_hq["member_mode"]), ("gpt-5-pro", "xhigh", "high_quality"))
 
             _, claude_hq = dispatch.build_cli_command("claude", "PROMPT", "/fake/claude", task_profile="architecture")
             self.assertEqual((claude_hq["model"], claude_hq["effective_effort"], claude_hq["member_mode"]), ("gpt-5-pro", "xhigh", "high_quality"))
@@ -905,7 +905,7 @@ class QuotaCooldownTests(unittest.TestCase):
             quota.set_member_mode("codex", "direct_author", duration="4h", reason="codex pm直写", path=self.path, now=self.now)
 
             _, codex_meta = dispatch.build_cli_command("codex_rw", "PROMPT", "/fake/codex", task_profile="technical_plan")
-            self.assertEqual((codex_meta["model"], codex_meta["effective_effort"], codex_meta.get("member_mode")), ("gpt-5-pro", "high", "high_quality"))
+            self.assertEqual((codex_meta["model"], codex_meta["effective_effort"], codex_meta.get("member_mode")), ("gpt-5-pro", "xhigh", "high_quality"))
             codex_da = quota.is_pm_direct_author_active("codex", path=self.path, now=self.now)
             self.assertIsNotNone(codex_da)
             self.assertEqual(codex_da["mode"], "direct_author")

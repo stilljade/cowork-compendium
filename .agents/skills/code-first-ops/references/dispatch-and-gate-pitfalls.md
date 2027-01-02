@@ -1,38 +1,27 @@
 # 中台派单与门禁实操避坑（code-first-ops 参考）
 
-## 1. 同步派单与短回复日志落盘
-- **首参名是 `task`，不是 `prompt`**：Python 调用签名为 `dispatch_deepseek(task, cwd=..., author=..., task_kind=..., task_profile=..., task_id=..., terminal=False)`，`timeout_sec` 保持默认 `None`，同步和异步派单都禁止手传超时。
-- `dispatch_cli(member, prompt, ...)` 使用通道名和提示词，`dispatch_deepseek(task, ...)` 使用任务文本。短回复可能直接返回，请按任务保存原文。
-- **返回纯 `str` 且短回复未必新建 `.log`**：对比调用前后 `state/logs/dispatch-deepseek-*.log` 时，若第二轮闭环复核等短回复未生成新日志文件（`NEW_LOGS: []`），必须直接将返回值 `out` 原文落盘或追加至任务目录 `review-deepseek.md`，切勿误判为调用失败或漏存终轮 `VERDICT: APPROVE`。
+## 1. 派单参数、DeepSeek 通道与日志落盘
+- **必传参数与自调拦截**：`dispatch_cli` / `dispatch_deepseek` 必传 `task_kind`；写入/主写成员执行非 `research` 任务必指定跨家族 `reviewer`；`dispatch_deepseek` / `start_deepseek_job` 执行非 `research` 任务必传原作者 `author`。默认禁止 PM 通过 CLI 子进程自调（`block_pm_self_cli_dispatch: true`，如禁自调 `agy --print` 防同池双扣；当前会话主写走 `check-role` 授权）。
+- **DeepSeek 显式通道与无头命令**：成员 ID `deepseek`，变体 `deepseek_ro` / `deepseek_rw`，命令为 `deepseek --profile headless --patch config/deepseek_patches/<level>.yml --permission-mode <read-only|workspace-write> --json -`。`dispatch_deepseek` / `start_deepseek_job` 与 `deepseek_ro` 恒只读不提权；`deepseek_rw` 仅限 `code` / `script` 且须传跨家族 `reviewer`，经真实 `deepseek` 身份、PM 与配额门禁后使用 `workspace-write`，不追加目录。
+- **最小切片、异步与长日志落盘**：派单给本地 CLI 前默认传 `context_files` / `include_diff=True` 或先跑 `manage.py pack-context` 打包最小行号切片，严禁无切片让冷启动 CLI 全仓扫描。同步派单输出超 `dispatch_limits.max_return_chars`（默认 1500 字）自动落盘 `state/logs/` 并仅返回摘要；长耗时任务优先走 MCP 异步 `start_cli_job` / `start_deepseek_job` + `read_job` 避开 60s 同步客户端超时。
+- **复杂任务标准前缀**：仅对 `doc_review` / `second_opinion` 自动前置标准复述与控长前缀（`planning` / `code` / `script` / `writing` 默认豁免以省额度；高频小范围定向 `doc_review` 可显式传 `skip_standard_prompt=True`），可写/只读模板以 `config/team.json` 的 `complex_task_prefix` 为准，只读主审严禁越权改文件。
+- **首参不对称**：`dispatch_deepseek(task, ...)` 首参是 `task`，`dispatch_cli(member, prompt, ...)` 第二参是 `prompt`；两者均禁传 `timeout_sec`。
+- **短回复与长日志**：`<=1500` 字可能不新建 `state/logs/dispatch-*.log`，先核实存在再引用，否则直接把返回值写入 `review_*.md`。超长输出截断会丢末尾 `VERDICT:`，提取完整日志正则用 `完整日志已落盘：(.+?\.log)`（兼容路径空格）。
+- **`codex_ro` / `codex_rw` 与 `deepseek_rw` 边界**：`codex_ro`/`codex_rw` 不支持 `add_dirs` 或 `allowed_tools`；跨兄弟目录可将 `cwd` 设为公共父目录并锁定白名单。`codex_rw` 沙箱断网且无 `~/.gradle` 锁，联网校验与 Gradle 构建由宿主机 PM 接力。`deepseek_rw` 偶发将文件权限写为 `0600`，交付前按需 `chmod 644`。
+- **返修与自动切档重建**：仅当自动路由实际改变 `(model, effort)` 时才重建任务会话，此时新会话看不到 R1 历史，Prompt 须内联完整打回意见与精确行号。
+- **防 `claude` 二次代派与 PM 漂移**：派 `claude` 实施时 Prompt 首段明确禁止 `sessions claim` 与二次派单；纯前端/Node 任务可收紧 `allowed_tools`（不给 `Bash(python3:*)`）。若已漂移，立即重新 `sessions claim` 并切第 3 家族复核。
+- **尾帧上游 `502` 收口**：`claude` 已落盘代码后仅尾帧回包报 `502`，先核改动与回归再决定是否收口，严禁盲目丢弃重跑。
+- **原创技术规格措辞**：向 `codex_rw` 派发参考/复刻类开发单用客观技术规格描述，避免写“1:1 抄袭/复刻某成品”。
 
-- **会话复用**：跨项目或切换读写模式前确认绑定范围，需新开时使用 `fresh_session=True`。业务返修或自动节流导致模型或思考深度变化时，系统校验绑定后重建会话。单纯环境故障用 `pm reject --category env`，不升档。
-- **权限与分工**：审阅者需要终端探针时先检查 `supports_ro_bash_probe`。`codex_ro` 和 `codex_rw` 均不接受追加目录或工具列表。只读通道会记为审者，Codex 写单使用 `codex_rw`。审查代码用 `task_kind="doc_review"`，支持代码审阅档位的成员可指定 `task_profile="code_review"`。Claude 写者只授权必要工具，明确禁止接管主会话或再次派单。跨家族复核须覆盖所有实际写者。
-- **跨仓并行**：将 `cwd` 指向各自目标仓库，跨仓参考材料先打包。会话锁按主 CLI、主会话 ID、工作成员、读写模式和项目根目录区分。仅更换任务编号无法隔离同一把会话锁。
-- **验收原文**：原生流运行进度见 `state/monitor/`。短回复直接保存完整返回值；长回复核实日志路径后检查末尾是否完整。写入后核对文件权限。上游报错时先核对实际改动和测试证据，保留失败记录。
-- **长复核截断** 复核输出被截断时结论可能在日志末尾，应按返回的真实日志路径复制完整回执再过 `gate check-delivery`，不凭摘要验收。
-- **跨目录与网络** 跨相邻目录操作只在授权范围内选最小共同根和路径白名单，涉及网络访问时由获授权宿主补验。
-- **冷启动握手重试** AGY 零轮次冷启动握手失败且确认无副作用时可有限退避重试，遇到额度错误、已产生改动或需要人工验证时立即停止重试。
-- **构建缓存锁** 沙箱无法获取构建工具的主机缓存锁时按环境限制处理，先做隔离验证再由宿主补齐正式构建，不绕过权限。
+## 2. 无头 `agy` 与并发隔离
+- **无头 `agy_rw` / `agy_ro` 禁区**：禁调外部 MCP（如 `mcp_agy-fast_*`），禁读 `.git/` 与已删路径；跨目录传 `add_dirs`。被拒无输出时查本地会话 DB 的 `steps` 表定位。
+- **冷启动瞬断重试**：`agy_rw` 同时满足 `[ERROR]` + `"num_turns":0` + 瞬态握手标记（`invalid model selection` / `Eligibility check failed` / `loadCodeAssist` / `: EOF` / `connection reset`）时可退避 10s 重试最多 3–4 次；`num_turns > 0` 或额度耗尽严禁重试。
+- **跨仓并行与锁隔离**：`session_lock` 按 `[main_cli, main_session_id, worker, mode, project_root]` 隔离。操作外部仓时把 `cwd` 设为目标仓根目录、中台放入 `add_dirs`。多窗并行调 `dispatch_deepseek` / `gate check-delivery` 时首次即显式透传 `COWORK_ACTIVE_PM` 与 `--main-cli` / `--main-session-id`，防切窗误记失败。
+- **多 CLI 全通道真机探针**：改模型/思考档或无头参数后须逐一实跑受影响的本机真实 CLI（确认上游接受顶档、不破坏文件工具与续接、无隐藏副作用如 `agy --disable-slash-commands` 会使 `--mode plan` 失效）。
 
-## 2. `gate check-delivery` 常见拒收避坑
-- **核对派单身份**：多会话并行时，核实当前 PM 和主会话。交付时的任务编号、写者、`--task-kind` 和 `--attempt-id` 须与写单记录一致。
-- **多窗口隔离** 并行窗口显式使用本次已确认的 `COWORK_ACTIVE_PM` 与对应日志目录隔离派单和验收，不写死 PM，同步直派使用 `dispatch_deepseek`。
-- **验证证据**：`--verify-evidence` 指向纯 JSON 对象文件，日志另存。至少提供一个状态字段。`ok` 须为布尔值，`returncode` 和 `tests.returncode` 须为整数，布尔值不能当作整数。所有已提供字段类型正确后，`ok` 为真或任一退出码为零即可通过。
-- **验收重试**：必需文件缺失、验证格式错误、要求的工作区指纹无效或不匹配、误传报错日志或打回复核回执会触发 `GateInputError`。门禁拒收并保留原尝试，修正后可用同一派单编号重试。角色校验失败或验证结果明确失败会记为返修。
-- **复核回执**：64 KiB 以内全文检查。更大文件先查开头 32 KiB，未命中再查末尾 32 KiB，跳过尾段开头的残行。以首个可识别的 `VERDICT:` 行为准，忽略大小写并兼容常见 Markdown 修饰。通过用 `APPROVE`，兼容 `APPROVED`、`PASS`、`PASSED`。打回用 `REJECT`，兼容 `REJECTED`、`FAIL`、`FAILED`。旧回执缺少结论行时仍执行其他证据检查。
-- **PM 临时直接接手模式下**：可省略 `--attempt-id`，但仍必须传入真实落盘的 `--author-log`、跨家族只读复核回执 `--review-file` 及必填 `--task-kind`；交付前先确保 `author-log` 与 `review-file` 已同步写入最新产物指纹和闭环修复说明。
-- **外部仓可信凭证** 在 `<external-repo>` 中运行 `python3 -B "<hub-root>/manage.py" check --json --bind <TASK_ID> <ATTEMPT_ID> --delivery-file <f1> --delivery-file <f2>`，再向 `gate check-delivery` 传入 `--verify-evidence ~/.cowork-verification-v1/<run_id>.json`。手写凭证会触发 `trusted check run_id required`。每个 `--delivery-file` 只接一个路径，逐项重复以覆盖全部文本、代码和 SVG。检查器按 `utf-8-sig` 解码并拒绝空字节，严禁传入 PNG、GIF、MP4 等二进制文件。媒体用作者日志和独立视觉抽检回执佐证。
-- **在 `check --bind` 前做 0 秒预检** 在外部仓运行 `PYTHONPATH="<hub-root>/src" python3 -B -c "from cowork import annotation_guard; annotation_guard.check_files('code', ['<f1>', '<f2>'], [])"`。路径列表须与正式检查一致。检查覆盖各文件相对目标仓 `HEAD` 的全部改动，其他会话遗留的未提交注释也可能触发拦截。
-- **`pm start` 参数名** 交付物、验收标准和停止条件依次使用 `--deliverable`、`--verify`、`--stop`。误用 `--deliverables`、`--verification` 或 `--acceptance` 会导致建卡失败。
-
-## 3. 跨家族闭环复核控轮写法
-- 首轮复核提示词明确要求「仅报真实生产/越界/渲染/UI/内存 P0–P1 缺陷并附行号或可复现依据，末尾单独输出 `VERDICT: APPROVE` 或 `VERDICT: REJECT`」。
-- 修复后第 2 轮仅要求逐条核验上轮缺口是否闭环、不再扩大范围，以高信噪比快速收敛。
-- **长文盲审分包** 按实测体量分包并保留进度，瞬时故障可有限重试，遇到认证或验证必须停手，复审仅聚焦被退回片段及必要上下文。
-
-## 4. 监控与额度
-- **切换成员前**：遇到 429 先刷新供应方额度并核对仍有效的冷却记录，执行 `gate check-skip`。如果备选成员的推理档位或写入能力受限，先说明差异和预计恢复时间，按用户授权执行。
-- 同一任务对同一成员的多次派单应串行执行。看到 `queued_for_lock` 时先核对持锁任务，AGY 停滞告警需结合进程与最新进展判断。
-- 长文审阅需要完整反馈时，可用 `skip_standard_prompt=True` 避免短回复模板截断结论。Gemini Pi 的简短文案用 `copy`，正式长文用 `document`。
-- ChatGPT Web 共享 Codex 额度。执行前查看 `manage.py status --json` 中的 `live_routing.image` 和成员可用性。发生下载故障时先恢复已有结果，避免重复提交。
-- **拆分成员与共享额度源统一走映射键**：当同一账号拆分为主会话与独立执行位（如 `antigravity` / `agy_worker`）或配置共享额度源（如 `chatgpt_web` → `codex`）时，凡新增读取 `state/provider_quota_cache.json` 或 `low_quota` 水位的逻辑，必须复用 `quota.py` 的共享/别名映射函数，严禁直接用裸 `member_id` 查缓存键导致自动节流静默失效。
+## 3. 门禁实操与视觉通道
+- **外部仓 `check --bind` 前预检**：`--delivery-file` 为可重复单值选项且禁传二进制文件（如 PNG/GIF/MP4）。耗时全测前先跑 `annotation_guard.check_files('code', [...], [])` 0 秒预检。
+- **`terminal=False` 归档作者日志**：不写 `dispatch-*.log` 时从 `state/monitor/runs.json` 与 `live.log` 按 `attempt_id` 抽取为独立常规文件 `author_<member>.log`。
+- **长文深审解除 600 字模板**：超长 `doc_review` 传 `skip_standard_prompt=True`，并在 Prompt 首段写明解除字数上限。多窗批审按成员开并行泳道、单成员内串行。
+- **Google Flow / `ego-browser`**：用英文构图起手 + 双引号锁简体中文渲染词更稳。生图后下载超时严禁重试提交（防重复扣点），从页面 `<canvas>` 导出。`ego-browser nodejs` 须经 stdin 传参，勿传文件路径。
+- **跨会话接力**：调 `ConversationService/CreateConversation` 须显式传 `model` 与 `projectId`，首条指令先 `sessions claim`；新/改脚本交接前先跑 `ast.parse` 与 `--help`。

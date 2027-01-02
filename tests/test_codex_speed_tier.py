@@ -184,7 +184,7 @@ class SpeedTierApiTests(SpeedTierTestBase):
     def test_orthogonal_to_member_modes(self):
         self.set_priority()
         mode_result = quota.set_member_mode(
-            "codex", "high_quality", duration="2h", reason="keep-astra",
+            "codex", "high_quality", duration="2h", reason="keep-hq",
             path=self.path, now=self.now,
         )
         self.assertTrue(mode_result["ok"])
@@ -269,7 +269,7 @@ class CodexSpeedTierFlagTests(SpeedTierTestBase):
         command = codex_mod.CodexAdapter().assemble_command(
             executable="/fake/codex",
             base_args=["exec", "--skip-git-repo-check", "--sandbox", "read-only"],
-            flags=["-m", "gpt-5.4"],
+            flags=["-m", "gpt-5"],
             session_flags=["--json"],
             prompt="PROMPT",
         )
@@ -285,7 +285,7 @@ class CodexSpeedTierFlagTests(SpeedTierTestBase):
         command = codex_mod.CodexAdapter().assemble_command(
             executable="/fake/codex",
             base_args=["exec", "--skip-git-repo-check", "--sandbox", "read-only"],
-            flags=["-m", "gpt-5.4"],
+            flags=["-m", "gpt-5"],
             session_flags=["--json"],
             prompt="PROMPT",
         )
@@ -298,7 +298,7 @@ class CodexSpeedTierFlagTests(SpeedTierTestBase):
                 command = codex_mod.CodexAdapter().assemble_command(
                     executable="/fake/codex",
                     base_args=["exec"],
-                    flags=["-c", f'service_tier="{explicit}"', "-m", "gpt-5.4"],
+                    flags=["-c", f'service_tier="{explicit}"', "-m", "gpt-5"],
                     session_flags=[],
                     prompt="PROMPT",
                 )
@@ -335,7 +335,7 @@ class CodexSpeedTierFlagTests(SpeedTierTestBase):
             with self.subTest(resume=resume):
                 command = adapter.build_interactive_command(
                     executable="/fake/codex",
-                    meta={"member": "codex_ro", "model": "gpt-5.4", "effective_effort": "low"},
+                    meta={"member": "codex_ro", "model": "gpt-5", "effective_effort": "low"},
                     cwd="/tmp/proj",
                     session_id=sid,
                     resume=resume,
@@ -349,7 +349,7 @@ class CodexSpeedTierFlagTests(SpeedTierTestBase):
         self.set_priority()
         command = adapter.build_interactive_command(
             executable="/fake/codex",
-            meta={"member": "codex_rw", "model": "gpt-5.4", "effective_effort": "high"},
+            meta={"member": "codex_rw", "model": "gpt-5", "effective_effort": "high"},
             cwd="/tmp/proj",
             session_id=sid,
             resume=True,

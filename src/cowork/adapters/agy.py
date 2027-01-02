@@ -41,6 +41,7 @@ class AgyAdapter(ProviderAdapter):
     persists_failed_session_id = False
     supports_auto_recovery = False
     requires_resume_file = True
+    uses_parsed_context_tokens = True
 
     def build_headless_command(
         self,

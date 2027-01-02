@@ -121,6 +121,21 @@ is_cowork_mcp_pid() {
   [[ -n "${cmdline}" ]] && matches_cowork_http_cmdline "${cmdline}"
 }
 
+rotate_log_if_needed() {
+  local file="${1:-${LOG_FILE}}"
+  local max_bytes="${COWORK_MCP_LOG_MAX_BYTES:-5242880}"
+  [ -L "$file" ] && return 0
+  [ -L "${file}.1" ] && return 0
+  if [[ -f "${file}" ]]; then
+    local size
+    size="$(wc -c < "${file}" | tr -d '[:space:]')"
+    if [[ "${size}" =~ ^[0-9]+$ ]] && (( size >= max_bytes )); then
+      mv -f "${file}" "${file}.1"
+      : > "${file}"
+    fi
+  fi
+}
+
 if [[ "${COWORK_MCP_LIB_ONLY:-0}" == "1" ]]; then
   return 0 2>/dev/null || exit 0
 fi
@@ -157,6 +172,7 @@ if [[ "${MODE}" == "daemon" \
    && command -v launchctl >/dev/null 2>&1 \
    && launchctl print "${LAUNCHD_DOMAIN}/${LAUNCHD_LABEL}" >/dev/null 2>&1; then
   echo "[cowork-bridge] Restarting launchd service ${LAUNCHD_DOMAIN}/${LAUNCHD_LABEL} at ${URL}"
+  rotate_log_if_needed "${LOG_FILE}"
   launchctl kickstart -k "${LAUNCHD_DOMAIN}/${LAUNCHD_LABEL}"
   NEW_PID=""
   for _ in $(seq 1 20); do
@@ -244,6 +260,7 @@ if [[ "${MODE}" == "foreground" ]]; then
 fi
 
 echo "[cowork-bridge] Launching daemon HTTP MCP at ${URL} (log: ${LOG_FILE})"
+rotate_log_if_needed "${LOG_FILE}"
 nohup "${PYTHON_BIN}" "${ENTRY_SCRIPT}" \
   --transport streamable-http \
   --host "${HOST}" \

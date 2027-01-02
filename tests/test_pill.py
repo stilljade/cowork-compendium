@@ -1880,6 +1880,16 @@ class PillSwiftSourceTests(unittest.TestCase):
         for png in ("antigravity.png", "agy_worker.png", "chatgpt.png", "deepseek.png", "aws_quick.png", "grok.png", "doubao.png", "codebuddy.png", "claude.png"):
             self.assertTrue((assets_dir / png).is_file(), f"missing asset {png}")
 
+    def test_run_model_short_names_covers_google_flow(self):
+        for token in (
+            '"imagen-3-fast": "Imagen 3 Fast"',
+            '"imagen-3": "Imagen 3"',
+            '"imagen-4": "Imagen 4"',
+            '"veo-3-flash": "Veo 3 Flash"',
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, self.source)
+
     def test_running_watch_and_confirmed_takeover(self):
         model = self.source.split("final class PillModel:", 1)[1].split("// MARK: - Formatting helpers", 1)[0]
         card = self.source.split("struct RunCardView:", 1)[1].split("private var summaryLine:", 1)[0]
@@ -1936,29 +1946,23 @@ class PillSwiftSourceTests(unittest.TestCase):
 
     def test_r2_idle_expanded_and_member_detail_skip_periodic_timeline(self):
         source = self.source
+        periodic = "TimelineView(.periodic(from: Date(), by: 1.0))"
+        self.assertEqual(source.count(periodic), 1)
+        self.assertIn("private struct LiveSecondTickView<Content: View>: View", source)
+        strip_start = source.index("struct CircleStripBar: View")
+        strip_end = source.index("// MARK: - Collapsed view", strip_start)
         expanded_start = source.index("struct ExpandedPillView: View")
         expanded_end = source.index("// MARK: - Member detail view", expanded_start)
-        expanded = source[expanded_start:expanded_end]
         detail_start = source.index("struct MemberDetailView: View")
         detail_end = source.index("struct ModelUsageRow: View", detail_start)
-        detail = source[detail_start:detail_end]
-        guard = "if !model.activeRuns.isEmpty || model.hasCooldownMembers"
-        periodic = "TimelineView(.periodic(from: Date(), by: 1.0))"
-        for name, block in (("ExpandedPillView", expanded), ("MemberDetailView", detail)):
-            with self.subTest(view=name):
-                self.assertIn(guard, block)
-                self.assertIn(periodic, block)
-                guard_pos = block.index(guard)
-                timeline_pos = block.index(periodic)
-                self.assertLess(guard_pos, timeline_pos)
-                self.assertIn("} else {", block[timeline_pos:])
-                self.assertIn("(now: Date())", block[timeline_pos:])
-        self.assertEqual(source.count(periodic), 3)
-        for forbidden in (
-            "var body: some View {\n        TimelineView(.periodic",
+        for name, block in (
+            ("CircleStripBar", source[strip_start:strip_end]),
+            ("ExpandedPillView", source[expanded_start:expanded_end]),
+            ("MemberDetailView", source[detail_start:detail_end]),
         ):
-            with self.subTest(forbidden=forbidden):
-                self.assertNotIn(forbidden, source)
+            with self.subTest(view=name):
+                self.assertNotIn(periodic, block)
+                self.assertIn("LiveSecondTickView", block)
         manager_source = (ROOT / "src" / "cowork" / "pill" / "manager.py").read_text(encoding="utf-8")
         self.assertIn(
             '"antigravity", "agy_worker", "codex", "deepseek", "gemini_pi", "aws_quick", "grok", "doubao", "codebuddy", "claude",',

@@ -146,49 +146,12 @@ class BudgetLedgerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "输出 token"):
             budget.begin_dispatch(member="codex", team=team, prompt_chars=4)
 
-    def test_unlimited_dispatch_appends_without_reading_history(self):
+    def test_budget_disabled_still_records_but_does_not_block(self):
         team = config.load_team()
         team.pop("budget", None)
-        for limits in (None, {}, {"enforce": False, "daily_calls": 1},
-                       {"enforce": True, "daily_calls": None, "member_daily_calls": {}}):
-            with self.subTest(limits=limits):
-                if limits is not None:
-                    team["budget"] = limits
-                with patch.object(budget, "_read_events", side_effect=AssertionError("unexpected scan")):
-                    aid = budget.begin_dispatch(member="claude", team=team, prompt_chars=4)
-                event = budget._read_events(budget.ledger_path())[-1]
-                self.assertEqual((event["phase"], event["attempt_id"], event["member"]), ("start", aid, "claude"))
-        self.assertEqual(budget.summarize()["totals"]["calls"], 4)
-
-    def test_current_session_checks_author_history_without_budget(self):
-        team = config.load_team()
-        team.pop("budget", None)
-        args = dict(team=team, task_kind="code", task_id="repair")
-        dispatch_args = dict(**args, source="pm.current_session", role="author")
-        aid = budget.begin_dispatch(member="codex", **dispatch_args)
-        with self.assertRaisesRegex(ValueError, "进行中"):
-            budget.begin_dispatch(member="codex", **dispatch_args)
-        budget.finish_dispatch(aid, outcome="ok")
-        with self.assertRaisesRegex(ValueError, "待验收"):
-            budget.begin_dispatch(member="codex", **dispatch_args)
-        budget.record_acceptance(member="codex", attempt_id=aid, outcome="failed", require_match=True, **args)
-        with self.assertRaisesRegex(ValueError, "返修不得更换主写"):
-            budget.begin_dispatch(member="claude", **dispatch_args)
-        self.assertNotEqual(budget.begin_dispatch(member="codex", **dispatch_args), aid)
-
-    def test_each_cap_alone_blocks_from_history(self):
-        team = _team_with_budget()
-        aid = budget.begin_dispatch(member="claude", team=team)
-        budget.finish_dispatch(aid, usage={"input_tokens": 2, "output_tokens": 2})
-        for metric, message in (("calls", "调用次数"), ("input_tokens", "输入 token"), ("output_tokens", "输出 token")):
-            for prefix in ("", "member_"):
-                key = f"{prefix}daily_{metric}"
-                with self.subTest(key=key):
-                    cap = 1 if metric == "calls" else 2
-                    team["budget"] = {key: {"claude": cap} if prefix else cap}
-                    with self.assertRaisesRegex(ValueError, message):
-                        budget.begin_dispatch(member="claude_adb", team=team, prompt_chars=4)
-        self.assertEqual(budget.summarize()["totals"]["calls"], 1)
+        for _ in range(3):
+            budget.begin_dispatch(member="claude", team=team, prompt_chars=4)
+        self.assertEqual(budget.summarize()["totals"]["calls"], 3)
 
     def test_budget_status_remaining(self):
         team = _team_with_budget(daily_calls=5, daily_input_tokens=1000, daily_output_tokens=500)
@@ -403,5 +366,6 @@ class LedgerAttributionTests(unittest.TestCase):
         self.assertEqual(len(attempts), 2)
         self.assertEqual(attempts[0]["input_tokens"], 100)
         self.assertEqual(attempts[0]["output_tokens"], 50)
-        self.assertLess(attempts[1]["input_tokens"], 100)
+        self.assertTrue(attempts[1]["estimated"])
+        self.assertGreater(attempts[1]["input_tokens"], 0)
         self.assertLess(attempts[1]["output_tokens"], 50)

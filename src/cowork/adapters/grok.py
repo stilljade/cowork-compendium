@@ -23,6 +23,7 @@ class GrokAdapter(ProviderAdapter):
     persists_failed_session_id = False
     supports_auto_recovery = False
     requires_resume_file = False
+    uses_parsed_context_tokens = True
 
     def build_headless_command(
         self,
@@ -50,7 +51,7 @@ class GrokAdapter(ProviderAdapter):
         kwargs: dict[str, Any] = {}
         if expand_path_fn is not None:
             kwargs["expand_path_fn"] = expand_path_fn
-        return build_cli_command_pipeline(
+        command, meta = build_cli_command_pipeline(
             self, member, prompt, executable, model, effort,
             spec=spec, task_kind=task_kind, session=session,
             add_dirs=add_dirs, allowed_tools=allowed_tools,
@@ -60,6 +61,21 @@ class GrokAdapter(ProviderAdapter):
             same_hypothesis_failures=same_hypothesis_failures,
             sessions=sessions, **kwargs,
         )
+        long_context = (spec.get("worker_options") or {}).get("long_context", long_context)
+        context = "500k" if long_context or len(prompt) > 200000 else "256k"
+        index = command.index("--model") + 1
+        command[index] = f"{meta['model']}[fast=false,context={context}]"
+        meta["context"] = context
+        meta["fast"] = False
+        mode = "workspace-write" if member == "grok_rw" else "read-only"
+        max_turns_map = (spec.get("cli_cfg") or {}).get("max_turns_by_mode")
+        if isinstance(max_turns_map, dict):
+            max_turns = max_turns_map.get(mode)
+            if type(max_turns) is int and max_turns > 0:
+                fmt_idx = command.index("--output-format")
+                command[fmt_idx:fmt_idx] = ["--max-turns", str(max_turns)]
+                meta["max_turns"] = max_turns
+        return command, meta
 
     def session_parts(self, *, session, spec, base_args, sessions=None):
         sessions_mod = sessions or base.sessions_module

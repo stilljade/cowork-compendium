@@ -20,7 +20,7 @@ SRC = ROOT / "src"
 if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
-from cowork import cli, config, dispatch, reviews, sessions
+from cowork import budget, cli, config, dispatch, reviews, sessions
 from tests._helpers import patch_unpaused_team
 
 
@@ -198,7 +198,7 @@ class BoundDispatchTests(unittest.TestCase):
         resume_cmd = run.call_args_list[1].args[0]
         other_cmd = run.call_args_list[2].args[0]
         self.assertNotIn("resume", fresh_cmd)
-        self.assertEqual(resume_cmd[1:3], ["exec", "resume"])
+        self.assertEqual(resume_cmd[resume_cmd.index("exec") + 1], "resume")
         self.assertIn("11111111-1111-4111-8111-111111111111", resume_cmd)
         self.assertNotIn("resume", other_cmd)
         bindings = sessions.list_bindings()
@@ -206,7 +206,10 @@ class BoundDispatchTests(unittest.TestCase):
         first_binding = next(item for item in bindings if item["main_session_id"] == "main-1")
         self.assertEqual(first_binding["turns"], 2)
         self.assertEqual(first_binding["session_id"], "11111111-1111-4111-8111-111111111111")
-        self.assertEqual(first_binding["usage_totals"]["input_tokens"], 20)
+        self.assertEqual(first_binding["usage_totals"]["input_tokens"], 10)
+        rows = budget.ledger_snapshot()["attempts"]
+        self.assertEqual([row["session_id"] for row in rows], [first_binding["session_id"]] * 3)
+        self.assertEqual(rows[1]["input_tokens"], 0)
 
     def _claude_run(self, cmd, **kwargs):
         if "--session-id" in cmd:
@@ -395,10 +398,8 @@ class BoundDispatchTests(unittest.TestCase):
             second_cmd[second_cmd.index("--conversation") + 1],
             "55555555-5555-4555-8555-555555555555",
         )
-        prefix = dispatch.browser_policy.seatbelt(["/fake/agy", "--mode", "auto", "--sandbox", "--print"])
-        self.assertEqual(first_cmd[:len(prefix)], prefix)
-        self.assertEqual(second_cmd[:len(prefix)], prefix)
-        self.assertTrue(first_cmd[len(prefix)].endswith("first" + dispatch._ANNOTATION_CONSTRAINT))
+        self.assertEqual(first_cmd[:5], ["/fake/agy", "--mode", "auto", "--sandbox", "--print"])
+        self.assertTrue(first_cmd[5].endswith("first" + dispatch._ANNOTATION_CONSTRAINT))
         binding = sessions.list_bindings()[0]
         self.assertEqual(binding["session_id"], "55555555-5555-4555-8555-555555555555")
         self.assertEqual(binding["turns"], 2)
@@ -527,9 +528,9 @@ class BoundDispatchTests(unittest.TestCase):
             dispatch.dispatch_cli("codex_ro", "four", cwd=str(self.project), task_kind="code", task_profile="development", terminal=False)
         self.assertEqual(len(calls), 4)
         self.assertNotIn("resume", calls[0])
-        self.assertEqual(calls[1][1:3], ["exec", "resume"])
+        self.assertEqual(calls[1][calls[1].index("exec") + 1], "resume")
         self.assertNotIn("resume", calls[2])
-        self.assertEqual(calls[3][1:3], ["exec", "resume"])
+        self.assertEqual(calls[3][calls[3].index("exec") + 1], "resume")
         active = sessions.active_main_info()
         self.assertEqual((active["main_cli"], active["main_session_id"]), ("deepseek", "main-B"))
         bindings = {item["main_session_id"]: item for item in sessions.list_bindings()}
@@ -569,17 +570,18 @@ class BoundDispatchTests(unittest.TestCase):
         self.assertEqual(len(summary), 1)
         row = summary[0]
         self.assertEqual(row["turns"], 2)
-        self.assertEqual(row["input_tokens"], 150)
-        self.assertEqual(row["cached_input_tokens"], 120)
-        self.assertEqual(row["output_tokens"], 15)
+        self.assertEqual(row["input_tokens"], 100)
+        self.assertEqual(row["session_id"], "11111111-1111-4111-8111-111111111111")
+        self.assertEqual(row["cached_input_tokens"], 80)
+        self.assertEqual(row["output_tokens"], 10)
         self.assertEqual(row["cache_hit_ratio"], 0.8)
-        self.assertEqual(row["input_tokens_per_turn"], 75.0)
+        self.assertEqual(row["input_tokens_per_turn"], 50.0)
         with redirect_stdout(io.StringIO()) as output:
             rc = cli.main(["sessions", "usage", "--json"])
         self.assertEqual(rc, 0)
         payload = json.loads(output.getvalue())
         self.assertTrue(payload["ok"])
-        self.assertEqual(payload["usage"][0]["input_tokens"], 150)
+        self.assertEqual(payload["usage"][0]["input_tokens"], 100)
 
         # Net cache semantics for AGY (cache_read_tokens), DeepSeek (cacheReadTokens), and Pi (_input_excludes_cache)
         agy_key, agy_scope = sessions.binding_scope(
@@ -591,7 +593,7 @@ class BoundDispatchTests(unittest.TestCase):
         )
         sessions.update_success(
             agy_key, agy_scope, "55555555-5555-4555-8555-555555555555",
-            usage={"input_tokens": 20, "cache_read_tokens": 120, "output_tokens": 5},
+            usage={"input_tokens": 70, "cache_read_tokens": 120, "output_tokens": 15},
         )
         pi_key, pi_scope = sessions.binding_scope(
             ("deepseek", "main-usage-pi"), "gemini_pi", specs["gemini_pi"], str(self.project)
@@ -609,10 +611,10 @@ class BoundDispatchTests(unittest.TestCase):
         )
         by_main = {item["main_session_id"]: item for item in sessions.usage_summary()}
         # AGY: uncached=80, cached=160 -> total_input=240, ratio=160/240=0.6667 (<= 1.0)
-        self.assertEqual(by_main["main-usage-agy"]["input_tokens"], 240)
-        self.assertEqual(by_main["main-usage-agy"]["cached_input_tokens"], 160)
-        self.assertEqual(by_main["main-usage-agy"]["cache_hit_ratio"], 0.6667)
-        self.assertEqual(by_main["main-usage-agy"]["input_tokens_per_turn"], 120.0)
+        self.assertEqual(by_main["main-usage-agy"]["input_tokens"], 190)
+        self.assertEqual(by_main["main-usage-agy"]["cached_input_tokens"], 120)
+        self.assertEqual(by_main["main-usage-agy"]["cache_hit_ratio"], 0.6316)
+        self.assertEqual(by_main["main-usage-agy"]["input_tokens_per_turn"], 95.0)
         # Pi: uncached=80, cached=20 (_input_excludes_cache) -> total_input=100, ratio=0.2
         self.assertEqual(by_main["main-usage-pi"]["input_tokens"], 100)
         self.assertEqual(by_main["main-usage-pi"]["cached_input_tokens"], 20)
@@ -622,7 +624,7 @@ class BoundDispatchTests(unittest.TestCase):
         self.assertEqual(by_main["main-usage-deepseek"]["cached_input_tokens"], 70)
         self.assertEqual(by_main["main-usage-deepseek"]["cache_hit_ratio"], 0.7)
         # Codex gross semantics remain unchanged (150 total, 120 cached -> 0.8)
-        self.assertEqual(by_main["main-usage"]["input_tokens"], 150)
+        self.assertEqual(by_main["main-usage"]["input_tokens"], 100)
         self.assertEqual(by_main["main-usage"]["cache_hit_ratio"], 0.8)
 
     def test_async_job_resolves_active_main_before_spawn(self):

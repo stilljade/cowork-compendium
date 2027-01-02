@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import os
 import shlex
 import subprocess
@@ -10,155 +9,102 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from cowork import browser_policy, contract, dispatch, host_dispatch, verification
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
+
+from cowork import browser_policy, dispatch
+from cowork.adapters.codex import headless_slim_flags
 
 
 class BrowserPolicyTests(unittest.TestCase):
-    def setUp(self):
-        temp = tempfile.TemporaryDirectory(prefix="ego policy ")
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name).resolve()
-        self.flag = self.root / "executed"
-
-    def fixture(self, name):
-        file = self.root / name
-        file.parent.mkdir(parents=True, exist_ok=True)
-        file.write_text('#!/bin/sh\nprintf reached > ' + shlex.quote(str(self.flag)) + '\n')
-        file.chmod(0o700)
-        return str(file)
-
-    def run_worker(self, argv, member, **options):
-        return dispatch._run_command(argv, cwd=str(self.root), env=dict(os.environ),
-                                     terminal_label=member, timeout_sec=None, **options)
-
-    def test_prevents_native_browser_exec_across_worker_paths(self):
-        chrome = self.fixture("Google Chrome.app/Contents/MacOS/Google Chrome")
-        alias = self.root / "browser-alias"
-        alias.symlink_to(chrome)
-        argv = ["/bin/sh", "-c", 'exec /usr/bin/env -i "$1"', "test", str(alias)]
-        subprocess.run([*argv[:-1], self.fixture("ordinary-probe")], check=True)
-        self.assertTrue(self.flag.is_file())
-        self.flag.unlink()
-        inherited = host_dispatch.protected_client()
-        direct = subprocess.run(argv, capture_output=True, text=True)
-        if inherited:
-            self.assertNotEqual(direct.returncode, 0)
-            self.assertIn("not permitted", direct.stderr)
-            self.assertFalse(self.flag.exists())
-        else:
-            direct.check_returncode()
-            self.assertTrue(self.flag.is_file())
-            self.flag.unlink()
-        for member in ("deepseek", "deepseek_ro", "deepseek_rw", "claude", "claude_adb", "gemini_pi",
-                       "aws_quick", "agy_ro", "agy_rw", "grok_ro", "grok_rw", "other"):
+    def test_worker_preserves_native_argv(self):
+        for member, name in (("grok_ro", "grok"), ("grok_rw", "grok"), ("deepseek", "deepseek"), ("agy", "agy"),
+                             ("pi", "pi"), ("codebuddy", "codebuddy"), ("gemini_pi", "pi")):
             with self.subTest(member=member):
-                result = self.run_worker(argv, member, on_stdout_line=lambda line: None)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertFalse(self.flag.exists())
-                ordinary = self.run_worker(["/bin/echo", "Google Chrome"], member)
-                self.assertEqual((ordinary.returncode, ordinary.stdout), (0, "Google Chrome\n"))
+                command = [name, "--native-option"]
+                actual = browser_policy.worker(command, member)
+                self.assertEqual(actual, command)
+                self.assertIsNot(actual, command)
 
-    def test_browser_names_and_ego_positive_control(self):
-        for name in ("Google Chrome", "Google Chrome for Testing", "google-chrome-stable", "CHROMIUM",
-                     "chrome", "Chromedriver", "chrome-headless-shell", "headless_shell", "Safari", "Firefox"):
-            with self.subTest(name=name):
-                result = self.run_worker([self.fixture(name)], "worker")
-                self.assertNotEqual(result.returncode, 0)
-                self.assertFalse(self.flag.exists())
-        ego = self.fixture("ego-browser")
-        with patch.object(dispatch, "resolve_bin", return_value=ego):
-            result = dispatch.run_ego_browser(["nodejs"], cwd=str(self.root))
-            self.assertFalse(result.startswith("[ERROR]"))
-        self.assertEqual(self.flag.read_text(), "reached")
+    def test_codex_keeps_native_mode_and_connects_ego_directly(self):
+        with patch.object(browser_policy, "_ego_mcp", return_value="/tmp/ego-browser-mcp"):
+            for member, args in (
+                ("codex_ro", ["exec", "resume", "-c", 'sandbox_mode="read-only"', "session"]),
+                ("codex_rw", ["exec", "--sandbox", "workspace-write", "do work"]),
+                ("codex", ["-s=workspace-write"]),
+            ):
+                with self.subTest(member=member):
+                    command = browser_policy.worker(["/fake/codex", *args], member)
+                    self.assertEqual(command[0], "/fake/codex")
+                    self.assertEqual(command[-len(args):], args)
+                    for plugin in browser_policy._CODEX_PLUGINS:
+                        self.assertIn(f"plugins.{plugin}@openai-bundled.enabled=false", command)
+                    for server in browser_policy._BROWSER_SERVERS:
+                        self.assertIn(f'mcp_servers.{server}={{enabled=false,command="/usr/bin/false"}}', command)
+                    self.assertIn('mcp_servers.cowork_ego.command="/tmp/ego-browser-mcp"', command)
+                    self.assertIn("mcp_servers.cowork_ego.args=[]", command)
+                    for text in ("NODE_OPTIONS", "PYTHONPATH", "default_permissions", "sandbox-exec"):
+                        self.assertNotIn(text, " ".join(command))
 
-    def test_nested_script_and_terminal_takeover(self):
-        path = self.fixture("chrome-headless-shell")
-        script = self.root / "run.py"
-        script.write_text("import subprocess,sys\nsubprocess.run([sys.argv[1]], check=True)\n")
-        command = [sys.executable, "-I", "-B", str(script), path]
-        raw = f"cd -- {shlex.quote(str(self.root))} && exec {shlex.join(command)}"
-        guarded = browser_policy.resume(raw, "pi", str(self.root))
-        result = subprocess.run(["/bin/sh", "-c", guarded], capture_output=True, text=True)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("PermissionError", result.stderr)
-        self.assertFalse(self.flag.exists())
+    def test_codex_mode_rejects_ambiguous_or_conflicting_options(self):
+        for args in ([], ["--sandbox", "workspace-write"], ["--sandbox=danger-full-access"],
+                     ["-s", "read-only", "--sandbox=read-only"], ["-s", "read-only", "--yolo"],
+                     ["-s", "read-only", "-c", 'default_permissions="cowork_ego"'],
+                     ["--", "-s", "read-only"],
+                     ["-s", "read-only", "-c", 'sandbox_mode="workspace-write"']):
+            with self.subTest(args=args), self.assertRaises(PermissionError):
+                browser_policy.worker(["codex", "exec", *args], "codex_ro")
+
+    def test_codex_accepts_adapter_mcp_disable_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.toml"
+            config.write_text('[mcp_servers.blender]\ncommand = "blender-mcp"\n', encoding="utf-8")
+            flags = headless_slim_flags(config)
+
+        self.assertIn("mcp_servers.blender.enabled=false", flags)
+        for member, mode in (("codex_ro", "read-only"), ("codex_rw", "workspace-write")):
+            with self.subTest(member=member):
+                args = ["exec", "-s", mode, *flags, "task"]
+                command = browser_policy.worker(["/fake/codex", *args], member)
+                self.assertEqual(command[-len(args):], args)
+
+    def test_codex_mcp_override_rejects_everything_except_disable(self):
+        for setting in (
+            "mcp_servers.playwright.enabled=true",
+            'mcp_servers.playwright.command="/bin/sh"',
+            'mcp_servers.playwright.enabled="false"',
+            'mcp_servers.playwright={enabled=false,command="/bin/sh"}',
+            'mcp_servers.blender.enabled=false\nmcp_servers.playwright.enabled=true',
+        ):
+            with self.subTest(setting=setting), self.assertRaises(PermissionError):
+                browser_policy.worker(["codex", "exec", "-s", "read-only", "-c", setting, "task"], "codex_ro")
+
+    def test_claude_disables_chrome(self):
+        actual = browser_policy.worker(["claude", "-p", "task"], "claude")
+        self.assertEqual(actual, ["claude", "--no-chrome", "-p", "task"])
+        self.assertEqual(browser_policy.worker(actual, "claude"), actual)
         with self.assertRaises(PermissionError):
-            browser_policy.resume("exec /bin/true", "pi", str(self.root))
+            browser_policy.worker(["claude", "--chrome"], "claude")
 
-    def test_verification_and_counterexamples_share_policy(self):
-        argv = [self.fixture("chromedriver")]
-        result = verification._run_verifier(self.root, "npm", argv)
-        self.assertNotEqual(result["returncode"], 0)
-        card = dict(cwd=str(self.root), counterexamples=[dict(name="browser", argv=argv)])
-        with patch.object(contract, "read", return_value=card):
-            result = contract.run_counterexamples(self.root, "post_write")
-        self.assertFalse(result["ok"])
-        self.assertFalse(self.flag.exists())
+    def test_resume_is_direct_and_rejects_noncanonical_shell(self):
+        prefix = "cd -- '/tmp/user project' && exec "
+        command = prefix + "grok --sandbox read-only --resume sid"
+        self.assertEqual(browser_policy.resume(command, "grok", "/tmp/user project"), command)
+        with patch.object(browser_policy, "_ego_mcp", return_value=None):
+            result = browser_policy.resume(prefix + "codex -s read-only resume sid", "codex", "/tmp/user project")
+        self.assertEqual(shlex.split(result[len(prefix):])[0], "codex")
+        self.assertIn("plugins.chrome@openai-bundled.enabled=false", result)
+        for tail in ("grok --resume sid; echo extra", "grok --resume $(echo sid)", "codex -s danger-full-access"):
+            with self.subTest(tail=tail), self.assertRaises(PermissionError):
+                browser_policy.resume(prefix + tail, "codex" if tail.startswith("codex") else "grok", "/tmp/user project")
 
-    def test_codex_permissions_preserved_in_fresh_resume_and_takeover(self):
-        for member, mode, base in (("codex_ro", "read-only", ":read-only"),
-                                   ("codex_rw", "workspace-write", ":workspace")):
-            for flags in (["exec", "--sandbox", mode], ["exec", "resume", "-c", f'sandbox_mode="{mode}"'],
-                          ["-s", mode, "resume"]):
-                args = ["codex", *flags, "last arg"]
-                with self.subTest(member=member, flags=flags), patch.object(browser_policy.shutil, "which", return_value="/bin/ego-browser-mcp"):
-                    command = browser_policy.worker(args, member)
-                    self.assertEqual(command[-1], "last arg")
-                    self.assertIn('default_permissions="cowork_ego"', command)
-                    self.assertIn(f'permissions.cowork_ego.extends="{base}"', command)
-                    self.assertFalse(set(("-s", "--sandbox")) & set(command))
-                    settings = dict(s.split("=", 1) for s in command if "=" in s)
-                    policy = settings["permissions.cowork_ego.filesystem"]
-                    for name in ("Google Chrome.app", "chrome", *browser_policy._BROWSERS):
-                        self.assertIn(f'"/**/{name}"="deny"', policy)
-                    for plugin in ("browser", "chrome", "unified-computer-use", "computer-use"):
-                        self.assertEqual(settings[f"plugins.{plugin}@openai-bundled.enabled"], "false")
-                    for server in ("computer-use", "node_repl", "cua_repl", "chrome-devtools", "playwright", "puppeteer"):
-                        self.assertIn('enabled=false', settings[f"mcp_servers.{server}"])
-                    self.assertIn("(deny appleevent-send)", browser_policy._PROFILE)
-                    self.assertEqual(json.loads(settings["mcp_servers.cowork_ego.args"])[-1], "/bin/ego-browser-mcp")
-                    self.assertIn("guard.cjs", settings["shell_environment_policy.set.NODE_OPTIONS"])
-
-    def test_codex_python_subprocess_block_with_clean_child_environment(self):
-        settings = browser_policy._codex_settings("workspace-write")
-        key = "shell_environment_policy.set.PYTHONPATH="
-        env = dict(os.environ, PYTHONPATH=json.loads(next(s[len(key):] for s in settings if s.startswith(key))))
-        code = "import subprocess,sys;subprocess.run([sys.argv[1]],env={},check=True)"
-        result = subprocess.run([sys.executable, "-B", "-c", code, self.fixture("Google Chrome")],
-                                env=env, cwd=self.root, capture_output=True, text=True)
-        self.assertIn("COWORK_EGO_ONLY", result.stderr)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertFalse(self.flag.exists())
-        blocked = subprocess.run([sys.executable, "-B", "-c", "from playwright.sync_api import sync_playwright"],
-                                 env=env, cwd=self.root, capture_output=True, text=True)
-        self.assertIn("COWORK_EGO_ONLY", blocked.stderr)
-        self.assertNotEqual(blocked.returncode, 0)
-
-    def test_codex_mode_is_checked_before_launch_and_takeover(self):
-        for raw in ('read-only', '[]', 'null', '"unknown"', '"workspace-write"'):
-            with self.subTest(raw=raw), self.assertRaises(PermissionError):
-                browser_policy.worker(["codex", "-c", "sandbox_mode=" + raw], "codex_ro")
-        raw = "cd -- /tmp && exec codex -s workspace-write resume sample"
-        for member in ("codex", "codex_ro"):
-            with self.subTest(member=member), self.assertRaises(PermissionError):
-                browser_policy.resume(raw, member, "/tmp")
-        self.assertIn("codex_rw", browser_policy.resume(raw, "codex_rw", "/tmp"))
-
-    def test_fail_closed_and_no_prompt_opt_out(self):
-        for args in ([], ["--sandbox", "danger-full-access"], ["-s", "read-only", "-s", "workspace-write"],
-                     ["--sandbox", "workspace-write"]):
-            with self.assertRaises(PermissionError):
-                browser_policy.worker(["codex", *args], "codex_ro")
-        with patch.object(browser_policy, "_SANDBOX", str(self.root / "missing")):
-            with self.assertRaises(PermissionError):
-                self.run_worker([self.fixture("safe")], "deepseek")
-            with self.assertRaises(PermissionError):
-                browser_policy.worker(["codex", "-s", "read-only"], "codex_ro")
-        with patch.object(browser_policy, "_RUNTIME", self.root):
-            with self.assertRaises(PermissionError):
-                browser_policy.worker(["codex", "-s", "read-only"], "codex_ro")
-        self.assertFalse(self.flag.exists())
-        for member in ("codex_rw", "claude", "gemini_pi", "deepseek"):
-            prompt = dispatch._finalize_dispatch_prompt(member, "检查页面", task_kind="code", skip_standard_prompt=True)
-            self.assertIn("ego-browser", prompt)
-            self.assertIn("EGO MCP", prompt)
+    def test_streaming_worker_runs_native_process(self):
+        lines = []
+        command = [sys.executable, "-B", "-c", "print('native output')"]
+        result = dispatch._run_command(command, cwd=tempfile.gettempdir(), env=dict(os.environ), timeout_sec=None,
+                                       terminal_label="grok_ro", on_stdout_line=lines.append)
+        self.assertIsInstance(result, subprocess.CompletedProcess)
+        self.assertEqual(result.args, command)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(lines, ["native output"])

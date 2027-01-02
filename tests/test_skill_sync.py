@@ -34,7 +34,7 @@ class TestCodeFirstSkillSync(unittest.TestCase):
         self.skill_text = DEFAULT_SKILL_PATH.read_text(encoding="utf-8")
 
     def test_rule_wall_size(self):
-        self.assertLess(len((REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")) + len(self.skill_text), 6000)
+        self.assertLessEqual(len((REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")) + len(self.skill_text), 850)
 
     def test_skill_is_in_sync_with_team_json(self) -> None:
         ok, detail = check_skill_sync(self.skill_text, self.team)
@@ -45,7 +45,8 @@ class TestCodeFirstSkillSync(unittest.TestCase):
         mutated["channel_routing"]["code"] = ["codex_rw"]
         ok, detail = check_skill_sync(self.skill_text, mutated)
         self.assertFalse(ok)
-        self.assertIn("codex_rw", detail)
+        self.assertIn("channel_routing", detail)
+        self.assertNotIn("codex_rw", detail)
 
     def test_detects_pausing_active_member_drift(self) -> None:
         mutated = copy.deepcopy(self.team)
@@ -62,7 +63,7 @@ class TestCodeFirstSkillSync(unittest.TestCase):
         mutated["members"][active_id]["paused_reason"] = "临时停用测试"
         ok, detail = check_skill_sync(self.skill_text, mutated)
         self.assertFalse(ok)
-        self.assertIn("临时停用测试", detail)
+        self.assertIn(f"members.{active_id}", detail)
 
     def test_detects_unpausing_member_drift_without_member_coupling(self) -> None:
         # Independent fixture guarantees unpause detection regardless of live team.json pause state.
@@ -88,7 +89,7 @@ class TestCodeFirstSkillSync(unittest.TestCase):
         unpaused_fixture["members"]["beta"]["paused"] = False
         ok_after, detail_after = check_skill_sync(synthetic_skill, unpaused_fixture)
         self.assertFalse(ok_after)
-        self.assertIn("维护暂停", detail_after)
+        self.assertTrue(detail_after)
 
         # Also dynamically flip any currently paused member in live config/team.json when present.
         mutated_live = copy.deepcopy(self.team)
@@ -124,14 +125,9 @@ class TestCodeFirstSkillSync(unittest.TestCase):
         rendered = render_team_routing_block(self.team)
         self.assertTrue(rendered.startswith(START_MARKER))
         self.assertTrue(rendered.endswith(END_MARKER))
-        self.assertIn("python3 -B tools/sync_code_first_skill.py", rendered)
         self.assertIn("manage.py guide --json", rendered)
-        self.assertIn("config/team.json", rendered)
-        self.assertIn("低额度预警成员", rendered)
-        self.assertIn("主会话 PM 可直接接手（仍须跨家族复核）", rendered)
-        self.assertIn("不调度硬边界", rendered)
-        self.assertIn("`chatgpt_web`（默认 `gpt-5` / `medium`", rendered)
-        self.assertIn("`image_complex`→`gpt-5-pro`/`medium`", rendered)
+        self.assertIn("team.json 指纹 ", rendered)
+        self.assertLessEqual(len(rendered), 180)
 
     def test_detects_low_quota_and_pm_direct_author_drift(self) -> None:
         mutated_quota = copy.deepcopy(self.team)
@@ -139,25 +135,21 @@ class TestCodeFirstSkillSync(unittest.TestCase):
         mutated_quota["members"]["codex"]["quota_note"] = "临时额度偏紧"
         ok_quota, detail_quota = check_skill_sync(self.skill_text, mutated_quota)
         self.assertFalse(ok_quota)
-        self.assertIn("codex", detail_quota)
+        self.assertIn("members.codex", detail_quota)
 
         mutated_pm = copy.deepcopy(self.team)
         mutated_pm["policies"]["pm_direct_author_by_main_cli"]["antigravity"] = "antigravity"
         ok_pm, detail_pm = check_skill_sync(self.skill_text, mutated_pm)
         self.assertFalse(ok_pm)
-        self.assertIn("antigravity", detail_pm)
+        self.assertIn("policies.pm_direct_author_by_main_cli", detail_pm)
 
     def test_forbid_caller_timeout_policy_and_drift_detection(self) -> None:
         self.assertIs(self.team["policies"]["forbid_caller_timeout_sec"], True)
-        rendered = render_team_routing_block(self.team)
-        self.assertIn("零超时硬边界（`forbid_caller_timeout_sec`）", rendered)
-        self.assertIn("已全局禁止调用方传入 `timeout_sec`", rendered)
-
         mutated = copy.deepcopy(self.team)
         mutated["policies"]["forbid_caller_timeout_sec"] = False
         ok, detail = check_skill_sync(self.skill_text, mutated)
         self.assertFalse(ok)
-        self.assertIn("forbid_caller_timeout_sec", detail)
+        self.assertIn("policies.forbid_caller_timeout_sec", detail)
 
 
 if __name__ == "__main__":

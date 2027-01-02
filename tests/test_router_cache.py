@@ -62,11 +62,29 @@ class ContractAcceptanceTests(unittest.TestCase):
                 (root / "review.md").write_text("[ERROR] bad review\n", encoding="utf-8")
                 with self.assertRaises(gate.GateInputError):
                     gate.check_delivery(**delivery, task_kind="writing")
+                summary_env = budget.summarize()
+                budget.record_acceptance(
+                    member="codex",
+                    task_kind="writing",
+                    outcome="failed",
+                    reason="missing edge case",
+                    category="business",
+                )
                 summary = budget.summarize()
+        self.assertEqual(summary_env["acceptance"]["passed"], 1)
+        self.assertEqual(summary_env["acceptance"]["failed"], 0)
+        self.assertEqual(summary_env["acceptance"]["env_failed"], 1)
         self.assertEqual(summary["acceptance"]["passed"], 1)
         self.assertEqual(summary["acceptance"]["failed"], 1)
-        self.assertEqual(summary["acceptance"]["by_member"]["codex"], {"passed": 1, "failed": 1})
-        self.assertEqual(summary["acceptance"]["by_task_kind"]["writing"], {"passed": 1, "failed": 1})
+        self.assertEqual(summary["acceptance"]["env_failed"], 1)
+        self.assertEqual(
+            summary["acceptance"]["by_member"]["codex"],
+            {"passed": 1, "failed": 1, "env_failed": 1},
+        )
+        self.assertEqual(
+            summary["acceptance"]["by_task_kind"]["writing"],
+            {"passed": 1, "failed": 1, "env_failed": 1},
+        )
 
 
 class RouterTests(unittest.TestCase):
@@ -192,11 +210,11 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(report["incomplete_input_calls"], 0)
 
     def test_report_flags_legacy_incomplete_inputs(self):
-        snapshot = {"attempts": [{"task_id": "old", "input_tokens": 100, "cached_input_tokens": 20,
+        snapshot = {"attempts": [{"task_id": "old", "day": "2026-12-22", "input_tokens": 100, "cached_input_tokens": 20,
                                   "uncached_input_tokens": 0, "estimated": True}], "acceptances": []}
         with patch.object(budget, "ledger_snapshot", return_value=snapshot) as read:
             report = router.cost_efficiency_report("2026-12-22")
-        read.assert_called_once_with("2026-12-22")
+        read.assert_called_once_with()
         self.assertEqual(report["incomplete_input_calls"], 1)
         self.assertEqual(report["estimated_calls"], 1)
         self.assertEqual(report["passed_tasks"], 0)
@@ -223,6 +241,43 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(actual["passed_tasks"], 1)
         self.assertEqual(other["total_tasks"], 0)
         self.assertEqual(other["total_calls"], 0)
+
+    def test_report_counts_placeholder_and_cross_day_acceptances_without_call_cost(self):
+        day = "2026-12-28"
+        base = dict(member="codex", task_kind="code", task_profile="development", model="codex",
+                    role="author", outcome="ok", input_tokens=100, cached_input_tokens=70,
+                    uncached_input_tokens=30, output_tokens=10, day=day)
+        attempts = [
+            dict(base, task_id="placeholder", attempt_id="placeholder", source="pm.current_session",
+                 estimated=True, output_tokens=0),
+            dict(base, task_id="yesterday", attempt_id="yesterday", day="2026-12-27"),
+            dict(base, task_id="today", attempt_id="env-failure"),
+            dict(base, task_id="today", attempt_id="today"),
+        ]
+        acceptances = [dict(source_attempt_id=aid, day=day, outcome="passed")
+                       for aid in ("placeholder", "yesterday", "today")]
+        acceptances.insert(0, dict(source_attempt_id="env-failure", day=day, outcome="failed",
+                                   reason="[env] service unavailable"))
+        snapshot = dict(attempts=attempts, acceptances=acceptances)
+        with patch.object(budget, "ledger_snapshot", return_value=snapshot):
+            report = router.cost_efficiency_report(day)
+            quality, = router.quality_matrix(day=day)
+        self.assertEqual(report["total_calls"], 2)
+        self.assertEqual(report["total_input_tokens"], 200)
+        self.assertEqual(report["total_tasks"], 3)
+        self.assertEqual(report["passed_tasks"], 3)
+        self.assertEqual(report["first_pass_tasks"], 3)
+        self.assertEqual(report["first_pass_rate"], 1.0)
+        self.assertEqual(report["env_failed_count"], 1)
+        version = report["version_metrics"]
+        self.assertEqual(version["accepted_tasks"], 3)
+        self.assertEqual(version["first_pass_rate"], 1.0)
+        self.assertEqual(version["env_rework_tasks"], 1)
+        self.assertEqual(version["complete_measured_passed_tasks"], 1)
+        for row in (quality, *report["quality_matrix"], *report["profile_quality_matrix"]):
+            self.assertEqual(row["acceptance_passed"], 3)
+            self.assertEqual(row["acceptance_failed"], 0)
+            self.assertEqual(row["acceptance_rate"], 1.0)
 
     def test_empty_report_text(self):
         with redirect_stdout(io.StringIO()) as output:
@@ -382,3 +437,43 @@ class DeepSeekCacheTests(unittest.TestCase):
         summary = budget.summarize()
         self.assertEqual(summary["totals"]["cache_hits"], 0)
         self.assertEqual(summary["totals"]["calls"], 2)
+
+
+class QualityMatrixPlaceholderTests(unittest.TestCase):
+    def test_quality_matrix_skips_placeholder_attempts_and_keeps_acceptances(self):
+        snapshot = {
+            "attempts": [
+                {
+                    "attempt_id": "real-1",
+                    "member": "codex",
+                    "task_kind": "code",
+                    "effective_effort": "medium",
+                    "outcome": "ok",
+                },
+                {
+                    "attempt_id": "ph-1",
+                    "member": "codex",
+                    "task_kind": "code",
+                    "effective_effort": "medium",
+                    "outcome": "ok",
+                    "source": "pm.current_session",
+                    "estimated": True,
+                    "output_tokens": 0,
+                    "duration_ms": None,
+                },
+            ],
+            "acceptances": [
+                {
+                    "source_attempt_id": "ph-1",
+                    "member": "codex",
+                    "task_kind": "code",
+                    "outcome": "passed",
+                }
+            ],
+        }
+        rows = router._quality_rows(snapshot, target_member="codex", task_kind="code")
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["attempts"], 1)
+        self.assertEqual(row["ok"], 1)
+        self.assertEqual(row["acceptance_passed"], 1)

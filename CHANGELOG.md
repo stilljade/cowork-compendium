@@ -2,6 +2,24 @@
 
 本文件记录 Co-Work Compendium 的对外可见变更。版本号遵循语义化版本：破坏性架构升级或主要能力迭代为主版本，向后兼容的新增能力为次版本。
 
+## v3.3.0 — 动态 ROI 路由引擎、只读浏览器护栏、控制台与 HUD 升级及全成员无头瘦身
+
+### Added
+
+- 新增动态 ROI 路由引擎（`routing_engine.py`），支持执行模式切换（经济巡航 / 火力全开）、Codex 速度档位与限时自动回退、跨家族合议复核门禁（`council_seats`）以及代码级冻结路径保护（`frozen_guard.py`）。
+- 新增零冲突只读浏览器护栏（`browser_policy.py` 与 `browser_runtime/browsers.json`），统一浏览器运行时策略校验。
+- 新增真实单轮 `context_tokens` 提取（含完整软链链与 1MB 防护）、会话轮转与 5MB MCP 日志轮转机制。
+
+### Changed
+
+- 重构零构建 Web SSE 控制台（`dashboard.py` / `dashboard.html`），校准缓存命中率、净输入与首过率指标；升级 Swift 6 macOS HUD（`CoWorkPill.swift`），新增执行模式切换、断连指示、唤醒自动重连与精细布局。
+- 完成全成员无头瘦身：DeepSeek 36 项精简并设 `risk_escalates_effort=false`，精简 Grok、CodeBuddy、Codex、Gemini Pi 与 AGY 无头启动上下文；同步瘦身 `AGENTS.md` 与 `config/guide.json`，改为按需加载技能文档。
+- 将 `pyproject.toml`、`src/cowork/__init__.py`、`CHANGELOG.md`、`README.md` 与 `README.zh-CN.md` 版本号统一升级为 `3.3.0`；全量测试扩展至 931 项通过、0 项跳过（58 个测试文件）。
+
+### Fixed
+
+- 修复 `deepseek_rw` 写能力下限校验与未实测缓存日汇总命中率判定边界（无实测缓存时返回 `None` 并在前端显示 `—`），补齐 `google_flow` 公开标准模型短名映射，统一公开模型预设 `gpt_5_pro` / `_GPT_5_PRO_PRESET` 命名并保持公开仓审计 0 违规。
+
 ## v3.2.0 — 并行验证引擎、强键 Swift 缓存、跨任务队列与全链路交付门禁
 
 ### Added

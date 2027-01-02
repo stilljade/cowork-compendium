@@ -132,7 +132,10 @@ class AWSQuickConfigAndGateTests(unittest.TestCase):
         )
 
     def test_cross_family_reviews_and_self_review_rejection(self):
-        for other in ("gemini_pi", "codex", "deepseek"):
+        with self.assertRaisesRegex(ValueError, "can_review=false"):
+            gate.check_role("aws_quick", "gemini_pi")
+        self.assertTrue(gate.check_role("gemini_pi", "aws_quick")["ok"])
+        for other in ("codex", "deepseek"):
             with self.subTest(author="aws_quick", reviewer=other):
                 result = gate.check_role("aws_quick", other)
                 self.assertTrue(result["ok"])
@@ -384,7 +387,8 @@ class AWSQuickDispatchResumeTests(unittest.TestCase):
 
         first_cmd, second_cmd = commands
         for cmd in commands:
-            self.assertEqual(cmd[:4], dispatch.browser_policy.seatbelt(["/fake/aws-quick"]))
+            prefix = ["/fake/aws-quick"]
+            self.assertEqual(cmd[:len(prefix)], prefix)
         self.assertEqual(first_cmd[first_cmd.index("--mode") + 1], "balanced")
         self.assertEqual(first_cmd[first_cmd.index("--thinking") + 1], "medium")
         self.assertEqual(first_cmd.count("--json"), 1)
@@ -395,7 +399,7 @@ class AWSQuickDispatchResumeTests(unittest.TestCase):
         self.assertEqual(second_cmd[second_cmd.index("--thinking") + 1], "medium")
         self.assertEqual(second_cmd[second_cmd.index("--conversation-id") + 1], "conv-e2e-123")
         self.assertEqual(second_cmd.count("--json"), 1)
-        self.assertEqual(second_cmd[-1], "第二轮续接" + dispatch._ANNOTATION_CONSTRAINT)
+        self.assertEqual(second_cmd[-1], "第二轮续接")
 
         record = sessions.get_task_session("aq-task-1", worker="aws_quick")
         self.assertIsNotNone(record)
@@ -468,7 +472,7 @@ class AWSQuickDispatchResumeTests(unittest.TestCase):
         for other_member, extra in (
             ("codex_ro", {"reviewer": "deepseek", "task_kind": "research", "task_profile": "research"}),
             ("gemini_pi", {"reviewer": "deepseek", "task_kind": "research", "task_profile": "research", "task_id": "gpi-attach-1"}),
-            ("deepseek_ro", {"reviewer": "gemini_pi", "task_kind": "research", "task_profile": "research"}),
+            ("deepseek_ro", {"reviewer": "grok", "task_kind": "research", "task_profile": "research"}),
         ):
             with self.subTest(member=other_member):
                 with self.assertRaisesRegex(ValueError, "不支持 attach_paths"):
